@@ -842,12 +842,14 @@ dependencies = [
  "ehttp",
  "gloo-timers",
  "image",
+ "js-sys",
  "pollster",
  "serde",
  "serde_json",
  "ureq",
  "urlencoding",
  "wasm-bindgen-futures",
+ "web-sys",
  "web-time",
 ]
 

@@ -143,6 +143,9 @@ pub struct Completion {
     /// It stopped because the deck reached 100 (less room kept for lands),
     /// not because it ran out of things to fill.
     pub out_of_room: bool,
+    /// Basic lands to add to reach the Mana base land total: only when
+    /// automatic basics are off (when on, they're already there).
+    pub basics: u32,
 }
 
 /// Fills the template's non-land categories as far as the suggestions allow.
@@ -153,8 +156,10 @@ pub struct Completion {
 /// popular one. Candidates are the full tag searches (not just the 10 shown
 /// per category) and the plan pool (non-lands not in any tag search). A card
 /// in the targeted search is never a board wipe, matching how `fill` counts.
-/// It stops when nothing short can be filled or the deck would pass 100,
-/// keeping room for the lands the Mana base total still needs.
+/// Once every target is met it carries on with the best of the rest (most
+/// played by this commander's decks first) until the deck is at 100, after
+/// the lands the Mana base total still needs, which are added as basics if
+/// automatic basics are off.
 pub fn complete(
     deck: &Deck,
     f: &Fill,
@@ -220,15 +225,16 @@ pub fn complete(
         .map(|c| (c.label(), c.target(targets).saturating_sub(f.count(c))))
         .collect();
     let lands_to_come = deck.land_target().saturating_sub(deck.land_count());
+    let basics = if deck.auto_basics { 0 } else { lands_to_come };
     let mut room = DECK_SIZE.saturating_sub(deck.count() + lands_to_come);
     let mut picks = Vec::new();
     let mut out_of_room = false;
     loop {
         let gain = |c: &Cand| c.cats.iter().filter(|k| need[k.label()] > 0).count();
+        // Cards that fill a gap win; with no gaps left, the best of the rest.
         let best = cands
             .iter()
             .enumerate()
-            .filter(|(_, c)| gain(c) > 0)
             .max_by(|(_, a), (_, b)| {
                 gain(a).cmp(&gain(b)).then(a.share.total_cmp(&b.share)).then(b.pos.cmp(&a.pos))
             })
@@ -250,7 +256,7 @@ pub fn complete(
         .into_iter()
         .filter_map(|c| need.get(c.label()).filter(|n| **n > 0).map(|n| (c, *n)))
         .collect();
-    Completion { picks, still_short, out_of_room }
+    Completion { picks, still_short, out_of_room, basics }
 }
 
 pub enum Suggestions {
@@ -389,8 +395,8 @@ pub enum Edit {
     /// Set the Mana base land total to the template's land count.
     MatchLands(u32),
     Add { id: String, name: String, type_line: Option<String> },
-    /// "Complete deck": add all of these at once.
-    AddMany(Vec<Pick>),
+    /// "Complete deck": add all of these at once, and this many basics.
+    AddMany(Vec<Pick>, u32),
     OpenManaBase,
     RetrySuggestions,
 }
@@ -584,8 +590,8 @@ fn complete_button(
     edits: &mut Vec<Edit>,
 ) {
     let c = complete(deck, f, targets, tagged, edhrec, plan_pool);
-    let n = c.picks.len();
-    // Nothing to add (only lands short, or no suggestions left): no button.
+    let n = c.picks.len() as u32 + c.basics;
+    // Nothing to add (already at 100, or no suggestions left): no button.
     if n > 0 || f.unknown > 0 {
         ui.horizontal(|ui| {
             // Until every card's categories are known, it would double up.
@@ -594,22 +600,26 @@ fn complete_button(
             let button = if f.unknown > 0 {
                 button.on_disabled_hover_text("Wait until every card is sorted into categories.")
             } else {
-                let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+                let mut names: Vec<String> = c.picks.iter().map(|p| p.name.clone()).collect();
+                if c.basics > 0 {
+                    names.push(format!("{} basic lands", c.basics));
+                }
                 button.on_hover_text(format!(
-                    "Adds the suggestions that fill the most of what's missing: cards that do two jobs first, \
-                     then the ones this commander's decks play most.\n\n{}",
+                    "Fills the deck to 100. First the suggestions that fill the most of what the template \
+                     is missing (cards that do two jobs first), then the cards this commander's decks play \
+                     most.\n\n{}",
                     names.join(", ")
                 ))
             };
             if button.clicked() {
-                edits.push(Edit::AddMany(c.picks.clone()));
+                edits.push(Edit::AddMany(c.picks.clone(), c.basics));
             }
         });
     }
     if f.unknown == 0 && !c.still_short.is_empty() {
         let left: Vec<String> = c.still_short.iter().map(|(cat, n)| format!("{} {n}", cat.label().to_lowercase())).collect();
         let why = if c.out_of_room {
-            "the deck reaches 100 first, keeping room for the Mana base's lands"
+            "the deck reaches 100 first"
         } else {
             "there's nothing more to suggest"
         };
@@ -705,9 +715,28 @@ mod tests {
         ];
         let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool);
         let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["Ramp Draw", "Craterhoof"]);
+        // The gaps first (two-job card, then the plan card), then the rest
+        // to fill toward 100: most played, then most popular.
+        assert_eq!(names, ["Ramp Draw", "Craterhoof", "Rhystic Study", "Arcane Signet", "Second Plan"]);
         assert!(c.still_short.is_empty());
         assert!(!c.out_of_room);
+        assert_eq!(c.basics, 0);
+    }
+
+    /// Plenty of candidates: it stops at exactly 100, adding the missing
+    /// lands as basics when automatic basics are off.
+    #[test]
+    fn complete_fills_to_exactly_100() {
+        let mut d = Deck::new("c", "Cmd");
+        d.auto_basics = false;
+        d.set_land_target(36);
+        d.change_basic("Forest", 30); // 6 lands short
+        let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 0 };
+        let many: Vec<Card> = (0..200).map(|i| scry(&format!("Card {i}"), "Artifact")).collect();
+        let tagged: HashMap<&'static str, Vec<Card>> = [(Category::Ramp.label(), many)].into();
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[]);
+        assert_eq!(c.basics, 6);
+        assert_eq!(d.count() + c.picks.len() as u32 + c.basics, 100);
     }
 
     /// Room is 100 minus the deck minus lands still to come.
@@ -728,6 +757,7 @@ mod tests {
         assert_eq!(c.picks.len(), 1);
         assert!(c.out_of_room);
         assert_eq!(c.still_short, vec![(Category::Ramp, 2)]);
+        assert_eq!(c.basics, 2);
     }
 
     #[test]

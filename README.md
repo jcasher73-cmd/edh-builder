@@ -133,14 +133,15 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    other categories. Short on lands points to Mana base. Cards already in the
    deck are never suggested.
 
-   **Complete deck (adds N)** adds suggestions until every non-land
-   category meets its target, as far as it can. It searches the full
+   **Complete deck (adds N)** fills the deck to 100. It searches the full
    suggestion lists (not just the 10 shown) and picks one card at a time:
-   the card that fills the most still-short categories (so one card that's
-   ramp and draw beats two that do one job each), ties going to the card
-   this commander's EDHREC decks play most. It stops at 100, keeping room
-   for the lands the Mana base total still needs. Hover the button to see
-   which cards it would add; a line below says what it couldn't fill.
+   first the card that fills the most still-short categories (so one card
+   that's ramp and draw beats two that do one job each), ties going to the
+   card this commander's EDHREC decks play most; once every target is met,
+   the most played of the rest. Room is kept for the lands the Mana base
+   total still needs: with automatic basics off, those are added as basics
+   in the commander's colours. Hover the button to see what it would add; a
+   line below says if a target still can't be met.
    It waits until every card in the deck is sorted into categories.
 
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
@@ -153,6 +154,37 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
      deck panel, with a **GC** tag on each one.
    - *Salt*: the deck's total EDHREC salt score (each card's 0-4 score added
      up, commander included), the average per card, and the five saltiest.
+
+   **Share…** (deck panel) shows the deck in a choice of formats, with
+   **Copy** and **Save file** (a download in the browser, your Downloads
+   folder on the desktop) and *Leave out basic lands*:
+   - *Moxfield CSV*: Moxfield's CSV columns, with set, number and foil/etched.
+   - *Moxfield text*: `1 Sol Ring (CMM) 410 *F*`, for Moxfield's Bulk Edit or
+     import box; the commander is the first line.
+   - *Archidekt*: `1x Sol Ring (cmm) 410 [Ramp]`, each card under its
+     template category and the commander marked for the command zone.
+   - *Plain list*: `1 Sol Ring`, for EDHREC, TappedOut, MTGGoldfish or chat.
+   - *Share link*: a `https://mtgjim.com/edh/#deck=…` link (about 2,300
+     characters for a full deck) holding the commander, every card's
+     printing and finish, the basics and the land total. Nothing is
+     uploaded; the deck is in the link. Opening it shows the Import window.
+   - *Deck image*: every card's picture in one JPEG, ten across, commander
+     first, one of each basic type (about 1.5 MB, 10-15 s to make).
+   - *TCGplayer*, *Card Kingdom* (Deck Builder), *Mana Pool* (mass entry):
+     `1 Sol Ring` lists to buy the deck, basics left out.
+   Cards are written at the printing and finish picked for them; basics
+   (which have no printing here) by name only.
+
+   **📥 Import** (top right) opens a deck from a pasted list or share link:
+   Moxfield text or CSV, Archidekt, MTGO/Arena (with Commander / Deck /
+   Sideboard headings; sideboard and maybeboard are skipped) or plain
+   `1 Sol Ring` lines. Every card is looked up on Scryfall by set and number
+   where given (the name must agree, else it's looked up by name), else by
+   name. The commander is the one the list marks, or else the first card
+   that can be one, changeable in a drop-down. It shows what wasn't found,
+   any cards outside the commander's colours, and warns before replacing a
+   saved deck for that commander. A list with basics keeps them as given
+   (automatic basics off); one without has them filled in.
 
 4. **Deck view** (tab at the top). The whole deck, full width, shown the ways
    the big deck sites do, mixed together:

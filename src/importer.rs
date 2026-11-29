@@ -1,0 +1,652 @@
+//! Import: a pasted deck list (Moxfield text or CSV, Archidekt, plain
+//! `1 Sol Ring`, MTGO/Arena with section headers) or a share link, turned
+//! into a deck.
+//!
+//! Three steps: `parse` reads the text into a `Wanted` list (no network);
+//! `resolve` looks every card up on Scryfall (`/cards/collection`, 75 at a
+//! time: by id, else by set and number, else by name, falling back to the
+//! name if a printing isn't found); `build` makes the `Deck`.
+//!
+//! Share links carry the deck in the address after `#deck=`, packed as
+//! bytes and base64url-encoded, so nothing is stored on a server: about
+//! 2,300 characters for a full deck. Layout, version 1:
+//! version (1) | commander id (16) | land target (1) | flags (1: bit 0 =
+//! automatic basics) | basic kinds (1) then (index into `deck::BASICS`,
+//! count) each | then each card: id (16) + finish (0 non-foil, 1 foil,
+//! 2 etched).
+
+use crate::deck::{self, Deck};
+use crate::scryfall::{self, Card};
+use std::collections::BTreeMap;
+
+/// Where the web version lives; share links point here.
+pub const SITE: &str = "https://mtgjim.com/edh/";
+const LINK_KEY: &str = "#deck=";
+
+/// How the list names a card.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ident {
+    Id(String),
+    Printing { name: String, set: String, number: String },
+    Name(String),
+}
+
+impl Ident {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Ident::Id(_) => None,
+            Ident::Printing { name, .. } | Ident::Name(name) => Some(name),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Ident::Id(id) => format!("card id {id}"),
+            Ident::Printing { name, set, number } => format!("{name} ({} {number})", set.to_uppercase()),
+            Ident::Name(n) => n.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WantedCard {
+    pub ident: Ident,
+    /// "nonfoil", "foil" or "etched".
+    pub finish: &'static str,
+}
+
+/// A parsed list, before anything is looked up.
+#[derive(Debug, Default, PartialEq)]
+pub struct Wanted {
+    /// Marked as the commander by the list (a "Commander" section, Archidekt's
+    /// `[Commander]`, or a share link). If none, `build` picks one.
+    pub commander: Option<WantedCard>,
+    pub cards: Vec<WantedCard>,
+    pub basics: BTreeMap<String, u32>,
+    pub land_target: Option<u32>,
+    pub auto_basics: Option<bool>,
+}
+
+// ---------------------------------------------------------------- parsing
+
+/// Reads a pasted list or share link. Errors only if nothing at all could
+/// be read.
+pub fn parse(text: &str) -> Result<Wanted, String> {
+    let text = text.trim();
+    if let Some(i) = text.find(LINK_KEY) {
+        let code: String = text[i + LINK_KEY.len()..].chars().take_while(|c| !c.is_whitespace()).collect();
+        return decode_link(&code);
+    }
+    let first = text.lines().next().unwrap_or("");
+    let w = if first.contains("Count") && first.contains("Name") && first.contains(',') {
+        parse_csv(text)?
+    } else {
+        parse_lines(text)
+    };
+    if w.commander.is_none() && w.cards.is_empty() && w.basics.is_empty() {
+        return Err("No cards found. Paste one card a line, like \"1 Sol Ring\", or a share link.".into());
+    }
+    Ok(w)
+}
+
+fn basic_name(name: &str) -> Option<&'static str> {
+    deck::BASICS.iter().map(|(_, n)| *n).find(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Adds a card to the list, basics into their own count.
+fn put(w: &mut Wanted, count: u32, card: WantedCard, commander: bool) {
+    if commander && w.commander.is_none() {
+        w.commander = Some(card);
+        return;
+    }
+    if let Some(b) = card.ident.name().and_then(basic_name) {
+        *w.basics.entry(b.to_string()).or_default() += count;
+        return;
+    }
+    // Commander is singleton: extra copies of a card are dropped.
+    if !w.cards.contains(&card) {
+        w.cards.push(card);
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Section {
+    Main,
+    Commander,
+    Skip,
+}
+
+/// A section heading on its own line: "Commander", "Deck", "SIDEBOARD:",
+/// "// Maybeboard", "Mainboard (99)".
+fn heading(line: &str) -> Option<Section> {
+    let t = line.trim_start_matches('/').trim().trim_end_matches(':');
+    let word = t.split(|c: char| c == '(' || c == ':').next().unwrap_or("").trim().to_lowercase();
+    match word.as_str() {
+        "commander" | "commanders" => Some(Section::Commander),
+        "deck" | "main" | "mainboard" | "main deck" | "companion" => Some(Section::Main),
+        "sideboard" | "maybeboard" | "maybe" | "considering" | "tokens" | "attractions" | "stickers" => {
+            Some(Section::Skip)
+        }
+        _ => None,
+    }
+}
+
+fn parse_lines(text: &str) -> Wanted {
+    let mut w = Wanted::default();
+    let mut section = Section::Main;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(s) = heading(line) {
+            section = s;
+            continue;
+        }
+        if line.starts_with("//") || line.starts_with('#') || section == Section::Skip {
+            continue;
+        }
+        if let Some((count, card, marked)) = parse_line(line) {
+            put(&mut w, count, card, marked || section == Section::Commander);
+        }
+    }
+    w
+}
+
+/// One line: `[count[x]] name [(SET) [number]] [*F*|*E*|*A*]... [[Category]] [#tag]...`
+/// Returns the count, the card, and whether it's marked as the commander.
+fn parse_line(line: &str) -> Option<(u32, WantedCard, bool)> {
+    let mut rest = line;
+    // Count: "1", "1x" or "1 x".
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    let mut count = 1;
+    if digits > 0 {
+        let after = &rest[digits..];
+        let after = after.strip_prefix(['x', 'X']).unwrap_or(after);
+        if after.starts_with(' ') || after.is_empty() {
+            count = rest[..digits].parse().ok()?;
+            rest = after.trim_start();
+        }
+    }
+
+    // Archidekt categories: "[Ramp]", "[Commander{top}]", "[Maybeboard{noDeck}]".
+    let mut commander = false;
+    if let Some(open) = rest.find(" [") {
+        let cats = &rest[open + 2..];
+        let cats = &cats[..cats.find(']').unwrap_or(cats.len())];
+        let lower = cats.to_lowercase();
+        if lower.contains("nodeck") || lower.contains("maybeboard") || lower.contains("sideboard") {
+            return None;
+        }
+        commander = lower.split(',').any(|c| c.trim().starts_with("commander"));
+        rest = &rest[..open];
+    }
+    // Moxfield tags and Archidekt colour labels: " #tag", " ^Have,#37d67a^".
+    for cut in [" #", " ^"] {
+        if let Some(i) = rest.find(cut) {
+            rest = &rest[..i];
+        }
+    }
+    // Finish markers.
+    let mut finish = "nonfoil";
+    for (marker, f) in [("*F*", "foil"), ("*E*", "etched"), ("*A*", "")] {
+        if let Some(i) = rest.find(marker) {
+            if !f.is_empty() {
+                finish = f;
+            }
+            rest = rest[..i].trim_end();
+        }
+    }
+    let rest = rest.trim();
+
+    // "(SET) number" at the end. The set is a short code in brackets.
+    let ident = match rest.rfind(" (") {
+        Some(i) if rest[i + 2..].contains(')') => {
+            let close = i + 2 + rest[i + 2..].find(')').unwrap();
+            let set = &rest[i + 2..close];
+            let number = rest[close + 1..].trim();
+            let looks_like_set = (2..=6).contains(&set.len()) && set.chars().all(|c| c.is_ascii_alphanumeric());
+            let name = rest[..i].trim().to_string();
+            if !looks_like_set {
+                Ident::Name(rest.to_string())
+            } else if number.is_empty() || number.contains(' ') {
+                Ident::Name(name)
+            } else {
+                Ident::Printing { name, set: set.to_lowercase(), number: number.to_string() }
+            }
+        }
+        _ => Ident::Name(rest.to_string()),
+    };
+    if ident.name().is_some_and(str::is_empty) {
+        return None;
+    }
+    Some((count, WantedCard { ident, finish }, commander))
+}
+
+/// Splits one CSV row, honouring quotes.
+fn csv_row(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                out.last_mut().unwrap().push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => out.push(String::new()),
+            _ => out.last_mut().unwrap().push(c),
+        }
+    }
+    out
+}
+
+/// Moxfield's CSV (and anything with Count and Name columns).
+fn parse_csv(text: &str) -> Result<Wanted, String> {
+    let mut lines = text.lines();
+    let header = csv_row(lines.next().unwrap_or(""));
+    let col = |name: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
+    let (Some(c_count), Some(c_name)) = (col("Count"), col("Name")) else {
+        return Err("The CSV has no Count and Name columns.".into());
+    };
+    let c_set = col("Edition").or_else(|| col("Set Code")).or_else(|| col("Set"));
+    let c_num = col("Collector Number");
+    let c_foil = col("Foil");
+    let c_tags = col("Tags");
+    let mut w = Wanted::default();
+    for line in lines.filter(|l| !l.trim().is_empty()) {
+        let row = csv_row(line);
+        let get = |c: Option<usize>| c.and_then(|i| row.get(i)).map(|s| s.trim()).unwrap_or("");
+        let name = get(Some(c_name)).to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let count = get(Some(c_count)).parse().unwrap_or(1);
+        let (set, number) = (get(c_set).to_lowercase(), get(c_num).to_string());
+        let ident = if !set.is_empty() && !number.is_empty() {
+            Ident::Printing { name, set, number }
+        } else {
+            Ident::Name(name)
+        };
+        let finish = match get(c_foil).to_lowercase().as_str() {
+            "foil" | "true" | "yes" => "foil",
+            "etched" => "etched",
+            _ => "nonfoil",
+        };
+        let commander = get(c_tags).to_lowercase().contains("commander");
+        put(&mut w, count, WantedCard { ident, finish }, commander);
+    }
+    Ok(w)
+}
+
+// ------------------------------------------------------------ share links
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 3);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let vals: Vec<u32> =
+        s.bytes().map(|c| B64.iter().position(|b| *b == c).map(|p| p as u32)).collect::<Option<_>>()?;
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, v)| n | (v << (18 - 6 * i)));
+        for i in 0..chunk.len() - 1 {
+            out.push((n >> (16 - 8 * i)) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn id_bytes(id: &str) -> Option<[u8; 16]> {
+    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn id_string(b: &[u8]) -> String {
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// The deck as a link that opens it in the web version.
+pub fn share_link(deck: &Deck) -> String {
+    let mut b = vec![1u8];
+    b.extend(id_bytes(&deck.commander_id).unwrap_or_default());
+    b.push(deck.land_target() as u8);
+    b.push(u8::from(deck.auto_basics));
+    let basics: Vec<(u8, u8)> = deck
+        .basics
+        .iter()
+        .filter_map(|(name, n)| {
+            let i = deck::BASICS.iter().position(|(_, b)| b == name)?;
+            Some((i as u8, (*n).min(255) as u8))
+        })
+        .collect();
+    b.push(basics.len() as u8);
+    for (i, n) in basics {
+        b.extend([i, n]);
+    }
+    for c in &deck.cards {
+        let Some(id) = id_bytes(&c.id) else { continue };
+        b.extend(id);
+        b.push(match c.finish() {
+            "foil" => 1,
+            "etched" => 2,
+            _ => 0,
+        });
+    }
+    format!("{SITE}{LINK_KEY}{}", b64_encode(&b))
+}
+
+fn decode_link(code: &str) -> Result<Wanted, String> {
+    let bad = || "That share link is damaged or incomplete (was all of it copied?).".to_string();
+    let b = b64_decode(code).ok_or_else(bad)?;
+    if b.first() != Some(&1) {
+        return Err("That share link is from a newer version of the app; reload the page.".into());
+    }
+    if b.len() < 20 {
+        return Err(bad());
+    }
+    let mut w = Wanted {
+        commander: Some(WantedCard { ident: Ident::Id(id_string(&b[1..17])), finish: "nonfoil" }),
+        land_target: Some(u32::from(b[17])),
+        auto_basics: Some(b[18] & 1 == 1),
+        ..Default::default()
+    };
+    let kinds = usize::from(b[19]);
+    let mut at = 20;
+    for _ in 0..kinds {
+        let (i, n) = (*b.get(at).ok_or_else(bad)?, *b.get(at + 1).ok_or_else(bad)?);
+        let (_, name) = deck::BASICS.get(usize::from(i)).ok_or_else(bad)?;
+        w.basics.insert(name.to_string(), u32::from(n));
+        at += 2;
+    }
+    let cards = &b[at..];
+    if cards.len() % 17 != 0 {
+        return Err(bad());
+    }
+    for rec in cards.chunks(17) {
+        let finish = match rec[16] {
+            1 => "foil",
+            2 => "etched",
+            _ => "nonfoil",
+        };
+        w.cards.push(WantedCard { ident: Ident::Id(id_string(&rec[..16])), finish });
+    }
+    Ok(w)
+}
+
+// -------------------------------------------------------------- resolving
+
+/// The list with every card looked up.
+pub struct Resolved {
+    pub commander: Option<(Card, &'static str)>,
+    pub cards: Vec<(Card, &'static str)>,
+    pub basics: BTreeMap<String, u32>,
+    pub land_target: Option<u32>,
+    pub auto_basics: Option<bool>,
+    /// What Scryfall didn't know, as the list wrote it.
+    pub not_found: Vec<String>,
+}
+
+fn identifier(ident: &Ident) -> serde_json::Value {
+    match ident {
+        Ident::Id(id) => serde_json::json!({ "id": id }),
+        Ident::Printing { set, number, .. } => serde_json::json!({ "set": set, "collector_number": number }),
+        Ident::Name(n) => serde_json::json!({ "name": n }),
+    }
+}
+
+/// Whether Scryfall's card is the one the list asked for. Names match on the
+/// front face too: lists often write "Bala Ged Recovery" for the MDFC.
+fn matches(ident: &Ident, card: &Card) -> bool {
+    let name_ok = |n: &str| {
+        card.name.eq_ignore_ascii_case(n) || card.name.split(" // ").next().is_some_and(|f| f.eq_ignore_ascii_case(n))
+    };
+    match ident {
+        Ident::Id(id) => card.id == *id,
+        // The name must agree too: a wrong number would otherwise quietly
+        // bring in a different card (CMM 400 is Myr Sire, not Sol Ring).
+        Ident::Printing { set, number, name } => {
+            card.set == *set && card.collector_number == *number && name_ok(name)
+        }
+        Ident::Name(n) => name_ok(n),
+    }
+}
+
+/// Looks up `idents` in batches of 75. Returns each one's card, if found.
+async fn look_up(idents: &[Ident]) -> Result<Vec<Option<Card>>, String> {
+    let mut out = Vec::with_capacity(idents.len());
+    for chunk in idents.chunks(75) {
+        let found = scryfall::collection(chunk.iter().map(identifier).collect()).await?;
+        out.extend(chunk.iter().map(|i| found.iter().find(|c| matches(i, c)).cloned()));
+    }
+    Ok(out)
+}
+
+pub async fn resolve(w: Wanted) -> Result<Resolved, String> {
+    let wanted: Vec<WantedCard> = w.commander.iter().cloned().chain(w.cards.iter().cloned()).collect();
+    let idents: Vec<Ident> = wanted.iter().map(|c| c.ident.clone()).collect();
+    let mut found = look_up(&idents).await?;
+    // A printing Scryfall doesn't know (a typo'd number, a set code another
+    // site spells differently): try the name alone.
+    let retry: Vec<usize> = (0..wanted.len())
+        .filter(|i| found[*i].is_none() && matches!(wanted[*i].ident, Ident::Printing { .. }))
+        .collect();
+    if !retry.is_empty() {
+        let by_name: Vec<Ident> =
+            retry.iter().map(|i| Ident::Name(wanted[*i].ident.name().unwrap_or("").to_string())).collect();
+        for (i, card) in retry.iter().zip(look_up(&by_name).await?) {
+            found[*i] = card;
+        }
+    }
+    let mut not_found = Vec::new();
+    let mut commander = None;
+    let mut cards: Vec<(Card, &'static str)> = Vec::new();
+    for (i, (want, card)) in wanted.iter().zip(found).enumerate() {
+        match card {
+            // The marked commander, if any, is the first one asked for.
+            Some(c) if i == 0 && w.commander.is_some() => commander = Some((c, want.finish)),
+            Some(c) => cards.push((c, want.finish)),
+            None => not_found.push(want.ident.label()),
+        }
+    }
+    Ok(Resolved {
+        commander,
+        cards,
+        basics: w.basics,
+        land_target: w.land_target,
+        auto_basics: w.auto_basics,
+        not_found,
+    })
+}
+
+/// Could lead a Commander deck: a legendary creature, or a card that says
+/// it can be your commander.
+pub fn can_be_commander(c: &Card) -> bool {
+    let t = c.type_line.as_deref().unwrap_or("");
+    let front = t.split(" // ").next().unwrap_or(t);
+    (front.contains("Legendary") && front.contains("Creature"))
+        || c.oracle_text.as_deref().is_some_and(|o| o.contains("can be your commander"))
+}
+
+/// Every card that could be the commander: the marked one first, then any
+/// in the list that qualify, in list order.
+pub fn commander_choices(r: &Resolved) -> Vec<Card> {
+    let mut out: Vec<Card> = r.commander.iter().map(|(c, _)| c.clone()).collect();
+    out.extend(r.cards.iter().map(|(c, _)| c).filter(|c| can_be_commander(c)).cloned());
+    out
+}
+
+/// The deck, with `commander` leading it (taken out of the 99 if it's there).
+pub fn build(r: &Resolved, commander: &Card) -> Deck {
+    let mut d = Deck::new(&commander.id, &commander.name);
+    for (c, finish) in r.commander.iter().chain(r.cards.iter()) {
+        if c.name == commander.name {
+            continue;
+        }
+        if d.add(&c.id, &c.name, c.type_line.clone()) {
+            d.set_printing(&c.name, &c.id, &c.set, &c.collector_number, &c.finishes);
+            if c.finishes.iter().any(|f| f == finish) {
+                d.set_finish(&c.name, finish);
+            }
+        }
+    }
+    d.basics = r.basics.clone();
+    // A list with its own basics keeps them as they are; one without gets
+    // them filled in to the land total.
+    d.auto_basics = r.auto_basics.unwrap_or(r.basics.is_empty());
+    if let Some(t) = r.land_target {
+        d.set_land_target(t);
+    } else if !d.auto_basics {
+        d.set_land_target(d.land_count());
+    }
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(name: &str) -> WantedCard {
+        WantedCard { ident: Ident::Name(name.into()), finish: "nonfoil" }
+    }
+
+    #[test]
+    fn moxfield_text_lines() {
+        let w = parse("1 Sol Ring (CMM) 400 *F*\n1x Arcane Signet\n3 Forest\n1 Bala Ged Recovery (ZNR) 180 #Land").unwrap();
+        assert_eq!(
+            w.cards[0],
+            WantedCard {
+                ident: Ident::Printing { name: "Sol Ring".into(), set: "cmm".into(), number: "400".into() },
+                finish: "foil"
+            }
+        );
+        assert_eq!(w.cards[1], card("Arcane Signet"));
+        assert_eq!(w.basics["Forest"], 3);
+        assert!(matches!(&w.cards[2].ident, Ident::Printing { number, .. } if number == "180"));
+        assert_eq!(w.commander, None);
+    }
+
+    #[test]
+    fn archidekt_commander_and_maybeboard() {
+        let w = parse(
+            "1x Atraxa, Praetors' Voice (c16) 28 [Commander{top}]\n\
+             1x Sol Ring (cmm) 400 *E* [Ramp] ^Have,#37d67a^\n\
+             1x Not In Deck (abc) 1 [Maybeboard{noDeck}{noPrice}]",
+        )
+        .unwrap();
+        assert!(matches!(&w.commander, Some(WantedCard { ident: Ident::Printing { name, .. }, .. }) if name == "Atraxa, Praetors' Voice"));
+        assert_eq!(w.cards.len(), 1);
+        assert_eq!(w.cards[0].finish, "etched");
+    }
+
+    #[test]
+    fn sections() {
+        let w = parse("Commander\n1 Atraxa, Praetors' Voice\n\nDeck\n1 Sol Ring\n\nSideboard\n1 Lightning Bolt").unwrap();
+        assert_eq!(w.commander, Some(card("Atraxa, Praetors' Voice")));
+        assert_eq!(w.cards, vec![card("Sol Ring")]);
+    }
+
+    #[test]
+    fn names_with_brackets_and_no_count() {
+        let w = parse("Erase (Not the Urza's Legacy One)\nSol Ring").unwrap();
+        assert_eq!(w.cards, vec![card("Erase (Not the Urza's Legacy One)"), card("Sol Ring")]);
+    }
+
+    #[test]
+    fn moxfield_csv() {
+        let w = parse(
+            "Count,Tradelist Count,Name,Edition,Condition,Language,Foil,Tags,Last Modified,Collector Number,Alter,Proxy,Purchase Price\n\
+             1,0,\"Atraxa, Praetors' Voice\",c16,Near Mint,English,,,,28,False,False,\n\
+             1,0,Sol Ring,cmm,Near Mint,English,foil,,,400,False,False,\n\
+             12,0,Forest,,Near Mint,English,,,,,False,False,",
+        )
+        .unwrap();
+        assert!(matches!(&w.cards[0].ident, Ident::Printing { name, .. } if name == "Atraxa, Praetors' Voice"));
+        assert_eq!(w.cards[1].finish, "foil");
+        assert_eq!(w.basics["Forest"], 12);
+    }
+
+    #[test]
+    fn link_round_trip() {
+        let mut d = Deck::new("e4a9d3c5-7b1a-4d2e-9f00-0123456789ab", "Cmd");
+        d.add("1d4e8c2b-0000-4000-8000-00000000000a", "A", None);
+        d.add("2d4e8c2b-0000-4000-8000-00000000000b", "B", None);
+        d.set_finish("B", "etched");
+        d.change_basic("Swamp", 17);
+        d.change_basic("Forest", 18);
+        d.auto_basics = false;
+        d.set_land_target(37);
+        let link = share_link(&d);
+        assert!(link.starts_with("https://mtgjim.com/edh/#deck="));
+        let w = parse(&format!("look: {link} ")).unwrap();
+        assert_eq!(w.commander.unwrap().ident, Ident::Id(d.commander_id.clone()));
+        assert_eq!(w.cards[0].ident, Ident::Id("1d4e8c2b-0000-4000-8000-00000000000a".into()));
+        assert_eq!(w.cards[1].finish, "etched");
+        assert_eq!(w.basics["Swamp"], 17);
+        assert_eq!(w.basics["Forest"], 18);
+        assert_eq!(w.land_target, Some(37));
+        assert_eq!(w.auto_basics, Some(false));
+        // A full deck stays a manageable length.
+        assert!(b64_encode(&[0u8; 20 + 99 * 17]).len() < 2300);
+        assert!(parse("https://mtgjim.com/edh/#deck=AQ").is_err());
+    }
+
+    #[test]
+    fn base64_lengths() {
+        for n in 0..10 {
+            let bytes: Vec<u8> = (0..n).map(|i: u8| i.wrapping_mul(97).wrapping_add(200)).collect();
+            assert_eq!(b64_decode(&b64_encode(&bytes)).unwrap(), bytes, "{n} bytes");
+        }
+    }
+
+    /// Hits Scryfall: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_resolve() {
+        let w = parse(
+            "1x Atraxa, Praetors' Voice (c16) 28 [Commander{top}]\n1 Sol Ring (cmm) 400 *F*\n\
+             1 Bala Ged Recovery\n1 Arcane Signet (zzz) 999\n1 Not A Real Card\n10 Forest",
+        )
+        .unwrap();
+        let r = scryfall::block(resolve(w)).unwrap();
+        assert_eq!(r.commander.as_ref().unwrap().0.name, "Atraxa, Praetors' Voice");
+        let names: Vec<&str> = r.cards.iter().map(|(c, _)| c.name.as_str()).collect();
+        assert_eq!(names, ["Sol Ring", "Bala Ged Recovery // Bala Ged Sanctuary", "Arcane Signet"]);
+        assert_eq!(r.not_found, ["Not A Real Card"]);
+        let d = build(&r, &r.commander.as_ref().unwrap().0);
+        assert_eq!(d.cards[0].finish(), "foil");
+        assert_eq!(d.basics["Forest"], 10);
+        assert!(!d.auto_basics);
+
+        // Round trip through a share link: same commander, cards, finishes.
+        let again = scryfall::block(resolve(parse(&share_link(&d)).unwrap())).unwrap();
+        let d2 = build(&again, &again.commander.as_ref().unwrap().0);
+        assert_eq!(d2.commander_name, "Atraxa, Praetors' Voice");
+        let cards = |d: &Deck| d.cards.iter().map(|c| (c.name.clone(), c.id.clone(), c.finish().to_string())).collect::<Vec<_>>();
+        assert_eq!(cards(&d2), cards(&d));
+        assert_eq!(d2.basics, d.basics);
+        assert!(again.not_found.is_empty());
+    }
+}

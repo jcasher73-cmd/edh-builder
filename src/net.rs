@@ -87,6 +87,26 @@ pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<Option<T>, Strin
     }
 }
 
+/// Fetch a file's raw bytes (card images for the deck picture).
+pub async fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    throttle().await;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let resp = agent().get(url).call().map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let resp = ehttp::fetch_async(ehttp::Request::get(url)).await?;
+        if !resp.ok {
+            return Err(format!("HTTP {} {}", resp.status, resp.status_text));
+        }
+        Ok(resp.bytes)
+    }
+}
+
 /// POST a JSON body and decode the JSON reply (Scryfall's `/cards/collection`).
 pub async fn post_json<T: DeserializeOwned>(url: &str, body: &serde_json::Value) -> Result<T, String> {
     throttle().await;

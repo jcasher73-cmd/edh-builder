@@ -7,8 +7,10 @@
 
 mod budget;
 mod deck;
+mod deckimage;
 mod deckview;
 mod edhrec;
+mod importer;
 #[cfg(not(target_arch = "wasm32"))]
 mod inventory_ui;
 mod manabase;
@@ -17,6 +19,7 @@ mod manapool;
 mod net;
 mod prices;
 mod scryfall;
+mod share;
 mod storage;
 mod stats;
 mod template;
@@ -62,6 +65,8 @@ enum Msg {
     ManaLands(Result<Vec<Card>, String>),
     /// MDFCs in one commander's colours.
     Mdfcs { commander_id: String, result: Result<Vec<Card>, String> },
+    /// A pasted list or share link, looked up on Scryfall.
+    Imported(Result<importer::Resolved, String>),
     /// The most played mana rocks in one commander's colours.
     Rocks { commander_id: String, result: Result<Vec<Card>, String> },
     /// Every printing of one card, for the Version window.
@@ -134,6 +139,36 @@ fn fit_window<'a>(ctx: &egui::Context, window: egui::Window<'a>, width: f32) -> 
     }
 }
 
+/// Where the Import window is.
+enum ImportState {
+    /// Pasting; with the last error, if any.
+    Editing(Option<String>),
+    /// Looking this many cards up.
+    Resolving(usize),
+    Ready { resolved: importer::Resolved, choices: Vec<Card>, pick: usize },
+}
+
+/// A share link the page was opened with (`…/edh/#deck=…`), taken out of
+/// the address bar so a reload doesn't offer it again.
+#[cfg(target_arch = "wasm32")]
+fn take_share_link() -> Option<String> {
+    let window = eframe::web_sys::window()?;
+    let hash = window.location().hash().ok()?;
+    if !hash.starts_with("#deck=") {
+        return None;
+    }
+    let path = window.location().pathname().ok()?;
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&eframe::wasm_bindgen::JsValue::NULL, "", Some(&path));
+    }
+    Some(hash)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn take_share_link() -> Option<String> {
+    None
+}
+
 struct App {
     tab: Tab,
     /// Which Deck builder panel a phone is showing.
@@ -185,6 +220,13 @@ struct App {
     mana_rocks: (String, manabase::Lands),
 
     stats_open: bool,
+    /// The Share window: open, and its format and options.
+    share_open: bool,
+    share: share::State,
+    /// The Import window.
+    import_open: bool,
+    import_text: String,
+    import: ImportState,
     /// How the Deck view tab is showing the deck.
     view: deckview::Settings,
     template_open: bool,
@@ -246,6 +288,11 @@ impl App {
             mana_mdfcs: (String::new(), manabase::Lands::NotLoaded),
             mana_rocks: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
+            share_open: false,
+            share: share::State::default(),
+            import_open: false,
+            import_text: String::new(),
+            import: ImportState::Editing(None),
             view: deckview::Settings::load(),
             template_open: false,
             template_suggest: (String::new(), template::Suggestions::Loading),
@@ -258,7 +305,149 @@ impl App {
         theme::apply(ctx, theme::saved());
         app.choose_price_source(prices::saved_choice(), ctx);
         app.start_search(ctx); // open on the most popular commanders
+        // Opened from a share link: show what it holds.
+        if let Some(link) = take_share_link() {
+            app.import_text = link;
+            app.import_open = true;
+            app.read_import(ctx);
+        }
         app
+    }
+
+    /// Import's "Read list": parses the text, then looks the cards up.
+    fn read_import(&mut self, ctx: &egui::Context) {
+        match importer::parse(&self.import_text) {
+            Err(e) => self.import = ImportState::Editing(Some(e)),
+            Ok(wanted) => {
+                self.import = ImportState::Resolving(wanted.cards.len() + usize::from(wanted.commander.is_some()));
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                net::spawn(async move {
+                    let _ = tx.send(Msg::Imported(importer::resolve(wanted).await));
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    /// The Import window: paste, look up, check, open.
+    fn import_window(&mut self, ctx: &egui::Context) {
+        if !self.import_open {
+            return;
+        }
+        let mut open = true;
+        let mut read = false;
+        let mut back = false;
+        let mut chosen: Option<(Card, deck::Deck)> = None;
+        fit_window(ctx, egui::Window::new("Import a deck"), 460.0).open(&mut open).show(ctx, |ui| match &mut self.import {
+            ImportState::Editing(error) => {
+                ui.label(
+                    RichText::new(
+                        "Paste a deck list or a share link. Moxfield, Archidekt, MTGO/Arena and plain \
+                         \"1 Sol Ring\" lists all work, as does Moxfield's CSV.",
+                    )
+                    .weak(),
+                );
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.import_text)
+                            .hint_text("1 Atraxa, Praetors' Voice\n1 Sol Ring\n…")
+                            .desired_rows(12)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                if let Some(e) = error {
+                    ui.colored_label(theme::error(), e.as_str());
+                }
+                read = ui.add_enabled(!self.import_text.trim().is_empty(), egui::Button::new("Read list")).clicked();
+            }
+            ImportState::Resolving(n) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Looking up {n} cards on Scryfall…"));
+                });
+            }
+            ImportState::Ready { resolved, choices, pick } => {
+                if choices.is_empty() {
+                    ui.colored_label(
+                        theme::error(),
+                        "No card in the list can be a commander. Put the commander under a \"Commander\" line, \
+                         or add it to the list.",
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Commander:");
+                        egui::ComboBox::from_id_salt("import-commander")
+                            .selected_text(choices[*pick].name.as_str())
+                            .show_ui(ui, |ui| {
+                                for (i, c) in choices.iter().enumerate() {
+                                    ui.selectable_value(pick, i, c.name.as_str());
+                                }
+                            });
+                    });
+                    let cmd = &choices[*pick];
+                    let deck = importer::build(resolved, cmd);
+                    let basics: u32 = deck.basics.values().sum();
+                    ui.label(format!(
+                        "{} cards and {basics} basic lands: {} in all.{}",
+                        deck.cards.len(),
+                        deck.count(),
+                        if deck.auto_basics { " Basics will be filled in to the land total." } else { "" }
+                    ));
+                    let outside: Vec<&str> = resolved
+                        .cards
+                        .iter()
+                        .map(|(c, _)| c)
+                        .filter(|c| c.name != cmd.name && !manabase::fits(&c.color_identity, &cmd.color_identity))
+                        .map(|c| c.name.as_str())
+                        .collect();
+                    if !outside.is_empty() {
+                        ui.colored_label(
+                            theme::warn(),
+                            format!("Outside {}'s colours: {}", cmd.name, outside.join(", ")),
+                        );
+                    }
+                    let saved = deck::Deck::load(&cmd.id, &cmd.name);
+                    if !saved.cards.is_empty() {
+                        ui.colored_label(
+                            theme::warn(),
+                            format!("This replaces your saved deck for {} ({} cards).", cmd.name, saved.cards.len()),
+                        );
+                    }
+                    if ui.button("Open deck").clicked() {
+                        chosen = Some((cmd.clone(), deck));
+                    }
+                }
+                if !resolved.not_found.is_empty() {
+                    egui::CollapsingHeader::new(format!("{} not found on Scryfall", resolved.not_found.len()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for n in &resolved.not_found {
+                                ui.label(n);
+                            }
+                        });
+                }
+                back = ui.button("Back to the list").clicked();
+            }
+        });
+        if read {
+            self.read_import(ctx);
+        }
+        if back {
+            self.import = ImportState::Editing(None);
+        }
+        if let Some((cmd, deck)) = chosen {
+            match deck.save() {
+                Ok(()) => {
+                    self.choose_commander(cmd, ctx);
+                    self.tab = Tab::Builder;
+                    self.import = ImportState::Editing(None);
+                    self.import_text.clear();
+                    open = false;
+                }
+                Err(e) => self.import = ImportState::Editing(Some(format!("Couldn't save the deck: {e}"))),
+            }
+        }
+        self.import_open = open;
     }
 
     /// Scryfall does the legality work: `is:commander` means "may lead a deck"
@@ -404,11 +593,19 @@ impl App {
     /// Template's "Complete deck": adds them all, saves once, and looks up
     /// their categories in one batch (4 requests per 15 cards) rather than
     /// 4 requests each.
-    fn add_many_to_deck(&mut self, picks: Vec<template::Pick>, ctx: &egui::Context) {
-        let Some(deck) = &mut self.deck else { return };
+    fn add_many_to_deck(&mut self, picks: Vec<template::Pick>, basics: u32, ctx: &egui::Context) {
+        let (Some(deck), Some(cmd)) = (&mut self.deck, &self.commander) else { return };
         let added: Vec<template::Pick> =
             picks.into_iter().filter(|p| deck.add(&p.id, &p.name, p.type_line.clone())).collect();
-        if added.is_empty() {
+        // Basics to reach the land total (automatic basics off), split
+        // evenly across the commander's colours.
+        let kinds = deck::basics_for(&cmd.color_identity);
+        for i in 0..basics as usize {
+            if let Some(land) = kinds.get(i % kinds.len().max(1)) {
+                deck.change_basic(land, 1);
+            }
+        }
+        if added.is_empty() && basics == 0 {
             return;
         }
         let commander_id = deck.commander_id.clone();
@@ -889,7 +1086,7 @@ impl App {
                 }
                 template::Edit::MatchLands(n) => self.apply_deck_edit(DeckEdit::LandTarget(n)),
                 template::Edit::Add { id, name, type_line } => self.add_to_deck(id, name, type_line, ctx),
-                template::Edit::AddMany(picks) => self.add_many_to_deck(picks, ctx),
+                template::Edit::AddMany(picks, basics) => self.add_many_to_deck(picks, basics, ctx),
                 template::Edit::OpenManaBase => self.open_mana_base(ctx),
                 template::Edit::RetrySuggestions => self.load_template_suggestions(ctx),
             }
@@ -931,6 +1128,15 @@ impl App {
                     if current {
                         self.budget_prices_loading = false;
                     }
+                }
+                Msg::Imported(result) => {
+                    self.import = match result {
+                        Err(e) => ImportState::Editing(Some(format!("Couldn't look the cards up: {e}"))),
+                        Ok(resolved) => {
+                            let choices = importer::commander_choices(&resolved);
+                            ImportState::Ready { resolved, choices, pick: 0 }
+                        }
+                    };
                 }
                 Msg::RandomCommander(result) => {
                     self.picking_random = false;
@@ -1398,6 +1604,11 @@ impl App {
             if ui.button("Template…").on_hover_text(hint).clicked() {
                 self.template_open = true;
             }
+            let hint = "Copy or save the deck for Moxfield, Archidekt, TCGplayer and others";
+            if ui.button("Share…").on_hover_text(hint).clicked() {
+                self.share_open = true;
+                self.share.deck_changed();
+            }
         });
         ui.separator();
 
@@ -1527,9 +1738,14 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Inventory, RichText::new("My inventory").heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     theme::menu(ui);
+                    let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
+                    if ui.button("📥 Import").on_hover_text(hint).clicked() {
+                        self.import_open = true;
+                    }
                 });
             });
         });
+        self.import_window(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if self.tab == Tab::Inventory {
             self.inventory.show(ctx);
@@ -1574,6 +1790,13 @@ impl eframe::App for App {
             self.stats_open = open;
         }
         self.template_window(ctx);
+        if let (true, Some(deck), Some(cmd)) = (self.share_open, &self.deck, &self.commander) {
+            let mut open = true;
+            fit_window(ctx, egui::Window::new(format!("Share: {}", cmd.name)), 460.0)
+                .open(&mut open)
+                .show(ctx, |ui| share::show(ui, &mut self.share, deck, cmd));
+            self.share_open = open;
+        }
     }
 }
 
