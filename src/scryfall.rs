@@ -20,6 +20,30 @@ pub struct Card {
     pub edhrec_rank: Option<u32>,
     #[serde(default)]
     pub prices: Prices,
+    /// Mana value (of the front face, for a double-faced card).
+    #[serde(default)]
+    pub cmc: f32,
+    /// Colours of mana it can make ("W", "U", "B", "R", "G", "C"). Scryfall
+    /// leaves the field out for cards that make none; an Option also copes
+    /// if it ever sends `null`, which a plain Vec would choke on.
+    #[serde(default)]
+    pub produced_mana: Option<Vec<String>>,
+    /// Which printing this is: set code ("cmm"), set name, number in the set.
+    #[serde(default)]
+    pub set: String,
+    #[serde(default)]
+    pub set_name: String,
+    #[serde(default)]
+    pub collector_number: String,
+    #[serde(default)]
+    pub released_at: String,
+    /// What this printing was made in: "nonfoil", "foil", "etched".
+    #[serde(default)]
+    pub finishes: Vec<String>,
+    /// On Wizards' Game Changers list (limits it to Commander brackets 3+).
+    /// Scryfall keeps this current; 53 cards on 2026-11-29.
+    #[serde(default)]
+    pub game_changer: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,6 +62,8 @@ struct ImageUris {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Prices {
     pub usd: Option<String>,
+    pub usd_foil: Option<String>,
+    pub usd_etched: Option<String>,
 }
 
 impl Card {
@@ -93,6 +119,14 @@ pub struct SearchPage {
 /// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
 pub fn card(id: &str) -> Result<Option<Card>, String> {
     net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id)))
+}
+
+/// Every paper printing of a card, newest first. One page holds 175, more
+/// than any non-basic card has (Sol Ring: 140 on 2026-11-29).
+pub fn printings(name: &str) -> Result<Vec<Card>, String> {
+    let q = format!("!\"{name}\" unique:prints -is:digital");
+    let url = format!("{API}/cards/search?q={}&order=released&dir=desc", urlencoding::encode(&q));
+    Ok(net::get_json::<SearchPage>(&url)?.unwrap_or_default().data)
 }
 
 /// One page (up to 175 cards), most-played first.

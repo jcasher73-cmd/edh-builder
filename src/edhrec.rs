@@ -80,6 +80,37 @@ pub fn slug(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+#[derive(Debug, Deserialize)]
+struct CardPage {
+    container: CardContainer,
+}
+
+#[derive(Debug, Deserialize)]
+struct CardContainer {
+    json_dict: CardDict,
+}
+
+#[derive(Debug, Deserialize)]
+struct CardDict {
+    card: CardInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct CardInfo {
+    #[serde(default)]
+    salt: f32,
+}
+
+/// EDHREC's salt score for a card: how much players dislike facing it, the
+/// average of user votes from 0 (not at all) to 4 (very). Read from the
+/// card's own page (about 150 KB), as commander pages don't carry it. A card
+/// EDHREC has no page for counts as 0. Checked on 2026-11-29: Sol Ring 1.59,
+/// Cyclonic Rift 2.35, Llanowar Elves 0.25.
+pub fn card_salt(name: &str) -> Result<f32, String> {
+    let url = format!("https://json.edhrec.com/pages/cards/{}.json", slug(name));
+    Ok(net::get_json::<CardPage>(&url)?.map(|p| p.container.json_dict.card.salt).unwrap_or(0.0))
+}
+
 /// `Ok(None)` when EDHREC has no page for this commander (new or rarely played).
 pub fn commander_lists(name: &str) -> Result<Option<Vec<CardList>>, String> {
     let url = format!("https://json.edhrec.com/pages/commanders/{}.json", slug(name));
@@ -96,6 +127,18 @@ mod tests {
         assert_eq!(slug("Kenrith, the Returned King"), "kenrith-the-returned-king");
         assert_eq!(slug("Lim-Dûl the Necromancer"), "lim-dul-the-necromancer");
         assert_eq!(slug("Esika, Chieftain of the Wild // Esika's Chariot"), "esika-chieftain-of-the-wild");
+    }
+
+    /// Hits EDHREC: `cargo test -- --ignored`. Catches its card pages changing.
+    #[test]
+    #[ignore]
+    fn live_salt() {
+        let rift = super::card_salt("Cyclonic Rift").unwrap();
+        assert!(rift > 1.5, "Cyclonic Rift salt {rift}");
+        // Double-faced: the page is under the front face's name.
+        let esika = super::card_salt("Esika, God of the Tree // The Prismatic Bridge").unwrap();
+        assert!(esika > 0.0, "Esika salt {esika}");
+        println!("Cyclonic Rift {rift:.2}, Esika {esika:.2}");
     }
 
     /// Hits the real site, so it's opt-in: `cargo test -- --ignored`.

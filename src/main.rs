@@ -12,6 +12,8 @@ mod manabase;
 mod manapool;
 mod net;
 mod scryfall;
+mod stats;
+mod versions;
 
 use eframe::egui::{self, Color32, RichText};
 use edhrec::{CardList, CardView};
@@ -30,15 +32,23 @@ enum Msg {
     Commanders { generation: u64, result: Result<scryfall::SearchPage, String> },
     Suggestions { commander_id: String, result: Result<Suggestions, String> },
     /// A deck card's type line, looked up after it was added.
-    CardType { commander_id: String, name: String, type_line: Option<String> },
+    /// Either half may be missing if its lookup failed.
+    CardDetails { commander_id: String, name: String, details: Option<deck::Details>, salt: Option<f32> },
+    CommanderSalt { commander_id: String, salt: Option<f32> },
     /// The Mana base window's fixed lands, looked up once.
     ManaLands(Result<Vec<Card>, String>),
+    /// MDFCs in one commander's colours.
+    Mdfcs { commander_id: String, result: Result<Vec<Card>, String> },
+    /// Every printing of one card, for the Version window.
+    Printings { name: String, result: Result<Vec<Card>, String> },
 }
 
 /// A click in the deck panel, applied once drawing is done.
 enum DeckEdit {
     Remove(String),
     Basic(&'static str, i32),
+    LandTarget(u32),
+    AutoBasics(bool),
 }
 
 enum Suggestions {
@@ -90,6 +100,14 @@ struct App {
 
     mana_open: bool,
     mana_lands: manabase::Lands,
+    /// Which commander's MDFCs these are, and the search's state.
+    mana_mdfcs: (String, manabase::Lands),
+
+    stats_open: bool,
+
+    /// The deck card whose Version window is open, and its printings.
+    version_card: Option<String>,
+    printings: (String, versions::Printings),
 }
 
 impl App {
@@ -116,6 +134,10 @@ impl App {
             deck_error: None,
             mana_open: false,
             mana_lands: manabase::Lands::NotLoaded,
+            mana_mdfcs: (String::new(), manabase::Lands::NotLoaded),
+            stats_open: false,
+            version_card: None,
+            printings: (String::new(), versions::Printings::Loading),
         };
         app.start_search(ctx); // open on the most popular commanders
         app
@@ -170,13 +192,25 @@ impl App {
             ctx.clone(),
         );
         // Each commander keeps its own deck; pick up where it was left.
-        let deck = deck::Deck::load(&card.id, &card.name);
+        let mut deck = deck::Deck::load(&card.id, &card.name);
+        // A new deck starts with its basics already filled in. Not saved yet:
+        // just looking at a commander shouldn't leave a deck file behind.
+        deck.rebalance_basics(&deck::basics_for(&card.color_identity));
         let untyped: Vec<(String, String)> =
-            deck.cards.iter().filter(|c| c.type_line.is_none()).map(|c| (c.id.clone(), c.name.clone())).collect();
+            deck.cards.iter().filter(|c| c.needs_details()).map(|c| (c.id.clone(), c.name.clone())).collect();
+        let need_commander_salt = deck.commander_salt.is_none();
         self.deck = Some(deck);
         self.deck_error = None;
         for (card_id, card_name) in untyped {
-            self.look_up_type(&card.id, card_id, card_name, &ctx);
+            self.look_up_details(&card.id, card_id, card_name, &ctx);
+        }
+        if need_commander_salt {
+            let (commander_id, n, tx, ctx) = (card.id.clone(), card.name.clone(), self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let salt = edhrec::card_salt(&n).ok();
+                let _ = tx.send(Msg::CommanderSalt { commander_id, salt });
+                ctx.request_repaint();
+            });
         }
         self.commander = Some(card);
         std::thread::spawn(move || {
@@ -196,27 +230,35 @@ impl App {
         });
     }
 
-    /// Adds a card to the deck (ignored if it's already there) and saves.
-    /// EDHREC's lists carry no card types, so those are looked up on Scryfall.
+    /// Adds a card to the deck (ignored if it's already there) and saves,
+    /// then looks the card up on Scryfall for its mana cost and the like
+    /// (EDHREC's lists don't even carry its type).
     fn add_to_deck(&mut self, id: String, name: String, type_line: Option<String>, ctx: &egui::Context) {
         let Some(deck) = &mut self.deck else { return };
-        let needs_type = type_line.is_none();
         if !deck.add(&id, &name, type_line) {
             return;
         }
         let commander_id = deck.commander_id.clone();
         self.save_deck();
-        if needs_type {
-            self.look_up_type(&commander_id, id, name, ctx);
-        }
+        self.look_up_details(&commander_id, id, name, ctx);
     }
 
-    fn look_up_type(&self, commander_id: &str, card_id: String, name: String, ctx: &egui::Context) {
+    fn look_up_details(&self, commander_id: &str, card_id: String, name: String, ctx: &egui::Context) {
         let (commander_id, tx, ctx) = (commander_id.to_string(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            // A failed lookup just leaves the card under "Other".
-            let type_line = scryfall::card(&card_id).ok().flatten().and_then(|c| c.type_line);
-            let _ = tx.send(Msg::CardType { commander_id, name, type_line });
+            // A failed lookup leaves the card under "Other" and out of the
+            // stats; it's tried again next time the deck is opened.
+            let details = scryfall::card(&card_id).ok().flatten().map(|c| deck::Details {
+                mana_cost: c.mana_cost(),
+                type_line: c.type_line,
+                cmc: c.cmc,
+                produced_mana: c.produced_mana.unwrap_or_default(),
+                set: c.set,
+                collector_number: c.collector_number,
+                game_changer: c.game_changer,
+            });
+            let salt = edhrec::card_salt(&name).ok();
+            let _ = tx.send(Msg::CardDetails { commander_id, name, details, salt });
             ctx.request_repaint();
         });
     }
@@ -226,6 +268,8 @@ impl App {
         match edit {
             DeckEdit::Remove(name) => deck.remove(&name),
             DeckEdit::Basic(land, delta) => deck.change_basic(land, delta),
+            DeckEdit::LandTarget(n) => deck.set_land_target(n),
+            DeckEdit::AutoBasics(on) => deck.auto_basics = on,
         }
         self.save_deck();
     }
@@ -243,7 +287,23 @@ impl App {
         }
     }
 
+    /// MDFCs depend on the commander's colours, so they're searched per
+    /// commander: when the window first shows a commander, or on "Try again".
+    fn load_mdfcs(&mut self, ctx: &egui::Context) {
+        let Some(cmd) = &self.commander else { return };
+        self.mana_mdfcs = (cmd.id.clone(), manabase::Lands::Loading);
+        let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = manabase::load_mdfcs(&identity);
+            let _ = tx.send(Msg::Mdfcs { commander_id, result });
+            ctx.request_repaint();
+        });
+    }
+
     fn mana_base_window(&mut self, ctx: &egui::Context) {
+        if self.commander.as_ref().is_some_and(|c| c.id != self.mana_mdfcs.0) {
+            self.load_mdfcs(ctx);
+        }
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
         let utility = match &self.suggestions {
             SuggestState::Edhrec { lists, .. } => Some(manabase::top_utility(lists)),
@@ -256,7 +316,14 @@ impl App {
             .default_width(380.0)
             .default_height(560.0)
             .show(ctx, |ui| {
-                edits = manabase::show(ui, deck, &cmd.color_identity, &self.mana_lands, utility.as_deref());
+                edits = manabase::show(
+                    ui,
+                    deck,
+                    &cmd.color_identity,
+                    &self.mana_lands,
+                    &self.mana_mdfcs.1,
+                    utility.as_deref(),
+                );
             });
         self.mana_open = open;
         for edit in edits {
@@ -264,12 +331,69 @@ impl App {
                 manabase::Edit::Add { id, name, type_line } => self.add_to_deck(id, name, type_line, ctx),
                 manabase::Edit::Remove(name) => self.apply_deck_edit(DeckEdit::Remove(name)),
                 manabase::Edit::Reload => self.open_mana_base(ctx),
+                manabase::Edit::LandTarget(n) => self.apply_deck_edit(DeckEdit::LandTarget(n)),
+                manabase::Edit::AutoBasics(on) => self.apply_deck_edit(DeckEdit::AutoBasics(on)),
+                manabase::Edit::ReloadMdfcs => self.load_mdfcs(ctx),
             }
         }
     }
 
+    /// Opens the Version window for a deck card, fetching its printings
+    /// unless they're the ones already loaded.
+    fn open_versions(&mut self, name: String, ctx: &egui::Context) {
+        if self.printings.0 != name || matches!(self.printings.1, versions::Printings::Failed(_)) {
+            self.printings = (name.clone(), versions::Printings::Loading);
+            let (n, tx, ctx) = (name.clone(), self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let result = scryfall::printings(&n);
+                let _ = tx.send(Msg::Printings { name: n, result });
+                ctx.request_repaint();
+            });
+        }
+        self.version_card = Some(name);
+    }
+
+    fn versions_window(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.version_card.clone() else { return };
+        // Closed if the card has been removed from the deck meanwhile.
+        let Some(card) = self.deck.as_ref().and_then(|d| d.cards.iter().find(|c| c.name == name)) else {
+            self.version_card = None;
+            return;
+        };
+        let mut open = true;
+        let mut edits = Vec::new();
+        egui::Window::new(format!("Version: {name}"))
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| edits = versions::show(ui, card, &self.printings.1));
+        if !open {
+            self.version_card = None;
+        }
+        for edit in edits {
+            match edit {
+                versions::Edit::Reload => self.open_versions(name.clone(), ctx),
+                versions::Edit::Finish(f) => {
+                    if let Some(d) = &mut self.deck {
+                        d.set_finish(&name, &f);
+                    }
+                    self.save_deck();
+                }
+                versions::Edit::Printing { id, set, number, finishes } => {
+                    if let Some(d) = &mut self.deck {
+                        d.set_printing(&name, &id, &set, &number, &finishes);
+                    }
+                    self.save_deck();
+                }
+            }
+        }
+    }
+
+    /// Every change to the deck ends here: top the basics back up to the land
+    /// target (if that's switched on), then save.
     fn save_deck(&mut self) {
-        if let Some(deck) = &self.deck {
+        let basics = deck::basics_for(self.commander.as_ref().map(|c| c.color_identity.as_slice()).unwrap_or(&[]));
+        if let Some(deck) = &mut self.deck {
+            deck.rebalance_basics(&basics);
             self.deck_error = deck.save().err();
         }
     }
@@ -301,21 +425,46 @@ impl App {
                         Err(e) => SuggestState::Failed(e),
                     };
                 }
+                Msg::Mdfcs { commander_id, result } if commander_id == self.mana_mdfcs.0 => {
+                    self.mana_mdfcs.1 = match result {
+                        Ok(cards) => manabase::Lands::Loaded(cards),
+                        Err(e) => manabase::Lands::Failed(e),
+                    };
+                }
+                Msg::Mdfcs { .. } => {} // for a commander no longer shown
+                Msg::Printings { name, result } if name == self.printings.0 => {
+                    self.printings.1 = match result {
+                        Ok(list) => versions::Printings::Loaded(list),
+                        Err(e) => versions::Printings::Failed(e),
+                    };
+                }
+                Msg::Printings { .. } => {} // another card was clicked since
                 Msg::ManaLands(result) => {
                     self.mana_lands = match result {
                         Ok(cards) => manabase::Lands::Loaded(cards),
                         Err(e) => manabase::Lands::Failed(e),
                     };
                 }
-                Msg::CardType { commander_id, name, type_line } => {
-                    let Some(type_line) = type_line else { continue };
+                Msg::CommanderSalt { commander_id, salt: Some(salt) } => {
+                    if let Some(deck) = self.deck.as_mut().filter(|d| d.commander_id == commander_id) {
+                        deck.commander_salt = Some(salt);
+                        // Kept in memory; saved with the deck's next change.
+                    }
+                }
+                Msg::CommanderSalt { .. } => {}
+                Msg::CardDetails { commander_id, name, details, salt } => {
                     match &mut self.deck {
                         Some(deck) if deck.commander_id == commander_id => {
-                            deck.set_type_line(&name, type_line);
+                            if let Some(details) = details {
+                                deck.set_details(&name, &details);
+                            }
+                            if let Some(salt) = salt {
+                                deck.set_salt(&name, salt);
+                            }
                             self.save_deck();
                         }
                         // Its deck was switched away from first. Nothing lost:
-                        // untyped cards are looked up again when it's reopened.
+                        // cards without details are looked up when it's reopened.
                         _ => {}
                     }
                 }
@@ -547,6 +696,7 @@ impl App {
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
         let mut edits = Vec::new();
         let mut open_mana = false;
+        let mut open_version = None;
 
         let count = deck.count();
         let colour = if count > deck::DECK_SIZE {
@@ -561,12 +711,23 @@ impl App {
         if count > deck::DECK_SIZE {
             ui.colored_label(Color32::LIGHT_RED, format!("{} too many", count - deck::DECK_SIZE));
         }
+        ui.label(format!("Lands: {} / {}", deck.land_count(), deck.land_target()))
+            .on_hover_text("Lands in the deck / the total set in Mana base");
+        let game_changers =
+            deck.cards.iter().filter(|c| c.is_game_changer()).count() + usize::from(cmd.game_changer);
+        ui.label(format!("Game Changers: {game_changers}")).on_hover_text(stats::bracket_note(game_changers));
         if let Some(e) = &self.deck_error {
             ui.colored_label(Color32::LIGHT_RED, format!("Not saved: {e}"));
         }
-        if ui.button("Mana base…").on_hover_text("Triomes, shock lands, fetch lands and utility lands").clicked() {
-            open_mana = true;
-        }
+        ui.horizontal(|ui| {
+            let mana = ui.button("Mana base…").on_hover_text("Land total, triomes, shock, fetch, MDFC and utility lands");
+            if mana.clicked() {
+                open_mana = true;
+            }
+            if ui.button("Stats…").on_hover_text("Mana curve, average mana value and colours").clicked() {
+                self.stats_open = true;
+            }
+        });
         ui.separator();
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -581,7 +742,27 @@ impl App {
                         if ui.small_button("×").on_hover_text("Remove from deck").clicked() {
                             edits.push(DeckEdit::Remove(c.name.clone()));
                         }
-                        card_name(ui, &c.name, &scryfall::image_url_for_id(&c.id));
+                        let url = scryfall::image_url_for_id(&c.id);
+                        let resp = ui
+                            .add(egui::Label::new(&c.name).sense(egui::Sense::click()))
+                            .on_hover_ui(move |ui| {
+                                ui.add(egui::Image::new(url.as_str()).max_width(240.0));
+                                ui.label(RichText::new("Click to pick the version and foil").weak());
+                            });
+                        if resp.clicked() {
+                            open_version = Some(c.name.clone());
+                        }
+                        let mut tag = c.printing_label();
+                        if c.finish() != "nonfoil" {
+                            tag.push_str(if c.finish() == "etched" { " ✦ etched" } else { " ✦ foil" });
+                        }
+                        if c.is_game_changer() {
+                            ui.label(RichText::new("GC").small().strong().color(Color32::from_rgb(230, 160, 60)))
+                                .on_hover_text("Game Changer");
+                        }
+                        if !tag.is_empty() {
+                            ui.label(RichText::new(tag).weak().small());
+                        }
                     });
                 }
                 ui.add_space(6.0);
@@ -590,13 +771,18 @@ impl App {
             let basics = deck::basics_for(&cmd.color_identity);
             let total: u32 = basics.iter().map(|b| deck.basic(b)).sum();
             ui.strong(format!("Basic lands ({total})"));
+            let by_hand = !deck.auto_basics;
+            let why = "Filled in automatically to reach your land total. \
+                       To set them by hand, untick \"Fill the rest with basics automatically\" in Mana base.";
             for land in basics {
                 ui.horizontal(|ui| {
-                    if ui.small_button("−").clicked() {
+                    let minus = ui.add_enabled(by_hand, egui::Button::new("−").small());
+                    if minus.on_disabled_hover_text(why).clicked() {
                         edits.push(DeckEdit::Basic(land, -1));
                     }
                     ui.label(format!("{:>2}", deck.basic(land)));
-                    if ui.small_button("+").clicked() {
+                    let plus = ui.add_enabled(by_hand, egui::Button::new("+").small());
+                    if plus.on_disabled_hover_text(why).clicked() {
                         edits.push(DeckEdit::Basic(land, 1));
                     }
                     ui.label(land);
@@ -614,6 +800,9 @@ impl App {
         }
         if open_mana {
             self.open_mana_base(ui.ctx());
+        }
+        if let Some(name) = open_version {
+            self.open_versions(name, ui.ctx());
         }
     }
 }
@@ -659,6 +848,15 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| self.main_panel(ui));
         if self.mana_open {
             self.mana_base_window(ctx);
+        }
+        self.versions_window(ctx);
+        if let (true, Some(deck), Some(cmd)) = (self.stats_open, &self.deck, &self.commander) {
+            let mut open = true;
+            egui::Window::new(format!("Deck stats: {}", cmd.name))
+                .open(&mut open)
+                .default_width(420.0)
+                .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer));
+            self.stats_open = open;
         }
     }
 }

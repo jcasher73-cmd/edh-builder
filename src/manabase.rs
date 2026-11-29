@@ -13,7 +13,7 @@
 //! first time the window opens, for their pictures, types and colours.
 //! All 30 names checked against Scryfall on 2026-11-29.
 
-use crate::deck::Deck;
+use crate::deck::{self, Deck};
 use crate::edhrec::{CardList, CardView};
 use crate::net;
 use crate::scryfall::{self, Card};
@@ -77,6 +77,12 @@ pub enum Edit {
     Remove(String),
     /// "Try again" after the Scryfall lookup failed.
     Reload,
+    /// "Try again" after the MDFC search failed.
+    ReloadMdfcs,
+    /// The land slider moved.
+    LandTarget(u32),
+    /// The "Fill the rest with basics automatically" box.
+    AutoBasics(bool),
 }
 
 /// All 30 fixed lands in one Scryfall request (its limit is 75 per request).
@@ -97,6 +103,29 @@ pub fn load() -> Result<Vec<Card>, String> {
     net::send_json::<Reply>("POST", "https://api.scryfall.com/cards/collection", &[], Some(&body))
         .map(|r| r.data)
         .map_err(|e| e.message)
+}
+
+/// Modal double-faced cards with a land side (spell // land, and the
+/// land // land Pathways) inside the commander's colour identity, most played
+/// first. 60 exist as of 2026-11-29, well under one search page.
+pub fn mdfc_query(identity: &[String]) -> String {
+    let ci = if identity.is_empty() { "c".to_string() } else { identity.concat() };
+    format!("is:mdfc t:land legal:commander id<={ci}")
+}
+
+pub fn load_mdfcs(identity: &[String]) -> Result<Vec<Card>, String> {
+    scryfall::search(&mdfc_query(identity)).map(|p| p.data)
+}
+
+/// What an MDFC's front is: "Instant", "Creature", or "Land" for a Pathway.
+fn front_kind(type_line: &str) -> String {
+    let front = type_line.split(" // ").next().unwrap_or(type_line);
+    let types = front.split(" — ").next().unwrap_or(front).trim();
+    if types == "Land" {
+        "Land on both sides".to_string()
+    } else {
+        format!("{types} / land")
+    }
 }
 
 /// Every colour of the card is one of the commander's.
@@ -147,8 +176,17 @@ fn pick(cards: &[Card], names: &[&str], keep: impl Fn(&Card) -> bool) -> Vec<Ite
 
 /// The window's contents. `utility` is `None` while EDHREC's data isn't
 /// available for this commander (still loading, or no page).
-pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], lands: &Lands, utility: Option<&[CardView]>) -> Vec<Edit> {
+pub fn show(
+    ui: &mut egui::Ui,
+    deck: &Deck,
+    identity: &[String],
+    lands: &Lands,
+    mdfcs: &Lands,
+    utility: Option<&[CardView]>,
+) -> Vec<Edit> {
     let mut edits = Vec::new();
+    land_target(ui, deck, identity, &mut edits);
+    ui.separator();
     egui::ScrollArea::vertical().show(ui, |ui| {
         match lands {
             Lands::NotLoaded | Lands::Loading => {
@@ -177,6 +215,39 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], lands: &Lands, 
                     "None fit: a colourless commander has no colour for a fetch land to find.");
             }
         }
+
+        ui.strong("MDFCs");
+        match mdfcs {
+            Lands::NotLoaded | Lands::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Finding MDFCs in your colours…");
+                });
+            }
+            Lands::Failed(e) => {
+                ui.colored_label(egui::Color32::LIGHT_RED, format!("Couldn't find MDFCs: {e}"));
+                if ui.button("Try again").clicked() {
+                    edits.push(Edit::ReloadMdfcs);
+                }
+            }
+            Lands::Loaded(cards) if cards.is_empty() => {
+                ui.label(RichText::new("None fit: every MDFC with a land side has a colour.").weak());
+            }
+            Lands::Loaded(cards) => {
+                let items: Vec<Item> = cards
+                    .iter()
+                    .map(|c| Item { detail: c.type_line.as_deref().map(front_kind), ..Item::from_card(c) })
+                    .collect();
+                let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+                egui::CollapsingHeader::new(format!(
+                    "{} in your colours, most played first ({in_deck} in deck)",
+                    items.len()
+                ))
+                .id_salt("mdfcs")
+                .show(ui, |ui| rows(ui, deck, &mut edits, &items));
+            }
+        }
+        ui.add_space(10.0);
 
         ui.strong("Utility lands");
         match utility {
@@ -207,6 +278,43 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], lands: &Lands, 
         }
     });
     edits
+}
+
+/// The total-lands slider, how far the deck is from it, and the fill button.
+fn land_target(ui: &mut egui::Ui, deck: &Deck, identity: &[String], edits: &mut Vec<Edit>) {
+    let mut target = deck.land_target();
+    ui.horizontal(|ui| {
+        ui.strong("Total lands");
+        let slider = egui::Slider::new(&mut target, deck::LAND_TARGET_MIN..=deck::LAND_TARGET_MAX);
+        if ui.add(slider).changed() {
+            edits.push(Edit::LandTarget(target));
+        }
+    });
+
+    let have = deck.land_count();
+    let mut status = match have.cmp(&target) {
+        std::cmp::Ordering::Less => format!("Lands in deck: {have} of {target}, {} to go", target - have),
+        std::cmp::Ordering::Equal => format!("Lands in deck: {have} of {target}, done"),
+        std::cmp::Ordering::Greater => format!("Lands in deck: {have} of {target}, {} over", have - target),
+    };
+    let spell_lands = deck.spell_land_count();
+    if spell_lands > 0 {
+        status.push_str(&format!(" (+{spell_lands} spell/land MDFC{})", if spell_lands == 1 { "" } else { "s" }));
+    }
+    ui.label(status).on_hover_text(
+        "Spell/land MDFCs aren't counted as lands, since you'll often cast the spell side. \
+         Pathways are lands on both sides, so they are counted.",
+    );
+
+    let mut auto = deck.auto_basics;
+    let hint = format!(
+        "Keeps the basics at {target} minus your other lands, split evenly across {}. \
+         Turn off to set basics by hand in the deck panel.",
+        deck::basics_for(identity).join(", ")
+    );
+    if ui.checkbox(&mut auto, "Fill the rest with basics automatically").on_hover_text(hint).changed() {
+        edits.push(Edit::AutoBasics(auto));
+    }
 }
 
 fn section(
@@ -281,6 +389,24 @@ mod tests {
         let n = |names: &[&str]| pick(&cards, names, |c| fits(&c.color_identity, &atraxa)).len();
         assert_eq!(n(&TRIOMES), 4, "Atraxa: Indatha, Zagoth, Spara's HQ, Raffine's Tower");
         assert_eq!(n(&SHOCKS), 6, "Atraxa: every pair of W, U, B, G");
+    }
+
+    #[test]
+    fn mdfc_query_and_labels() {
+        assert_eq!(mdfc_query(&id("WUBG")), "is:mdfc t:land legal:commander id<=WUBG");
+        assert_eq!(mdfc_query(&[]), "is:mdfc t:land legal:commander id<=c");
+        assert_eq!(front_kind("Sorcery // Land"), "Sorcery / land");
+        assert_eq!(front_kind("Creature — Elf Druid // Land"), "Creature / land");
+        assert_eq!(front_kind("Land // Land"), "Land on both sides");
+    }
+
+    /// Hits Scryfall: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_mdfcs_fit_identity() {
+        let green = load_mdfcs(&id("G")).unwrap();
+        assert!(green.len() >= 8, "only {}", green.len());
+        assert!(green.iter().all(|c| fits(&c.color_identity, &id("G"))));
     }
 
     #[test]

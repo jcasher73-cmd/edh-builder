@@ -15,6 +15,11 @@ use std::path::PathBuf;
 
 pub const DECK_SIZE: u32 = 100;
 
+/// The Mana base window's land slider: its range and where a new deck starts.
+pub const LAND_TARGET_MIN: u32 = 25;
+pub const LAND_TARGET_MAX: u32 = 45;
+pub const LAND_TARGET_DEFAULT: u32 = 35;
+
 /// The basic land for each colour, plus Wastes for colourless commanders.
 pub const BASICS: [(&str, &str); 6] = [
     ("W", "Plains"),
@@ -47,11 +52,79 @@ pub struct DeckCard {
     /// then, or if that lookup failed.
     #[serde(default)]
     pub type_line: Option<String>,
+    /// Mana value; `None` until looked up (decks saved before the Stats
+    /// window existed have none, and get it on their next opening).
+    #[serde(default)]
+    pub cmc: Option<f32>,
+    /// Front-face mana cost, e.g. "{2}{W}{U}".
+    #[serde(default)]
+    pub mana_cost: Option<String>,
+    /// Colours of mana it makes.
+    #[serde(default)]
+    pub produced_mana: Vec<String>,
+    /// The printing `id` points at: set code and number, e.g. "cmm", "400".
+    #[serde(default)]
+    pub set: Option<String>,
+    #[serde(default)]
+    pub collector_number: Option<String>,
+    /// "nonfoil", "foil" or "etched". `None` = non-foil.
+    #[serde(default)]
+    pub finish: Option<String>,
+    /// On the Game Changers list. `None` until looked up.
+    #[serde(default)]
+    pub game_changer: Option<bool>,
+    /// EDHREC salt score, 0 to 4. `None` until looked up.
+    #[serde(default)]
+    pub salt: Option<f32>,
+}
+
+/// What's looked up on Scryfall for each card after it's added.
+#[derive(Debug, Clone)]
+pub struct Details {
+    pub type_line: Option<String>,
+    pub cmc: f32,
+    pub mana_cost: String,
+    pub produced_mana: Vec<String>,
+    pub set: String,
+    pub collector_number: String,
+    pub game_changer: bool,
 }
 
 impl DeckCard {
+    /// Something still to look up (cards saved by an older version of the app
+    /// lack the newer fields, and get them on the deck's next opening).
+    pub fn needs_details(&self) -> bool {
+        self.cmc.is_none() || self.game_changer.is_none() || self.salt.is_none()
+    }
+
+    pub fn is_game_changer(&self) -> bool {
+        self.game_changer == Some(true)
+    }
+
+    pub fn finish(&self) -> &str {
+        self.finish.as_deref().unwrap_or("nonfoil")
+    }
+
+    /// "CMM 400", or "" until the printing is known.
+    pub fn printing_label(&self) -> String {
+        match (&self.set, &self.collector_number) {
+            (Some(s), Some(n)) => format!("{} {n}", s.to_uppercase()),
+            (Some(s), None) => s.to_uppercase(),
+            _ => String::new(),
+        }
+    }
+
     pub fn group(&self) -> &'static str {
         self.type_line.as_deref().map(group_for).unwrap_or("Other")
+    }
+
+    /// A land on its front face, so land creatures (Dryad Arbor) count too.
+    /// Unknown until its type has been looked up.
+    pub fn is_land(&self) -> bool {
+        self.type_line.as_deref().is_some_and(|t| {
+            let front = t.split(" // ").next().unwrap_or(t);
+            front.split(" — ").next().unwrap_or(front).split_whitespace().any(|w| w == "Land")
+        })
     }
 }
 
@@ -64,6 +137,21 @@ pub struct Deck {
     /// Basic land name -> how many.
     #[serde(default)]
     pub basics: BTreeMap<String, u32>,
+    /// How many lands the deck is aiming for (the Mana base slider).
+    /// `None` = never set: `LAND_TARGET_DEFAULT`.
+    #[serde(default)]
+    pub land_target: Option<u32>,
+    /// Basics are kept at (land target - other lands), split evenly across
+    /// the commander's colours. Off: basics are set by hand.
+    #[serde(default = "yes")]
+    pub auto_basics: bool,
+    /// The commander's EDHREC salt score. `None` until looked up.
+    #[serde(default)]
+    pub commander_salt: Option<f32>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Deck {
@@ -71,6 +159,7 @@ impl Deck {
         Self {
             commander_id: commander_id.to_string(),
             commander_name: commander_name.to_string(),
+            auto_basics: true,
             ..Default::default()
         }
     }
@@ -91,17 +180,66 @@ impl Deck {
         if self.contains(name) {
             return false;
         }
-        self.cards.push(DeckCard { id: id.to_string(), name: name.to_string(), type_line });
+        self.cards.push(DeckCard {
+            id: id.to_string(),
+            name: name.to_string(),
+            type_line,
+            cmc: None,
+            mana_cost: None,
+            produced_mana: Vec::new(),
+            set: None,
+            collector_number: None,
+            finish: None,
+            game_changer: None,
+            salt: None,
+        });
         true
+    }
+
+    pub fn set_salt(&mut self, name: &str, salt: f32) {
+        for c in self.cards.iter_mut().filter(|c| c.name == name) {
+            c.salt = Some(salt);
+        }
+    }
+
+    /// Switches a card to another printing. If its finish wasn't made in
+    /// that printing, it takes the first that was (non-foil if possible).
+    pub fn set_printing(&mut self, name: &str, id: &str, set: &str, number: &str, finishes: &[String]) {
+        for c in self.cards.iter_mut().filter(|c| c.name == name) {
+            c.id = id.to_string();
+            c.set = Some(set.to_string());
+            c.collector_number = Some(number.to_string());
+            if !finishes.is_empty() && !finishes.iter().any(|f| f == c.finish()) {
+                let pick = if finishes.iter().any(|f| f == "nonfoil") { "nonfoil" } else { finishes[0].as_str() };
+                c.finish = Some(pick.to_string());
+            }
+        }
+    }
+
+    pub fn set_finish(&mut self, name: &str, finish: &str) {
+        for c in self.cards.iter_mut().filter(|c| c.name == name) {
+            c.finish = Some(finish.to_string());
+        }
     }
 
     pub fn remove(&mut self, name: &str) {
         self.cards.retain(|c| c.name != name);
     }
 
-    pub fn set_type_line(&mut self, name: &str, type_line: String) {
+    pub fn set_details(&mut self, name: &str, d: &Details) {
         for c in self.cards.iter_mut().filter(|c| c.name == name) {
-            c.type_line = Some(type_line.clone());
+            if d.type_line.is_some() {
+                c.type_line = d.type_line.clone();
+            }
+            c.cmc = Some(d.cmc);
+            c.mana_cost = Some(d.mana_cost.clone());
+            c.produced_mana = d.produced_mana.clone();
+            c.game_changer = Some(d.game_changer);
+            // Only fill the printing in; never undo one picked by hand.
+            if c.set.is_none() {
+                c.set = Some(d.set.clone());
+                c.collector_number = Some(d.collector_number.clone());
+            }
         }
     }
 
@@ -115,6 +253,56 @@ impl Deck {
             self.basics.remove(land);
         } else {
             self.basics.insert(land.to_string(), n);
+        }
+    }
+
+    /// Lands in the deck: land cards plus basics. The commander never counts
+    /// (it's a creature or planeswalker).
+    pub fn land_count(&self) -> u32 {
+        self.cards.iter().filter(|c| c.is_land()).count() as u32 + self.basics.values().sum::<u32>()
+    }
+
+    /// Spell-on-the-front, land-on-the-back cards (Bala Ged Recovery). Not in
+    /// `land_count`, since they're cast as spells, but worth showing next to
+    /// it: many players count them as about half a land.
+    pub fn spell_land_count(&self) -> u32 {
+        self.cards
+            .iter()
+            .filter(|c| {
+                !c.is_land()
+                    && c.type_line.as_deref().is_some_and(|t| {
+                        t.split(" // ").nth(1).is_some_and(|back| back.split_whitespace().any(|w| w == "Land"))
+                    })
+            })
+            .count() as u32
+    }
+
+    pub fn land_target(&self) -> u32 {
+        self.land_target.unwrap_or(LAND_TARGET_DEFAULT)
+    }
+
+    pub fn set_land_target(&mut self, n: u32) {
+        self.land_target = Some(n.clamp(LAND_TARGET_MIN, LAND_TARGET_MAX));
+    }
+
+    /// With `auto_basics` on, sets the basics to exactly what's needed to
+    /// reach `land_target`: (target - other lands), split evenly across
+    /// `lands` (the commander's basic types), any odd ones going to the first
+    /// in the list. Basics of other types are removed. None if the other lands
+    /// already reach the target. Run after every change to the deck.
+    pub fn rebalance_basics(&mut self, lands: &[&str]) {
+        if !self.auto_basics || lands.is_empty() {
+            return;
+        }
+        let others = self.land_count() - self.basics.values().sum::<u32>();
+        let want = self.land_target().saturating_sub(others);
+        let (each, extra) = (want / lands.len() as u32, want as usize % lands.len());
+        self.basics.clear();
+        for (i, land) in lands.iter().enumerate() {
+            let n = each + u32::from(i < extra);
+            if n > 0 {
+                self.basics.insert(land.to_string(), n);
+            }
         }
     }
 
@@ -231,6 +419,109 @@ mod tests {
         assert_eq!(d.count(), 1 + 1 + 2);
         d.remove("Sol Ring");
         assert_eq!(d.count(), 3);
+    }
+
+    #[test]
+    fn land_count_and_fill() {
+        let mut d = Deck::new("c", "Cmd");
+        assert_eq!(d.land_target(), LAND_TARGET_DEFAULT);
+        d.add("1", "Command Tower", Some("Land".into()));
+        d.add("2", "Dryad Arbor", Some("Land Creature — Forest Dryad".into()));
+        d.add("3", "Sol Ring", Some("Artifact".into()));
+        d.add("4", "Not looked up yet", None);
+        // "Land" in a subtype or the back face doesn't make a land.
+        d.add("5", "Spell // Land", Some("Instant // Land".into()));
+        assert_eq!(d.land_count(), 2);
+        assert_eq!(d.spell_land_count(), 1, "Spell // Land");
+        d.add("6", "A Pathway // B Pathway", Some("Land // Land".into()));
+        assert_eq!((d.land_count(), d.spell_land_count()), (3, 1), "a pathway is a land, not a spell/land");
+        d.remove("A Pathway // B Pathway");
+
+        d.set_land_target(10);
+        assert_eq!(d.land_target(), LAND_TARGET_MIN, "clamped to the slider");
+    }
+
+    #[test]
+    fn basics_fill_the_rest_evenly() {
+        let wub = ["Plains", "Island", "Swamp"];
+        let basics = |d: &Deck| (d.basic("Plains"), d.basic("Island"), d.basic("Swamp"));
+        let mut d = Deck::new("c", "Cmd");
+        assert!(d.auto_basics);
+        d.rebalance_basics(&wub);
+        assert_eq!(basics(&d), (12, 12, 11), "35, the odd ones to the first in the list");
+        assert_eq!(d.land_count(), 35);
+
+        // Each land picked takes one basic's place.
+        d.add("1", "Command Tower", Some("Land".into()));
+        d.add("2", "Watery Grave", Some("Land — Island Swamp".into()));
+        d.add("3", "Sol Ring", Some("Artifact".into()));
+        d.rebalance_basics(&wub);
+        assert_eq!(basics(&d), (11, 11, 11));
+        assert_eq!(d.land_count(), 35);
+
+        // Slider down, then a hand-added Forest: both corrected.
+        d.set_land_target(29);
+        d.change_basic("Forest", 4);
+        d.rebalance_basics(&wub);
+        assert_eq!((basics(&d), d.basic("Forest")), ((9, 9, 9), 0));
+
+        // Other lands past the target: no basics at all.
+        d.set_land_target(LAND_TARGET_MIN);
+        for i in 0..30 {
+            d.add(&format!("l{i}"), &format!("Land {i}"), Some("Land".into()));
+        }
+        d.rebalance_basics(&wub);
+        assert_eq!(basics(&d), (0, 0, 0));
+
+        // Off: hands off the basics.
+        d.auto_basics = false;
+        d.change_basic("Island", 5);
+        d.rebalance_basics(&wub);
+        assert_eq!(d.basic("Island"), 5);
+    }
+
+    #[test]
+    fn printing_and_finish() {
+        let mut d = Deck::new("c", "Cmd");
+        d.add("old-id", "Sol Ring", None);
+        assert_eq!(d.cards[0].finish(), "nonfoil");
+        assert_eq!(d.cards[0].printing_label(), "");
+
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        d.set_printing("Sol Ring", "trc-id", "trc", "499", &f(&["nonfoil", "foil"]));
+        d.set_finish("Sol Ring", "foil");
+        assert_eq!((d.cards[0].id.as_str(), d.cards[0].printing_label()), ("trc-id", "TRC 499".to_string()));
+        assert_eq!(d.cards[0].finish(), "foil");
+
+        // Foil exists here too: kept.
+        d.set_printing("Sol Ring", "sld-id", "sld", "2132", &f(&["foil"]));
+        assert_eq!(d.cards[0].finish(), "foil");
+        // Non-foil only: switched.
+        d.set_printing("Sol Ring", "fdc-id", "fdc", "286", &f(&["nonfoil"]));
+        assert_eq!(d.cards[0].finish(), "nonfoil");
+        // Etched only, from non-foil: the one there is.
+        d.set_printing("Sol Ring", "e-id", "cmr", "472", &f(&["etched"]));
+        assert_eq!(d.cards[0].finish(), "etched");
+
+        // A later details lookup doesn't undo the pick.
+        let details = Details {
+            type_line: Some("Artifact".into()),
+            cmc: 1.0,
+            mana_cost: "{1}".into(),
+            produced_mana: vec![],
+            set: "c21".into(),
+            collector_number: "1".into(),
+            game_changer: false,
+        };
+        d.set_details("Sol Ring", &details);
+        assert_eq!(d.cards[0].printing_label(), "CMR 472");
+    }
+
+    #[test]
+    fn old_saved_decks_get_auto_basics() {
+        let d: Deck = serde_json::from_str(r#"{"commander_id":"c","commander_name":"Cmd"}"#).unwrap();
+        assert!(d.auto_basics);
+        assert_eq!(d.land_target(), 35);
     }
 
     #[test]

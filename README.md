@@ -20,19 +20,43 @@ From this folder:
 3. **Your deck** (right-hand panel). Click **+** next to any suggestion to add
    it; a card already in shows ✓ (one copy of each, Commander's singleton
    rule). Cards are grouped by type and count toward 100, commander included;
-   the count turns green at exactly 100 and red over it. Basic lands for the
-   commander's colours have − / + buttons. Each commander keeps its own deck,
-   saved after every change to `%APPDATA%\EDH Builder\decks\`, so picking a
-   commander again brings its deck back.
+   the count turns green at exactly 100 and red over it. Each commander keeps
+   its own deck, saved after every change to `%APPDATA%\EDH Builder\decks\`,
+   so picking a commander again brings its deck back.
+
+   Click a card in the deck to pick its **version**: every paper printing,
+   newest first, with set, number, year and price (hover one to see it), and
+   **Non-foil / Foil / Etched** for the finishes that printing was made in.
+   The deck shows each card's set and number, and ✦ for foil or etched.
 
    **Mana base…** (top of the deck panel) opens a window of land checkboxes;
    a ticked box means that land is in the deck:
+   - *Total lands* slider (25-45, starts at 35). With "Fill the rest with
+     basics automatically" ticked (the default), basics are kept at the total
+     minus your other lands, split evenly across the commander's colours, and
+     the deck panel's basic − / + buttons are greyed out; untick it to set
+     basics by hand. Spell/land MDFCs aren't counted as lands but are shown
+     beside the count.
    - *Triomes* (Ikoria and Streets of New Capenna) whose three colours all fit
      the commander, with an "Add all" box.
    - *Shock lands* whose two colours both fit, with an "Add all" box.
    - *Fetch lands* that find at least one of the commander's colours, with an
      "Add all" box.
+   - *MDFCs*: every modal double-faced card with a land side (spell // land,
+     and the land // land Pathways) inside the commander's colours, most
+     played first, in a drop-down.
    - *Utility lands*: a drop-down of EDHREC's ten most played for this commander.
+
+   **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
+   non-land cards (commander left out), and for each of the commander's
+   colours the coloured symbols in your spells' costs beside the lands that
+   make that colour. It also has:
+   - *Game Changers*: how many cards from Wizards' Game Changers list are in
+     the deck (commander included), which are, and what that means for the
+     Commander brackets (none in 1-2, up to 3 in Bracket 3). Also shown in the
+     deck panel, with a **GC** tag on each one.
+   - *Salt*: the deck's total EDHREC salt score (each card's 0-4 score added
+     up, commander included), the average per card, and the five saltiest.
 
 4. **My inventory** (tab at the top). Your Mana Pool store: search by name or set
    code (as you type a name, a dropdown suggests matching card names from your
@@ -55,10 +79,15 @@ Hover any card name to see the card.
   apart, per Scryfall's guidelines.
 - **Mana Pool** (manapool.com/api/v1): your seller inventory. Written against
   API spec v0.65.0 (2026-11-23), which says it may change without notice.
-- **EDHREC** (json.edhrec.com): synergy data. Not an official API; if suggestions
-  break, run `cargo test -- --ignored` to check whether its format changed.
+- **EDHREC** (json.edhrec.com): synergy data, and each card's salt score (from
+  the card's own page, one request per card added). Not an official API; if
+  suggestions or salt break, run `cargo test -- --ignored` to check whether its
+  format changed.
+- Game Changers come from Scryfall's `game_changer` flag, which follows
+  Wizards' list.
 
 ## Still to come
 
-Legality checks beyond count and singleton (banned cards, colour identity of cards added by hand), deck analysis, import/export,
-cheapest printings. Partner / background pairs aren't handled yet.
+Legality checks beyond count and singleton (banned cards, colour identity of cards added by hand),
+import/export, deck price total, versions for the commander and basic lands. Partner / background
+pairs aren't handled yet.
