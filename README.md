@@ -47,6 +47,13 @@ From this folder:
      played first, in a drop-down.
    - *Utility lands*: a drop-down of EDHREC's ten most played for this commander.
 
+   **Price**: the deck panel shows the deck's total, and Stats… adds the five
+   most expensive cards and any Scryfall has no price for. Each card is priced
+   at the version and finish picked for it (foil at the foil price), commander
+   included, basic lands not. TCGplayer market prices in US dollars via
+   Scryfall, fetched fresh each time a deck is opened (two requests for a
+   whole deck), never saved.
+
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's
    colours the coloured symbols in your spells' costs beside the lands that
@@ -89,5 +96,5 @@ Hover any card name to see the card.
 ## Still to come
 
 Legality checks beyond count and singleton (banned cards, colour identity of cards added by hand),
-import/export, deck price total, versions for the commander and basic lands. Partner / background
-pairs aren't handled yet.
+import/export, versions for the commander and basic lands. Partner / background pairs aren't
+handled yet.

@@ -116,6 +116,38 @@ pub struct SearchPage {
     pub data: Vec<Card>,
 }
 
+impl Prices {
+    /// The USD price for a finish ("nonfoil", "foil", "etched"), if Scryfall
+    /// has one. Scryfall's USD prices are TCGplayer market prices.
+    pub fn for_finish(&self, finish: &str) -> Option<f32> {
+        let s = match finish {
+            "foil" => &self.usd_foil,
+            "etched" => &self.usd_etched,
+            _ => &self.usd,
+        };
+        s.as_deref()?.parse().ok()
+    }
+}
+
+/// Many cards by Scryfall id, 75 per request (Scryfall's limit), so a whole
+/// deck takes two requests. Ids Scryfall doesn't know are left out.
+pub fn cards_by_id(ids: &[String]) -> Result<Vec<Card>, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        data: Vec<Card>,
+    }
+    let mut out = Vec::new();
+    for chunk in ids.chunks(75) {
+        let identifiers: Vec<serde_json::Value> = chunk.iter().map(|id| serde_json::json!({ "id": id })).collect();
+        let body = serde_json::json!({ "identifiers": identifiers });
+        let reply: Reply = net::send_json("POST", &format!("{API}/cards/collection"), &[], Some(&body))
+            .map_err(|e| e.message)?;
+        out.extend(reply.data);
+    }
+    Ok(out)
+}
+
 /// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
 pub fn card(id: &str) -> Result<Option<Card>, String> {
     net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id)))
@@ -133,4 +165,22 @@ pub fn printings(name: &str) -> Result<Vec<Card>, String> {
 pub fn search(query: &str) -> Result<SearchPage, String> {
     let url = format!("{API}/cards/search?q={}&order=edhrec", urlencoding::encode(query));
     Ok(net::get_json(&url)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Hits Scryfall: `cargo test -- --ignored`. 100 ids takes two requests
+    /// (75 + 25), so this checks the batching as well as the prices.
+    #[test]
+    #[ignore]
+    fn live_cards_by_id_in_batches() {
+        let page = super::search("legal:commander").unwrap();
+        let ids: Vec<String> = page.data.iter().take(100).map(|c| c.id.clone()).collect();
+        assert_eq!(ids.len(), 100);
+        let cards = super::cards_by_id(&ids).unwrap();
+        assert_eq!(cards.len(), 100);
+        let priced = cards.iter().filter(|c| c.prices.for_finish("nonfoil").is_some()).count();
+        assert!(priced > 80, "only {priced} of 100 have a price");
+        println!("{priced} of 100 priced; first: {} ${:?}", cards[0].name, cards[0].prices.for_finish("nonfoil"));
+    }
 }

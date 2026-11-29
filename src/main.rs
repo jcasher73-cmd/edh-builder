@@ -35,6 +35,8 @@ enum Msg {
     /// Either half may be missing if its lookup failed.
     CardDetails { commander_id: String, name: String, details: Option<deck::Details>, salt: Option<f32> },
     CommanderSalt { commander_id: String, salt: Option<f32> },
+    /// Scryfall prices, by card (printing) id.
+    Prices(Vec<(String, scryfall::Prices)>),
     /// The Mana base window's fixed lands, looked up once.
     ManaLands(Result<Vec<Card>, String>),
     /// MDFCs in one commander's colours.
@@ -108,6 +110,10 @@ struct App {
     /// The deck card whose Version window is open, and its printings.
     version_card: Option<String>,
     printings: (String, versions::Printings),
+
+    /// Scryfall prices by card (printing) id, for the deck price. In memory
+    /// only: fetched fresh each time a deck is opened.
+    prices: std::collections::HashMap<String, scryfall::Prices>,
 }
 
 impl App {
@@ -138,6 +144,7 @@ impl App {
             stats_open: false,
             version_card: None,
             printings: (String::new(), versions::Printings::Loading),
+            prices: std::collections::HashMap::new(),
         };
         app.start_search(ctx); // open on the most popular commanders
         app
@@ -199,6 +206,19 @@ impl App {
         let untyped: Vec<(String, String)> =
             deck.cards.iter().filter(|c| c.needs_details()).map(|c| (c.id.clone(), c.name.clone())).collect();
         let need_commander_salt = deck.commander_salt.is_none();
+        // Prices change daily, so they're fetched fresh rather than saved: the
+        // commander's came with the search, the rest in two requests at most.
+        self.prices.insert(deck.commander_id.clone(), card.prices.clone());
+        let ids: Vec<String> = deck.cards.iter().map(|c| c.id.clone()).collect();
+        if !ids.is_empty() {
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                if let Ok(cards) = scryfall::cards_by_id(&ids) {
+                    let _ = tx.send(Msg::Prices(cards.into_iter().map(|c| (c.id, c.prices)).collect()));
+                    ctx.request_repaint();
+                }
+            });
+        }
         self.deck = Some(deck);
         self.deck_error = None;
         for (card_id, card_name) in untyped {
@@ -248,7 +268,11 @@ impl App {
         std::thread::spawn(move || {
             // A failed lookup leaves the card under "Other" and out of the
             // stats; it's tried again next time the deck is opened.
-            let details = scryfall::card(&card_id).ok().flatten().map(|c| deck::Details {
+            let card = scryfall::card(&card_id).ok().flatten();
+            if let Some(c) = &card {
+                let _ = tx.send(Msg::Prices(vec![(c.id.clone(), c.prices.clone())]));
+            }
+            let details = card.map(|c| deck::Details {
                 mana_cost: c.mana_cost(),
                 type_line: c.type_line,
                 cmc: c.cmc,
@@ -378,7 +402,8 @@ impl App {
                     }
                     self.save_deck();
                 }
-                versions::Edit::Printing { id, set, number, finishes } => {
+                versions::Edit::Printing { id, set, number, finishes, prices } => {
+                    self.prices.insert(id.clone(), prices);
                     if let Some(d) = &mut self.deck {
                         d.set_printing(&name, &id, &set, &number, &finishes);
                     }
@@ -452,6 +477,7 @@ impl App {
                     }
                 }
                 Msg::CommanderSalt { .. } => {}
+                Msg::Prices(list) => self.prices.extend(list),
                 Msg::CardDetails { commander_id, name, details, salt } => {
                     match &mut self.deck {
                         Some(deck) if deck.commander_id == commander_id => {
@@ -716,6 +742,15 @@ impl App {
         let game_changers =
             deck.cards.iter().filter(|c| c.is_game_changer()).count() + usize::from(cmd.game_changer);
         ui.label(format!("Game Changers: {game_changers}")).on_hover_text(stats::bracket_note(game_changers));
+        let price = stats::price(deck, &self.prices);
+        let mut price_text = format!("Price: ${:.2}", price.total);
+        if price.loading > 0 {
+            price_text.push_str(" (still fetching)");
+        }
+        ui.label(price_text).on_hover_text(
+            "Each card at the version and finish you picked, commander included, basic lands not. \
+             TCGplayer market prices via Scryfall. Stats… lists the most expensive.",
+        );
         if let Some(e) = &self.deck_error {
             ui.colored_label(Color32::LIGHT_RED, format!("Not saved: {e}"));
         }
@@ -855,7 +890,7 @@ impl eframe::App for App {
             egui::Window::new(format!("Deck stats: {}", cmd.name))
                 .open(&mut open)
                 .default_width(420.0)
-                .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer));
+                .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &self.prices));
             self.stats_open = open;
         }
     }

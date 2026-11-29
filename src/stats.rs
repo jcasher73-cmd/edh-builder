@@ -8,7 +8,9 @@
 
 use crate::deck::{Deck, BASICS};
 use crate::manabase::FETCHES;
+use crate::scryfall::Prices;
 use eframe::egui::{self, Color32, RichText};
+use std::collections::HashMap;
 
 const COLOURS: [(&str, &str); 5] = [("W", "White"), ("U", "Blue"), ("B", "Black"), ("R", "Red"), ("G", "Green")];
 
@@ -37,6 +39,42 @@ pub struct Stats {
     pub saltiest: Vec<(String, f32)>,
     /// Cards still waiting for their salt score.
     pub salt_pending: u32,
+}
+
+/// The deck's price: each card at the printing and finish chosen for it,
+/// commander included, basic lands left out.
+#[derive(Debug, Default, PartialEq)]
+pub struct Price {
+    pub total: f32,
+    /// The five most expensive cards, dearest first.
+    pub dearest: Vec<(String, f32)>,
+    /// Cards Scryfall has no price for in the chosen finish.
+    pub unpriced: Vec<String>,
+    /// Cards whose prices haven't arrived yet.
+    pub loading: u32,
+}
+
+/// `prices`: Scryfall prices by card id (`id` is a printing, so this is the
+/// chosen printing's price).
+pub fn price(deck: &Deck, prices: &HashMap<String, Prices>) -> Price {
+    let mut p = Price::default();
+    let mut priced: Vec<(String, f32)> = Vec::new();
+    let commander = (deck.commander_name.as_str(), deck.commander_id.as_str(), "nonfoil");
+    let cards = deck.cards.iter().map(|c| (c.name.as_str(), c.id.as_str(), c.finish()));
+    for (name, id, finish) in std::iter::once(commander).chain(cards) {
+        match prices.get(id) {
+            None => p.loading += 1,
+            Some(pr) => match pr.for_finish(finish) {
+                Some(usd) => priced.push((name.to_string(), usd)),
+                None => p.unpriced.push(name.to_string()),
+            },
+        }
+    }
+    p.total = priced.iter().map(|(_, usd)| usd).sum();
+    priced.sort_by(|a, b| b.1.total_cmp(&a.1));
+    priced.truncate(5);
+    p.dearest = priced;
+    p
 }
 
 /// What a Game Changer count means for the Commander brackets: none are
@@ -129,8 +167,15 @@ pub fn compute(deck: &Deck, commander_gc: bool) -> Stats {
 }
 
 /// The Stats window's contents. Only the commander's colours are listed.
-pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], commander_gc: bool) {
+pub fn show(
+    ui: &mut egui::Ui,
+    deck: &Deck,
+    identity: &[String],
+    commander_gc: bool,
+    prices: &HashMap<String, Prices>,
+) {
     let s = compute(deck, commander_gc);
+    let p = price(deck, prices);
 
     let waiting = s.pending.max(s.salt_pending);
     if waiting > 0 {
@@ -139,7 +184,42 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], commander_gc: b
             ui.label(format!("Looking up {waiting} card{} on Scryfall and EDHREC…", if waiting == 1 { "" } else { "s" }));
         });
     }
-    egui::ScrollArea::vertical().show(ui, |ui| sections(ui, &s, identity));
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        price_section(ui, &p);
+        ui.add_space(12.0);
+        sections(ui, &s, identity);
+    });
+}
+
+fn price_section(ui: &mut egui::Ui, p: &Price) {
+    ui.heading("Price");
+    ui.label(RichText::new(format!("${:.2}", p.total)).size(28.0).strong());
+    if p.loading > 0 {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(format!("Fetching prices for {} card{}…", p.loading, if p.loading == 1 { "" } else { "s" }));
+        });
+    }
+    if !p.dearest.is_empty() {
+        ui.strong("Most expensive");
+        egui::Grid::new("dearest").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            for (name, usd) in &p.dearest {
+                ui.label(name);
+                ui.label(format!("${usd:.2}"));
+                ui.end_row();
+            }
+        });
+    }
+    if !p.unpriced.is_empty() {
+        ui.label(format!("No price on Scryfall (not in the total): {}", p.unpriced.join(", ")));
+    }
+    ui.label(
+        RichText::new(
+            "Each card at the version and finish you picked, commander included, basic lands not. \
+             TCGplayer market prices via Scryfall, in US dollars, updated daily.",
+        )
+        .weak(),
+    );
 }
 
 fn sections(ui: &mut egui::Ui, s: &Stats, identity: &[String]) {
@@ -311,6 +391,38 @@ mod tests {
                 game_changer: gc,
             },
         );
+    }
+
+    #[test]
+    fn price_by_printing_and_finish() {
+        let pr = |usd: Option<&str>, foil: Option<&str>| Prices {
+            usd: usd.map(String::from),
+            usd_foil: foil.map(String::from),
+            usd_etched: None,
+        };
+        let mut d = Deck::new("cmd-id", "Cmd");
+        d.add("ring", "Sol Ring", None);
+        d.add("rift", "Cyclonic Rift", None);
+        d.add("odd", "Promo Thing", None);
+        d.add("new", "Just Added", None);
+        d.set_finish("Cyclonic Rift", "foil");
+        d.set_finish("Promo Thing", "etched");
+        d.change_basic("Island", 30);
+        let prices: HashMap<String, Prices> = [
+            ("cmd-id", pr(Some("4.00"), None)),
+            ("ring", pr(Some("1.50"), Some("9.00"))),
+            ("rift", pr(Some("20.00"), Some("35.25"))),
+            ("odd", pr(Some("2.00"), None)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+
+        let p = price(&d, &prices);
+        assert!((p.total - (4.0 + 1.5 + 35.25)).abs() < 1e-4, "{}", p.total);
+        assert_eq!(p.dearest[0], ("Cyclonic Rift".to_string(), 35.25), "the foil price");
+        assert_eq!(p.unpriced, ["Promo Thing"], "no etched price");
+        assert_eq!(p.loading, 1, "Just Added");
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub enum Printings {
 }
 
 pub enum Edit {
-    Printing { id: String, set: String, number: String, finishes: Vec<String> },
+    Printing { id: String, set: String, number: String, finishes: Vec<String>, prices: crate::scryfall::Prices },
     Finish(String),
     Reload,
 }
@@ -120,6 +120,7 @@ pub fn show(ui: &mut egui::Ui, card: &DeckCard, printings: &Printings) -> Vec<Ed
                     set: p.set.clone(),
                     number: p.collector_number.clone(),
                     finishes: p.finishes.clone(),
+                    prices: p.prices.clone(),
                 });
             }
         }
