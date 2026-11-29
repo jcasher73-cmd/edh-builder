@@ -13,6 +13,10 @@
 //! - Mana rocks: the 20 most played in the commander's colours (not lands,
 //!   but this is where the deck's mana is planned).
 //!
+//! With the Budget switch on, every section shows only cards under $1 (the
+//! same rule as the Cards page); rocks and utility lands are then the most
+//! played ones that are under $1, so the lists stay full where they can.
+//!
 //! Each box shows whether that land is in the deck; ticking adds it, unticking
 //! removes it. The fixed lists are looked up on Scryfall in one request the
 //! first time the window opens, for their pictures, types and colours.
@@ -75,6 +79,15 @@ pub enum Lands {
     Failed(String),
 }
 
+/// The Budget switch, when it's on: which cards may be shown (by Scryfall
+/// id), and the line saying so.
+pub struct Budget<'a> {
+    pub keep: &'a dyn Fn(&str) -> bool,
+    pub note: String,
+    /// "under $1.00 each", "within the $23.40 left of the deck's $100.00"
+    pub rule: String,
+}
+
 pub enum Edit {
     Add { id: String, name: String, type_line: Option<String> },
     Remove(String),
@@ -126,12 +139,10 @@ pub fn rocks_query(identity: &[String]) -> String {
     format!("otag:mana-rock -otag:sacrifice-outlet t:artifact legal:commander id<={ci}")
 }
 
+/// Every rock in the colours, most played first (one page, about 190): the
+/// window shows the first `ROCK_COUNT` that pass the Budget switch.
 pub async fn load_rocks(identity: &[String]) -> Result<Vec<Card>, String> {
-    scryfall::search(&rocks_query(identity)).await.map(|p| {
-        let mut cards = p.data;
-        cards.truncate(ROCK_COUNT);
-        cards
-    })
+    scryfall::search(&rocks_query(identity)).await.map(|p| p.data)
 }
 
 /// What an MDFC's front is: "Instant", "Creature", or "Land" for a Pathway.
@@ -161,12 +172,13 @@ pub fn fetch_fits(colours: &[&str; 2], commander: &[String]) -> bool {
     colours.iter().any(|c| commander.iter().any(|x| x == c))
 }
 
-/// EDHREC's utility lands for this commander, most played first.
-pub fn top_utility(lists: &[CardList]) -> Vec<CardView> {
+/// EDHREC's utility lands for this commander that `keep` allows (the
+/// Budget switch), most played first.
+pub fn top_utility(lists: &[CardList], keep: &dyn Fn(&str) -> bool) -> Vec<CardView> {
     let mut lands: Vec<CardView> = lists
         .iter()
         .find(|l| l.header == UTILITY_LIST)
-        .map(|l| l.cardviews.clone())
+        .map(|l| l.cardviews.iter().filter(|cv| keep(&cv.id)).cloned().collect())
         .unwrap_or_default();
     lands.sort_by_key(|c| std::cmp::Reverse(c.num_decks));
     lands.truncate(UTILITY_COUNT);
@@ -207,9 +219,17 @@ pub fn show(
     mdfcs: &Lands,
     rocks: &Lands,
     utility: Option<&[CardView]>,
+    budget: Option<Budget>,
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
+    let keep = |id: &str| budget.as_ref().is_none_or(|b| (b.keep)(id));
+    // What a section says when everything that fits is over budget.
+    let rule = budget.as_ref().map(|b| b.rule.clone()).unwrap_or_default();
+    let over = |what: &str| format!("No {what} that fits is within budget ({rule}).");
     land_target(ui, deck, identity, &mut edits);
+    if let Some(b) = &budget {
+        ui.label(RichText::new(&b.note).color(crate::theme::info()));
+    }
     ui.separator();
     egui::ScrollArea::vertical().show(ui, |ui| {
         match lands {
@@ -227,20 +247,35 @@ pub fn show(
             }
             Lands::Loaded(cards) => {
                 if can_fit(3, identity) {
-                    let triomes = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
-                    section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"),
-                        "None fit: a triome needs all three of its colours in your commander's.");
+                    let fit = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
+                    let note = if fit.is_empty() {
+                        "None fit: a triome needs all three of its colours in your commander's.".to_string()
+                    } else {
+                        over("triome")
+                    };
+                    let triomes: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
+                    section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"), &note);
                 }
                 if can_fit(2, identity) {
-                    let shocks = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
-                    section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"),
-                        "None fit: a shock land needs both of its colours in your commander's.");
+                    let fit = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
+                    let note = if fit.is_empty() {
+                        "None fit: a shock land needs both of its colours in your commander's.".to_string()
+                    } else {
+                        over("shock land")
+                    };
+                    let shocks: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
+                    section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"), &note);
                 }
                 let fetch_names: Vec<&str> =
                     FETCHES.iter().filter(|(_, cols)| fetch_fits(cols, identity)).map(|(n, _)| *n).collect();
-                let fetches = pick(cards, &fetch_names, |_| true);
-                section(ui, deck, &mut edits, "Fetch lands", &fetches, Some("Add all fetch lands"),
-                    "None fit: a colourless commander has no colour for a fetch land to find.");
+                let fit = pick(cards, &fetch_names, |_| true);
+                let note = if fit.is_empty() {
+                    "None fit: a colourless commander has no colour for a fetch land to find.".to_string()
+                } else {
+                    over("fetch land")
+                };
+                let fetches: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
+                section(ui, deck, &mut edits, "Fetch lands", &fetches, Some("Add all fetch lands"), &note);
             }
         }
 
@@ -264,15 +299,20 @@ pub fn show(
             Lands::Loaded(cards) => {
                 let items: Vec<Item> = cards
                     .iter()
+                    .filter(|c| keep(&c.id))
                     .map(|c| Item { detail: c.type_line.as_deref().map(front_kind), ..Item::from_card(c) })
                     .collect();
-                let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                egui::CollapsingHeader::new(format!(
-                    "{} in your colours, most played first ({in_deck} in deck)",
-                    items.len()
-                ))
-                .id_salt("mdfcs")
-                .show(ui, |ui| rows(ui, deck, &mut edits, &items));
+                if items.is_empty() {
+                    ui.label(RichText::new(over("MDFC")).weak());
+                } else {
+                    let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+                    egui::CollapsingHeader::new(format!(
+                        "{} in your colours, most played first ({in_deck} in deck)",
+                        items.len()
+                    ))
+                    .id_salt("mdfcs")
+                    .show(ui, |ui| rows(ui, deck, &mut edits, &items));
+                }
             }
         }
         ui.add_space(10.0);
@@ -281,6 +321,9 @@ pub fn show(
         match utility {
             None => {
                 ui.label(RichText::new("EDHREC has no data for this commander, so there's no utility land list.").weak());
+            }
+            Some([]) if budget.is_some() => {
+                ui.label(RichText::new(over("utility land")).weak());
             }
             Some([]) => {
                 ui.label(RichText::new("EDHREC lists no utility lands for this commander.").weak());
@@ -321,16 +364,23 @@ pub fn show(
                 }
             }
             Lands::Loaded(cards) => {
-                let items: Vec<Item> = cards.iter().map(Item::from_card).collect();
-                let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                egui::CollapsingHeader::new(format!(
-                    "Top {} for your colours, most played first ({in_deck} in deck)",
-                    items.len()
-                ))
-                .id_salt("mana-rocks")
-                .show(ui, |ui| rows(ui, deck, &mut edits, &items))
-                .header_response
-                .on_hover_text("Most played across all Commander decks that can use these colours, not just this commander's.");
+                let items: Vec<Item> =
+                    cards.iter().filter(|c| keep(&c.id)).take(ROCK_COUNT).map(Item::from_card).collect();
+                if items.is_empty() {
+                    ui.label(RichText::new(over("mana rock")).weak());
+                } else {
+                    let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+                    egui::CollapsingHeader::new(format!(
+                        "Top {} for your colours, most played first ({in_deck} in deck)",
+                        items.len()
+                    ))
+                    .id_salt("mana-rocks")
+                    .show(ui, |ui| rows(ui, deck, &mut edits, &items))
+                    .header_response
+                    .on_hover_text(
+                        "Most played across all Commander decks that can use these colours, not just this commander's.",
+                    );
+                }
             }
         }
     });
@@ -383,6 +433,8 @@ fn section(
     all_label: Option<&str>,
     empty_note: &str,
 ) {
+    // (`empty_note` explains an empty section: nothing fits, or nothing that
+    // fits is under budget.)
     ui.strong(title);
     if items.is_empty() {
         ui.label(RichText::new(empty_note).weak());
@@ -480,10 +532,11 @@ mod tests {
     #[ignore]
     fn live_rocks_fit_identity() {
         let rocks = scryfall::block(load_rocks(&id("BG"))).unwrap();
-        assert_eq!(rocks.len(), ROCK_COUNT);
+        assert!(rocks.len() > 100, "the whole page: {}", rocks.len());
         assert_eq!(rocks[0].name, "Sol Ring");
         assert!(rocks.iter().all(|c| fits(&c.color_identity, &id("BG"))));
-        assert!(!rocks.iter().any(|c| c.name.contains("Altar")), "{:?}", rocks.iter().map(|c| &c.name).collect::<Vec<_>>());
+        // The sacrifice altars are out (Altar of the Pantheon, a real rock, stays).
+        assert!(!rocks.iter().any(|c| c.name == "Ashnod's Altar" || c.name == "Phyrexian Altar"));
     }
 
     #[test]
@@ -525,7 +578,7 @@ mod tests {
     #[test]
     fn utility_is_most_played_first_and_capped() {
         let cv = |name: &str, n: u32| CardView {
-            id: String::new(),
+            id: name.into(),
             name: name.into(),
             synergy: 0.0,
             num_decks: n,
@@ -535,10 +588,15 @@ mod tests {
             CardList { header: "Lands".into(), cardviews: vec![cv("Command Tower", 99)] },
             CardList { header: UTILITY_LIST.into(), cardviews: (1..=12).map(|n| cv(&format!("L{n}"), n)).collect() },
         ];
-        let top = top_utility(&lists);
+        let top = top_utility(&lists, &|_| true);
         assert_eq!(top.len(), 10);
         assert_eq!(top[0].name, "L12");
         assert_eq!(top[9].name, "L3");
-        assert!(top_utility(&lists[..1]).is_empty());
+        assert!(top_utility(&lists[..1], &|_| true).is_empty());
+        // Budget: the cut to 10 comes after, so the list stays full.
+        let cheap = top_utility(&lists, &|id| id != "L12" && id != "L11");
+        assert_eq!(cheap.len(), 10);
+        assert_eq!(cheap[0].name, "L10");
+        assert_eq!(cheap[9].name, "L1");
     }
 }

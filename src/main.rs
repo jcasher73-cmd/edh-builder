@@ -206,7 +206,7 @@ struct App {
     /// The commander's picture at full size (else a thumbnail); click toggles.
     commander_art_big: bool,
     /// The Budget switch: list only suggested cards under $1.
-    budget: bool,
+    budget: budget::Settings,
     /// The commander whose suggestions' prices were asked for (once each).
     budget_prices_for: Option<String>,
     budget_prices_loading: bool,
@@ -737,11 +737,20 @@ impl App {
         if self.commander.as_ref().is_some_and(|c| c.id != self.mana_rocks.0) {
             self.load_rocks(ctx);
         }
+        // Utility lands are EDHREC's: their prices, for Budget.
+        self.request_suggestion_prices(ctx);
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
+        let rule = self.budget_rule();
+        let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
         let utility = match &self.suggestions {
-            SuggestState::Edhrec { lists, .. } => Some(manabase::top_utility(lists)),
+            SuggestState::Edhrec { lists, .. } => Some(manabase::top_utility(lists, &keep)),
             _ => None,
         };
+        let budget = rule.map(|r| manabase::Budget {
+            keep: &keep,
+            note: self.budget_line(&r, "shown"),
+            rule: r.describe(&self.budget),
+        });
         let mut open = self.mana_open;
         let mut edits = Vec::new();
         fit_window(ctx, egui::Window::new(format!("Mana base: {}", cmd.name)), 380.0)
@@ -756,6 +765,7 @@ impl App {
                     &self.mana_mdfcs.1,
                     &self.mana_rocks.1,
                     utility.as_deref(),
+                    budget,
                 );
             });
         self.mana_open = open;
@@ -874,7 +884,7 @@ impl App {
     /// needed for TCGplayer (Scryfall); the stores' lists already hold them.
     fn request_suggestion_prices(&mut self, ctx: &egui::Context) {
         let Some(cmd) = &self.commander else { return };
-        if !self.budget || self.budget_prices_for.as_ref() == Some(&cmd.id) {
+        if !self.budget.on || self.budget_prices_for.as_ref() == Some(&cmd.id) {
             return;
         }
         let ids: Vec<String> = match &self.suggestions {
@@ -910,6 +920,33 @@ impl App {
             let _ = tx.send(Msg::SuggestionPrices { commander_id, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Prices that came with a Scryfall lookup, kept for the Budget switch
+    /// (TCGplayer's; a store's come from its own list).
+    fn keep_prices(&mut self, cards: &[Card]) {
+        for c in cards {
+            self.prices.entry(c.id.clone()).or_insert_with(|| c.prices.clone());
+        }
+    }
+
+    /// What the Budget switch allows right now: `None` when it's off. For
+    /// Deck value it depends on what the deck already costs.
+    fn budget_rule(&self) -> Option<budget::Rule> {
+        let total = match (&self.deck, self.budget.constraint) {
+            (Some(d), budget::Constraint::DeckValue) if self.budget.on => self.deck_price(d).0.total,
+            _ => 0.0,
+        };
+        self.budget.rule(total)
+    }
+
+    /// "Budget: Yes, under $1.00 each at TCGplayer", for the windows.
+    fn budget_line(&self, rule: &budget::Rule, what: &str) -> String {
+        format!(
+            "Budget: Yes (set on the Cards page): only cards {} at {} are {what}.",
+            rule.describe(&self.budget),
+            self.price_source.label()
+        )
     }
 
     /// The price the Budget switch judges a suggested card by.
@@ -1099,21 +1136,18 @@ impl App {
             .open(&mut open)
             .default_height(620.0)
             .show(ctx, |ui| {
-                let budget_on = self.budget;
-                let keep = |id: &str| !budget_on || budget::under_limit(self.budget_price(id));
-                let budget_note = budget_on.then(|| {
-                    format!(
-                        "Budget: Yes (from the Cards page): only cards under ${:.2} at {} are suggested or added.",
-                        budget::LIMIT,
-                        self.price_source.label()
-                    )
-                });
+                let rule = self.budget_rule();
+                let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
+                let price = |id: &str| self.budget_price(id);
+                let budget_note = rule.map(|r| self.budget_line(&r, "suggested or added"));
+                let money = rule.and_then(|r| r.money_left()).map(|left| template::Money { left, price: &price });
                 let sugg = template::SuggestInput {
                     tagged: &self.template_suggest.1,
                     edhrec: &edhrec,
                     plan_pool,
                     keep: &keep,
                     budget_note,
+                    money,
                 };
                 edits = template::show(ui, deck, sugg);
             });
@@ -1213,14 +1247,20 @@ impl App {
                 }
                 Msg::Mdfcs { commander_id, result } if commander_id == self.mana_mdfcs.0 => {
                     self.mana_mdfcs.1 = match result {
-                        Ok(cards) => manabase::Lands::Loaded(cards),
+                        Ok(cards) => {
+                            self.keep_prices(&cards);
+                            manabase::Lands::Loaded(cards)
+                        }
                         Err(e) => manabase::Lands::Failed(e),
                     };
                 }
                 Msg::Mdfcs { .. } => {} // for a commander no longer shown
                 Msg::Rocks { commander_id, result } if commander_id == self.mana_rocks.0 => {
                     self.mana_rocks.1 = match result {
-                        Ok(cards) => manabase::Lands::Loaded(cards),
+                        Ok(cards) => {
+                            self.keep_prices(&cards);
+                            manabase::Lands::Loaded(cards)
+                        }
                         Err(e) => manabase::Lands::Failed(e),
                     };
                 }
@@ -1234,7 +1274,10 @@ impl App {
                 Msg::Printings { .. } => {} // another card was clicked since
                 Msg::ManaLands(result) => {
                     self.mana_lands = match result {
-                        Ok(cards) => manabase::Lands::Loaded(cards),
+                        Ok(cards) => {
+                            self.keep_prices(&cards);
+                            manabase::Lands::Loaded(cards)
+                        }
                         Err(e) => manabase::Lands::Failed(e),
                     };
                 }
@@ -1439,17 +1482,39 @@ impl App {
         ui.separator();
         ui.heading("2. Cards that work with it");
 
-        ui.horizontal(|ui| {
-            let label = if self.budget { "Budget: Yes" } else { "Budget: No" };
+        let before = self.budget;
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.budget.on { "Budget: Yes" } else { "Budget: No" };
             let hint = format!(
-                "Yes: only list cards under ${:.2} at {} (the printing + would add, non-foil).",
-                budget::LIMIT,
+                "Yes: only list cards that fit a budget, priced at {} (the printing + would add, non-foil). \
+                 It also applies to the Template, Complete deck and the Mana base.",
                 self.price_source.label()
             );
-            if ui.toggle_value(&mut self.budget, label).on_hover_text(hint).changed() {
-                budget::save(self.budget);
+            ui.toggle_value(&mut self.budget.on, label).on_hover_text(hint);
+            if self.budget.on {
+                ui.label("Constraint:");
+                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::CardValue, "Card value")
+                    .on_hover_text("Every card costs less than this");
+                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::DeckValue, "Deck value")
+                    .on_hover_text(
+                        "The whole deck (commander included, basics not) costs no more than this; \
+                         Complete deck picks cards so the finished deck fits",
+                    );
+                let (amount, step, max) = match self.budget.constraint {
+                    budget::Constraint::CardValue => (&mut self.budget.card_limit, 0.25, 1000.0),
+                    budget::Constraint::DeckValue => (&mut self.budget.deck_limit, 5.0, 100_000.0),
+                };
+                ui.add(egui::DragValue::new(amount).prefix("$").speed(step).range(0.05..=max).fixed_decimals(2));
+                if self.budget.constraint == budget::Constraint::DeckValue {
+                    if let Some(budget::Rule::Left(left)) = self.budget_rule() {
+                        let used = (self.budget.deck_limit - left).max(0.0);
+                        let text = format!("deck ${used:.2} so far, ${left:.2} left");
+                        let colour = if left > 0.0 { theme::good() } else { theme::warn() };
+                        ui.colored_label(colour, text);
+                    }
+                }
             }
-            if self.budget {
+            if self.budget.on {
                 if self.budget_prices_loading {
                     ui.spinner();
                     ui.label(RichText::new("Looking up prices…").weak());
@@ -1462,7 +1527,12 @@ impl App {
                 }
             }
         });
+        if self.budget != before {
+            budget::save(&self.budget);
+        }
         self.request_suggestion_prices(ui.ctx());
+        let rule = self.budget_rule();
+        let rule_text = rule.map(|r| r.describe(&self.budget)).unwrap_or_default();
 
         // A + click, applied after drawing (the lists are borrowed while drawn).
         let mut to_add: Option<(String, String, Option<String>)> = None;
@@ -1489,17 +1559,17 @@ impl App {
                 );
                 let shown: Vec<&Card> = cards
                     .iter()
-                    .filter(|c| !self.budget || budget::under_limit(self.budget_price(&c.id)))
+                    .filter(|c| rule.is_none_or(|r| r.allows(self.budget_price(&c.id))))
                     .collect();
-                if self.budget {
-                    budget_note(ui, shown.len(), cards.len());
+                if self.budget.on {
+                    budget_note(ui, shown.len(), cards.len(), &rule_text);
                 }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     egui::Grid::new("popular").striped(true).show(ui, |ui| {
                         ui.label("");
                         ui.strong("Card");
                         ui.strong("Type");
-                        if self.budget {
+                        if self.budget.on {
                             ui.strong("Price");
                         }
                         ui.end_row();
@@ -1509,7 +1579,7 @@ impl App {
                             }
                             card_name(ui, &card.name, &card.image_url());
                             ui.label(RichText::new(card.type_line.clone().unwrap_or_default()).weak());
-                            if self.budget {
+                            if self.budget.on {
                                 price_cell(ui, self.budget_price(&card.id));
                             }
                             ui.end_row();
@@ -1547,19 +1617,19 @@ impl App {
                 };
                 let shown: Vec<&CardView> = rows
                     .iter()
-                    .filter(|cv| !self.budget || budget::under_limit(self.budget_price(&cv.id)))
+                    .filter(|cv| rule.is_none_or(|r| r.allows(self.budget_price(&cv.id))))
                     .collect();
-                if self.budget {
-                    budget_note(ui, shown.len(), rows.len());
+                if self.budget.on {
+                    budget_note(ui, shown.len(), rows.len(), &rule_text);
                 }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    let columns = if self.budget { 5 } else { 4 };
+                    let columns = if self.budget.on { 5 } else { 4 };
                     egui::Grid::new("suggestions").striped(true).num_columns(columns).show(ui, |ui| {
                         ui.label("");
                         ui.strong("Card");
                         ui.strong("Synergy");
                         ui.strong("In decks");
-                        if self.budget {
+                        if self.budget.on {
                             ui.strong("Price");
                         }
                         ui.end_row();
@@ -1578,7 +1648,7 @@ impl App {
                             };
                             ui.colored_label(colour, format!("{syn:+.0}%"));
                             ui.label(format!("{:.0}%", cv.inclusion() * 100.0));
-                            if self.budget {
+                            if self.budget.on {
                                 price_cell(ui, self.budget_price(&cv.id));
                             }
                             ui.end_row();
@@ -1730,11 +1800,10 @@ impl App {
 }
 
 /// The line above a list filtered by the Budget switch.
-fn budget_note(ui: &mut egui::Ui, shown: usize, total: usize) {
+fn budget_note(ui: &mut egui::Ui, shown: usize, total: usize, rule: &str) {
     ui.label(
         RichText::new(format!(
-            "Budget: {shown} of {total} cards here are under ${:.2}. Cards with no known price are hidden.",
-            budget::LIMIT
+            "Budget: {shown} of {total} cards here are {rule}. Cards with no known price are hidden."
         ))
         .weak(),
     );

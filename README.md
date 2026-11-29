@@ -61,10 +61,17 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
 2. **Cards that work with it.** Pick a commander and it shows EDHREC's suggestions
    with synergy and play rate, sortable by category. If EDHREC has no page for that
    commander, it falls back to the most-played cards inside its colour identity.
-   **Budget: No / Yes** switches the list to cards under $1 only, with a
-   Price column. The price is the printing **+** would add, non-foil (else
-   its cheapest finish), at the chosen price source; cards with no known
-   price are hidden. The choice is remembered.
+   **Budget: No / Yes** limits the list to cards that fit a budget, with a
+   Price column, under one of two **constraints**:
+   - *Card value* (default $1): every card costs less than the amount.
+   - *Deck value* (default $100): the whole deck (commander included,
+     basics not, as the deck panel totals it) costs no more than the amount.
+     The list shows cards that fit in what's left, and the bar shows what the
+     deck costs so far.
+   The price is the printing **+** would add, non-foil (else its cheapest
+   finish), at the chosen price source; cards with no known price are
+   hidden. The budget also applies to the Template's suggestions, Complete
+   deck and the Mana base. The settings are remembered.
    The commander's picture above the list is a small thumbnail in the web
    version (full size on the desktop); click it to enlarge or shrink it.
 3. **Your deck** (right-hand panel). Click **+** next to any suggestion to add
@@ -101,6 +108,8 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    - *Mana rocks*: a drop-down of the 20 most played rocks in the commander's
      colours (across all Commander decks, via Scryfall Tagger's `mana-rock`
      tag; sacrifice altars, which the tag also covers, are left out).
+   With **Budget: Yes**, every section shows only cards within budget, and
+   the rocks and utility lands are the most played ones that are.
 
    **Price**: the deck panel shows the deck's total, with a **Prices from**
    chooser (remembered between runs), and Stats… adds the five most expensive
@@ -152,8 +161,12 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    line below says if a target still can't be met.
    It waits until every card in the deck is sorted into categories.
    With **Budget: Yes** on the Cards page, the Template's suggestions and
-   Complete deck only use cards under $1 too (same price rule; unknown
-   prices left out), and a note above the suggestions says so.
+   Complete deck follow it too (unknown prices left out), and a note above
+   the suggestions says so. With *Deck value*, Complete deck only takes a
+   card if the cheapest of the remaining suggestions could still fill the
+   rest of the deck with the money left after it, so the finished deck fits
+   the budget; if even the cheapest cards can't reach 100, it fills as many
+   as the money allows and says so.
 
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's

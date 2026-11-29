@@ -151,6 +151,18 @@ pub struct Completion {
     /// Basic lands to add to reach the Mana base land total: only when
     /// automatic basics are off (when on, they're already there).
     pub basics: u32,
+    /// Deck value budget: it stopped short of 100 because the money left
+    /// can't pay for more cards.
+    pub out_of_money: bool,
+    /// What the picks cost, when there's a deck value budget.
+    pub spend: f32,
+}
+
+/// A Deck value budget for Complete deck: the money left, and each card's
+/// price (by Scryfall id; `None` = unknown, never picked).
+pub struct Money<'a> {
+    pub left: f32,
+    pub price: &'a dyn Fn(&str) -> Option<f32>,
 }
 
 /// Fills the template's non-land categories as far as the suggestions allow.
@@ -173,11 +185,14 @@ pub fn complete(
     edhrec: &EdhrecPlay,
     plan_pool: &[Pick],
     keep: Keep,
+    money: Option<Money>,
 ) -> Completion {
     struct Cand {
         pick: Pick,
         cats: Vec<Category>,
         share: f32,
+        /// What it costs (0 with no deck value budget).
+        price: f32,
         pos: usize,
     }
     let mut cands: Vec<Cand> = Vec::new();
@@ -207,6 +222,7 @@ pub fn complete(
                 },
                 cats: vec![cat],
                 share: edhrec.get(&c.name).map_or(0.0, |p| p.0),
+                price: 0.0,
                 pos,
             });
         }
@@ -225,6 +241,7 @@ pub fn complete(
             pick: Pick { note: String::new(), ..p.clone() },
             cats: vec![Category::Plan],
             share: edhrec.get(&p.name).map_or(0.0, |e| e.0),
+            price: 0.0,
             pos,
         });
     }
@@ -239,19 +256,75 @@ pub fn complete(
     let mut room = DECK_SIZE.saturating_sub(deck.count() + lands_to_come);
     let mut picks = Vec::new();
     let mut out_of_room = false;
+
+    // Deck value: price every candidate (unknown prices are out), and if
+    // even the cheapest cards can't fill every slot, aim for as many as the
+    // money can buy.
+    const CENT: f32 = 0.005; // rounding slack on sums of prices
+    let mut money_left = money.as_ref().map(|m| m.left);
+    let mut out_of_money = false;
+    let mut spend = 0.0;
+    if let Some(m) = &money {
+        cands.retain_mut(|c| match (m.price)(&c.pick.id) {
+            Some(p) => {
+                c.price = p;
+                true
+            }
+            None => false,
+        });
+        let mut prices: Vec<f32> = cands.iter().map(|c| c.price).collect();
+        prices.sort_by(f32::total_cmp);
+        let (mut sum, mut can) = (0.0, 0u32);
+        for p in prices {
+            if can == room || sum + p > m.left + CENT {
+                break;
+            }
+            sum += p;
+            can += 1;
+        }
+        if can < room && (can as usize) < cands.len() {
+            room = can;
+            out_of_money = true;
+        }
+    }
+
     loop {
         let gain = |c: &Cand| c.cats.iter().filter(|k| need[k.label()] > 0).count();
+        // With a deck value budget, a card may only be picked if the
+        // cheapest of the others can still fill the rest of the slots
+        // with the money that's left after it.
+        let affordable: Vec<bool> = match money_left {
+            None => vec![true; cands.len()],
+            Some(left) => {
+                let others = room.saturating_sub(1) as usize;
+                let mut order: Vec<usize> = (0..cands.len()).collect();
+                order.sort_by(|a, b| cands[*a].price.total_cmp(&cands[*b].price));
+                let mut rank = vec![0; cands.len()];
+                for (r, i) in order.iter().enumerate() {
+                    rank[*i] = r;
+                }
+                let first = |n: usize| order.iter().take(n).map(|i| cands[*i].price).sum::<f32>();
+                let (sum_k, sum_k1) = (first(others), first(others + 1));
+                (0..cands.len())
+                    .map(|i| {
+                        let rest = if rank[i] < others { sum_k1 - cands[i].price } else { sum_k };
+                        cands[i].price + rest <= left + CENT
+                    })
+                    .collect()
+            }
+        };
         // Cards that fill a gap win; with no gaps left, the best of the rest.
         let best = cands
             .iter()
             .enumerate()
+            .filter(|(i, _)| affordable[*i])
             .max_by(|(_, a), (_, b)| {
                 gain(a).cmp(&gain(b)).then(a.share.total_cmp(&b.share)).then(b.pos.cmp(&a.pos))
             })
             .map(|(i, _)| i);
         let Some(i) = best else { break };
         if room == 0 {
-            out_of_room = true;
+            out_of_room = !out_of_money;
             break;
         }
         let c = cands.swap_remove(i);
@@ -260,13 +333,17 @@ pub fn complete(
             *n = n.saturating_sub(1);
         }
         room -= 1;
+        if let Some(left) = money_left.as_mut() {
+            *left -= c.price;
+            spend += c.price;
+        }
         picks.push(c.pick);
     }
     let still_short = Category::ALL
         .into_iter()
         .filter_map(|c| need.get(c.label()).filter(|n| **n > 0).map(|n| (c, *n)))
         .collect();
-    Completion { picks, still_short, out_of_room, basics }
+    Completion { picks, still_short, out_of_room, basics, out_of_money, spend }
 }
 
 pub enum Suggestions {
@@ -420,6 +497,8 @@ pub struct SuggestInput<'a> {
     pub keep: Keep<'a>,
     /// The Budget switch is on: say so above the suggestions.
     pub budget_note: Option<String>,
+    /// Budget by deck value: what Complete deck may spend.
+    pub money: Option<Money<'a>>,
 }
 
 pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
@@ -549,7 +628,7 @@ fn suggestions(
         ui.label(RichText::new(note).color(crate::theme::info()));
     }
     if let Some(tagged) = tagged {
-        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, sugg.keep, edits);
+        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, sugg.keep, sugg.money, edits);
     }
     let mut plan_pool = Some(sugg.plan_pool);
     for &cat in short {
@@ -604,9 +683,11 @@ fn complete_button(
     edhrec: &EdhrecPlay,
     plan_pool: &[Pick],
     keep: Keep,
+    money: Option<Money>,
     edits: &mut Vec<Edit>,
 ) {
-    let c = complete(deck, f, targets, tagged, edhrec, plan_pool, keep);
+    let budgeted = money.as_ref().map(|m| m.left);
+    let c = complete(deck, f, targets, tagged, edhrec, plan_pool, keep, money);
     let n = c.picks.len() as u32 + c.basics;
     // Nothing to add (already at 100, or no suggestions left): no button.
     if n > 0 || f.unknown > 0 {
@@ -621,10 +702,14 @@ fn complete_button(
                 if c.basics > 0 {
                     names.push(format!("{} basic lands", c.basics));
                 }
+                let cost = match budgeted {
+                    Some(left) => format!("\n\nCosts ${:.2} of the ${left:.2} the deck budget has left.", c.spend),
+                    None => String::new(),
+                };
                 button.on_hover_text(format!(
                     "Fills the deck to 100. First the suggestions that fill the most of what the template \
                      is missing (cards that do two jobs first), then the cards this commander's decks play \
-                     most.\n\n{}",
+                     most.{cost}\n\n{}",
                     names.join(", ")
                 ))
             };
@@ -632,6 +717,13 @@ fn complete_button(
                 edits.push(Edit::AddMany(c.picks.clone(), c.basics));
             }
         });
+    }
+    if f.unknown == 0 && c.out_of_money {
+        let at = deck.count() + c.picks.len() as u32 + c.basics;
+        ui.colored_label(
+            crate::theme::warn(),
+            format!("The deck budget only stretches to {at} of {DECK_SIZE} cards, even with the cheapest suggestions."),
+        );
     }
     if f.unknown == 0 && !c.still_short.is_empty() {
         let left: Vec<String> = c.still_short.iter().map(|(cat, n)| format!("{} {n}", cat.label().to_lowercase())).collect();
@@ -730,7 +822,7 @@ mod tests {
             plan("Craterhoof", None),
             plan("Second Plan", None),
         ];
-        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool, &|_| true);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool, &|_| true, None);
         let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         // The gaps first (two-job card, then the plan card), then the rest
         // to fill toward 100: most played, then most popular.
@@ -751,7 +843,7 @@ mod tests {
         let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 0 };
         let many: Vec<Card> = (0..200).map(|i| scry(&format!("Card {i}"), "Artifact")).collect();
         let tagged: HashMap<&'static str, Vec<Card>> = [(Category::Ramp.label(), many)].into();
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true, None);
         assert_eq!(c.basics, 6);
         assert_eq!(d.count() + c.picks.len() as u32 + c.basics, 100);
     }
@@ -768,13 +860,63 @@ mod tests {
             [(Category::Ramp.label(), vec![scry("Mana Crypt", "Artifact"), scry("Mind Stone", "Artifact")])].into();
         let pool = vec![plan("Mana Crypt", None), plan("The Great Henge", None), plan("Cheap Plan", None)];
         let cheap = |id: &str| !matches!(id, "Mana Crypt" | "The Great Henge");
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &pool, &cheap);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &pool, &cheap, None);
         let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["Cheap Plan", "Mind Stone"]);
         let shown = picks(&tagged[Category::Ramp.label()], &d, &EdhrecPlay::new(), &cheap);
         assert_eq!(shown.len(), 1);
         assert!(plan_picks(pool, &d, &tagged, &cheap).iter().all(|p| p.name == "Cheap Plan"));
+    }
+
+    /// Deck value: 3 slots, $10 left. The best card ($8) can't be taken,
+    /// since the two cheapest others ($1 + $2) would then cost $11; it picks
+    /// so that all 3 slots fill within $10.
+    #[test]
+    fn complete_fits_the_deck_value() {
+        let mut d = Deck::new("c", "Cmd");
+        d.auto_basics = false;
+        d.set_land_target(25);
+        d.change_basic("Forest", 25);
+        for i in 0..71 {
+            card(&mut d, &format!("Plan {i}"), "Creature", &[]);
+        }
+        assert_eq!(d.count(), 97);
+        let targets = Targets { lands: 25, ramp: 0, draw: 0, targeted: 0, mass: 0, plan: 0 };
+        let tagged: HashMap<&'static str, Vec<Card>> = [(
+            Category::Ramp.label(),
+            vec![scry("Eight", "Artifact"), scry("Five", "Artifact"), scry("Two", "Artifact"), scry("One", "Artifact"), scry("Unpriced", "Artifact")],
+        )]
+        .into();
+        // Most played first: the dearest is the most played.
+        let edhrec: EdhrecPlay = [("Eight", 0.9), ("Five", 0.8), ("Two", 0.2), ("One", 0.1), ("Unpriced", 1.0)]
+            .into_iter()
+            .map(|(n, s)| (n.to_string(), (s, 0.0)))
+            .collect();
+        let price = |id: &str| match id {
+            "Eight" => Some(8.0),
+            "Five" => Some(5.0),
+            "Two" => Some(2.0),
+            "One" => Some(1.0),
+            _ => None,
+        };
+        let money = Money { left: 10.0, price: &price };
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &|_| true, Some(money));
+        let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Five", "One", "Two"], "fills all 3 within $10");
+        assert!((c.spend - 8.0).abs() < 0.001);
+        assert!(!c.out_of_money);
+
+        // $2.50 buys only two of the cheapest: it stops short, and says why.
+        let money = Money { left: 2.5, price: &price };
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &|_| true, Some(money));
+        let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        // Two cards would be at least $1 + $2 = $3: only one fits, and then
+        // the more played of those that fit ($2 "Two" over $1 "One").
+        assert_eq!(names, ["Two"]);
+        assert!(c.out_of_money && !c.out_of_room);
     }
 
     /// Room is 100 minus the deck minus lands still to come.
@@ -791,7 +933,7 @@ mod tests {
         let targets = Targets { lands: 36, ramp: 3, draw: 0, targeted: 0, mass: 0, plan: 0 };
         let tagged: HashMap<&'static str, Vec<Card>> =
             [(Category::Ramp.label(), vec![scry("A", "Artifact"), scry("B", "Artifact"), scry("C", "Artifact")])].into();
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true, None);
         assert_eq!(c.picks.len(), 1);
         assert!(c.out_of_room);
         assert_eq!(c.still_short, vec![(Category::Ramp, 2)]);
