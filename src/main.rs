@@ -90,8 +90,38 @@ enum Tab {
     Inventory,
 }
 
+/// On a narrow screen (a phone) the Deck builder shows one of its three
+/// panels at a time instead of side by side.
+#[derive(PartialEq, Clone, Copy)]
+enum Pane {
+    Commanders,
+    Cards,
+    Deck,
+}
+
+/// Narrower than this (in egui points) counts as a phone.
+const NARROW: f32 = 720.0;
+
+fn is_narrow(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().width() < NARROW
+}
+
+/// A window at `width` on a wide screen; on a phone, the screen's width less
+/// a small margin, placed at the top so it isn't half off the screen.
+fn fit_window<'a>(ctx: &egui::Context, window: egui::Window<'a>, width: f32) -> egui::Window<'a> {
+    let screen = ctx.screen_rect();
+    if screen.width() < NARROW {
+        let w = screen.width() - 16.0;
+        window.default_width(w).max_width(w).default_pos(egui::pos2(8.0, 48.0)).resizable(false)
+    } else {
+        window.default_width(width)
+    }
+}
+
 struct App {
     tab: Tab,
+    /// Which Deck builder panel a phone is showing.
+    pane: Pane,
     #[cfg(not(target_arch = "wasm32"))]
     inventory: inventory_ui::InventoryTab,
     tx: Sender<Msg>,
@@ -153,6 +183,7 @@ impl App {
         let (tx, rx) = channel();
         let mut app = Self {
             tab: Tab::Builder,
+            pane: Pane::Commanders,
             #[cfg(not(target_arch = "wasm32"))]
             inventory: inventory_ui::InventoryTab::new(),
             tx,
@@ -274,6 +305,8 @@ impl App {
             });
         }
         self.commander = Some(card);
+        // On a phone, picking a commander moves on to its cards.
+        self.pane = Pane::Cards;
         net::spawn(async move {
             let result = match edhrec::commander_lists(&name).await {
                 Ok(Some(lists)) => Ok(Suggestions::Edhrec(lists)),
@@ -393,9 +426,8 @@ impl App {
         };
         let mut open = self.mana_open;
         let mut edits = Vec::new();
-        egui::Window::new(format!("Mana base: {}", cmd.name))
+        fit_window(ctx, egui::Window::new(format!("Mana base: {}", cmd.name)), 380.0)
             .open(&mut open)
-            .default_width(380.0)
             .default_height(560.0)
             .show(ctx, |ui| {
                 edits = manabase::show(
@@ -444,9 +476,8 @@ impl App {
         };
         let mut open = true;
         let mut edits = Vec::new();
-        egui::Window::new(format!("Version: {name}"))
+        fit_window(ctx, egui::Window::new(format!("Version: {name}")), 520.0)
             .open(&mut open)
-            .default_width(520.0)
             .show(ctx, |ui| edits = versions::show(ui, card, &self.printings.1));
         if !open {
             self.version_card = None;
@@ -487,6 +518,35 @@ impl App {
                 ctx.request_repaint();
             });
         }
+    }
+
+    /// The Deck builder on a phone: a bar to switch panels, then the one chosen.
+    fn narrow_builder(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("panes").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.pane, Pane::Commanders, "Commanders");
+                let has_commander = self.commander.is_some();
+                ui.add_enabled_ui(has_commander, |ui| {
+                    ui.selectable_value(&mut self.pane, Pane::Cards, "Cards");
+                });
+                let deck_label = match &self.deck {
+                    Some(d) => format!("Deck {}/{}", d.count(), deck::DECK_SIZE),
+                    None => "Deck".to_string(),
+                };
+                ui.add_enabled_ui(self.deck.is_some(), |ui| {
+                    ui.selectable_value(&mut self.pane, Pane::Deck, deck_label);
+                });
+            });
+        });
+        // Without a commander there's only the first panel to show.
+        if self.commander.is_none() {
+            self.pane = Pane::Commanders;
+        }
+        egui::CentralPanel::default().show(ctx, |ui| match self.pane {
+            Pane::Commanders => self.commander_panel(ui),
+            Pane::Cards => self.main_panel(ui),
+            Pane::Deck => self.deck_panel(ui),
+        });
     }
 
     /// One card's price at the chosen store, if it's known.
@@ -656,9 +716,8 @@ impl App {
 
         let mut open = true;
         let mut edits = Vec::new();
-        egui::Window::new(format!("Template: {}", cmd.name))
+        fit_window(ctx, egui::Window::new(format!("Template: {}", cmd.name)), 480.0)
             .open(&mut open)
-            .default_width(480.0)
             .default_height(620.0)
             .show(ctx, |ui| {
                 let sugg = template::SuggestInput { tagged: &self.template_suggest.1, edhrec: &edhrec, plan_pool };
@@ -1197,17 +1256,21 @@ impl eframe::App for App {
             self.versions_window(ctx);
             return;
         }
-        egui::SidePanel::left("commanders")
-            .default_width(320.0)
-            .resizable(true)
-            .show(ctx, |ui| self.commander_panel(ui));
-        if self.deck.is_some() {
-            egui::SidePanel::right("deck")
-                .default_width(300.0)
+        if is_narrow(ctx) {
+            self.narrow_builder(ctx);
+        } else {
+            egui::SidePanel::left("commanders")
+                .default_width(320.0)
                 .resizable(true)
-                .show(ctx, |ui| self.deck_panel(ui));
+                .show(ctx, |ui| self.commander_panel(ui));
+            if self.deck.is_some() {
+                egui::SidePanel::right("deck")
+                    .default_width(300.0)
+                    .resizable(true)
+                    .show(ctx, |ui| self.deck_panel(ui));
+            }
+            egui::CentralPanel::default().show(ctx, |ui| self.main_panel(ui));
         }
-        egui::CentralPanel::default().show(ctx, |ui| self.main_panel(ui));
         if self.mana_open {
             self.mana_base_window(ctx);
         }
@@ -1221,9 +1284,8 @@ impl eframe::App for App {
                 error: error.as_deref(),
             };
             let mut open = true;
-            egui::Window::new(format!("Deck stats: {}", cmd.name))
+            fit_window(ctx, egui::Window::new(format!("Deck stats: {}", cmd.name)), 420.0)
                 .open(&mut open)
-                .default_width(420.0)
                 .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &price, &note));
             self.stats_open = open;
         }
@@ -1297,8 +1359,22 @@ fn main() {
                 }),
             )
             .await;
-        if let Err(e) = started {
-            eframe::web_sys::console::error_1(&e);
+        // index.html shows "Loading…" until the app is up; replace it either way.
+        let loading = eframe::web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("loading"));
+        match started {
+            Ok(()) => {
+                if let Some(el) = loading {
+                    el.remove();
+                }
+            }
+            Err(e) => {
+                if let Some(el) = loading {
+                    el.set_text_content(Some("EDH Builder couldn't start in this browser. Try a current Chrome, Edge, Firefox or Safari."));
+                }
+                eframe::web_sys::console::error_1(&e);
+            }
         }
     });
 }

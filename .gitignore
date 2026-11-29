@@ -1,1 +1,3 @@
 target/
+# Trunk's web build output.
+/dist/

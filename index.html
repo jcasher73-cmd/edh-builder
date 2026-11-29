@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <!-- Fit phone screens; egui handles its own zoom. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#1b1b1b">
+    <title>EDH Builder</title>
+
+    <!-- Trunk builds the Rust app (this folder's Cargo.toml) into the page.
+         wasm-opt (which shrinks the download) is off for now: Trunk's download
+         of it timed out on 2026-11-29. Turn it back on before publishing. -->
+    <link data-trunk rel="rust" data-wasm-opt="0">
+
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #1b1b1b;
+        }
+        canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+        #loading {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #cfcfcf;
+            font: 18px system-ui, sans-serif;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="the_canvas_id"></canvas>
+    <div id="loading">Loading EDH Builder…</div>
+</body>
+</html>
