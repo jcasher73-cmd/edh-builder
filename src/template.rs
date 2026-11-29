@@ -14,7 +14,7 @@
 //!   the deck is for.
 //!   Lands count only as lands.
 
-use crate::deck::{self, Deck};
+use crate::deck::{self, Deck, DECK_SIZE};
 use crate::scryfall::Card;
 use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,7 @@ pub async fn load_suggestions(identity: &[String]) -> Result<HashMap<&'static st
 }
 
 /// A card suggested for a category.
+#[derive(Clone)]
 pub struct Pick {
     pub id: String,
     pub name: String,
@@ -132,6 +133,124 @@ pub fn plan_picks(pool: Vec<Pick>, deck: &Deck, tagged: &HashMap<&'static str, V
         .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
         .take(10)
         .collect()
+}
+
+/// What "Complete deck" would add, and what's left after it.
+pub struct Completion {
+    pub picks: Vec<Pick>,
+    /// Categories still short afterwards, with how many.
+    pub still_short: Vec<(Category, u32)>,
+    /// It stopped because the deck reached 100 (less room kept for lands),
+    /// not because it ran out of things to fill.
+    pub out_of_room: bool,
+}
+
+/// Fills the template's non-land categories as far as the suggestions allow.
+///
+/// Greedy: each step adds the candidate that fills the most categories the
+/// deck is still short on (a ramp spell that draws counts twice), ties going
+/// to the card this commander's EDHREC decks play most, then to the more
+/// popular one. Candidates are the full tag searches (not just the 10 shown
+/// per category) and the plan pool (non-lands not in any tag search). A card
+/// in the targeted search is never a board wipe, matching how `fill` counts.
+/// It stops when nothing short can be filled or the deck would pass 100,
+/// keeping room for the lands the Mana base total still needs.
+pub fn complete(
+    deck: &Deck,
+    f: &Fill,
+    targets: &Targets,
+    tagged: &HashMap<&'static str, Vec<Card>>,
+    edhrec: &EdhrecPlay,
+    plan_pool: &[Pick],
+) -> Completion {
+    struct Cand {
+        pick: Pick,
+        cats: Vec<Category>,
+        share: f32,
+        pos: usize,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for cat in [Category::Ramp, Category::Draw, Category::Targeted, Category::Mass] {
+        for (pos, c) in tagged.get(cat.label()).map(Vec::as_slice).unwrap_or(&[]).iter().enumerate() {
+            if deck.contains(&c.name) {
+                continue;
+            }
+            if let Some(&i) = index.get(&c.name) {
+                cands[i].cats.push(cat);
+                cands[i].pos = cands[i].pos.min(pos);
+                continue;
+            }
+            index.insert(c.name.clone(), cands.len());
+            cands.push(Cand {
+                pick: Pick {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    type_line: c.type_line.clone(),
+                    image: c.image_url(),
+                    note: String::new(),
+                },
+                cats: vec![cat],
+                share: edhrec.get(&c.name).map_or(0.0, |p| p.0),
+                pos,
+            });
+        }
+    }
+    let plan: Vec<&Pick> = plan_pool
+        .iter()
+        .filter(|p| !deck.contains(&p.name) && !index.contains_key(&p.name))
+        .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
+        .collect();
+    for (pos, p) in plan.into_iter().enumerate() {
+        if index.contains_key(&p.name) {
+            continue; // listed twice in the pool
+        }
+        index.insert(p.name.clone(), cands.len());
+        cands.push(Cand {
+            pick: Pick { note: String::new(), ..p.clone() },
+            cats: vec![Category::Plan],
+            share: edhrec.get(&p.name).map_or(0.0, |e| e.0),
+            pos,
+        });
+    }
+
+    let mut need: HashMap<&'static str, u32> = Category::ALL
+        .into_iter()
+        .filter(|c| *c != Category::Lands)
+        .map(|c| (c.label(), c.target(targets).saturating_sub(f.count(c))))
+        .collect();
+    let lands_to_come = deck.land_target().saturating_sub(deck.land_count());
+    let mut room = DECK_SIZE.saturating_sub(deck.count() + lands_to_come);
+    let mut picks = Vec::new();
+    let mut out_of_room = false;
+    loop {
+        let gain = |c: &Cand| c.cats.iter().filter(|k| need[k.label()] > 0).count();
+        let best = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| gain(c) > 0)
+            .max_by(|(_, a), (_, b)| {
+                gain(a).cmp(&gain(b)).then(a.share.total_cmp(&b.share)).then(b.pos.cmp(&a.pos))
+            })
+            .map(|(i, _)| i);
+        let Some(i) = best else { break };
+        if room == 0 {
+            out_of_room = true;
+            break;
+        }
+        let c = cands.swap_remove(i);
+        for k in &c.cats {
+            let n = need.get_mut(k.label()).unwrap();
+            *n = n.saturating_sub(1);
+        }
+        room -= 1;
+        picks.push(c.pick);
+    }
+    let still_short = Category::ALL
+        .into_iter()
+        .filter_map(|c| need.get(c.label()).filter(|n| **n > 0).map(|n| (c, *n)))
+        .collect();
+    Completion { picks, still_short, out_of_room }
 }
 
 pub enum Suggestions {
@@ -270,6 +389,8 @@ pub enum Edit {
     /// Set the Mana base land total to the template's land count.
     MatchLands(u32),
     Add { id: String, name: String, type_line: Option<String> },
+    /// "Complete deck": add all of these at once.
+    AddMany(Vec<Pick>),
     OpenManaBase,
     RetrySuggestions,
 }
@@ -405,6 +526,9 @@ fn suggestions(
             None
         }
     };
+    if let Some(tagged) = tagged {
+        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, edits);
+    }
     let mut plan_pool = Some(sugg.plan_pool);
     for &cat in short {
         let need = cat.target(targets) - f.count(cat);
@@ -444,6 +568,54 @@ fn suggestions(
             }
         });
     }
+}
+
+/// The "Complete deck" button, its hover preview, and a line saying what it
+/// can't fill.
+#[allow(clippy::too_many_arguments)]
+fn complete_button(
+    ui: &mut egui::Ui,
+    deck: &Deck,
+    f: &Fill,
+    targets: &Targets,
+    tagged: &HashMap<&'static str, Vec<Card>>,
+    edhrec: &EdhrecPlay,
+    plan_pool: &[Pick],
+    edits: &mut Vec<Edit>,
+) {
+    let c = complete(deck, f, targets, tagged, edhrec, plan_pool);
+    let n = c.picks.len();
+    // Nothing to add (only lands short, or no suggestions left): no button.
+    if n > 0 || f.unknown > 0 {
+        ui.horizontal(|ui| {
+            // Until every card's categories are known, it would double up.
+            let ready = f.unknown == 0 && n > 0;
+            let button = ui.add_enabled(ready, egui::Button::new(format!("Complete deck (adds {n})")));
+            let button = if f.unknown > 0 {
+                button.on_disabled_hover_text("Wait until every card is sorted into categories.")
+            } else {
+                let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+                button.on_hover_text(format!(
+                    "Adds the suggestions that fill the most of what's missing: cards that do two jobs first, \
+                     then the ones this commander's decks play most.\n\n{}",
+                    names.join(", ")
+                ))
+            };
+            if button.clicked() {
+                edits.push(Edit::AddMany(c.picks.clone()));
+            }
+        });
+    }
+    if f.unknown == 0 && !c.still_short.is_empty() {
+        let left: Vec<String> = c.still_short.iter().map(|(cat, n)| format!("{} {n}", cat.label().to_lowercase())).collect();
+        let why = if c.out_of_room {
+            "the deck reaches 100 first, keeping room for the Mana base's lands"
+        } else {
+            "there's nothing more to suggest"
+        };
+        ui.label(RichText::new(format!("After that it would still be short: {}, as {why}.", left.join(", "))).weak());
+    }
+    ui.add_space(6.0);
 }
 
 fn progress(ui: &mut egui::Ui, have: u32, want: u32) {
@@ -493,6 +665,69 @@ mod tests {
 
     fn scry(name: &str, type_line: &str) -> Card {
         serde_json::from_value(serde_json::json!({ "id": name, "name": name, "type_line": type_line })).unwrap()
+    }
+
+    fn plan(name: &str, type_line: Option<&str>) -> Pick {
+        Pick {
+            id: name.into(),
+            name: name.into(),
+            type_line: type_line.map(Into::into),
+            image: String::new(),
+            note: String::new(),
+        }
+    }
+
+    /// One ramp, one draw and one plan card short; a card that's both ramp
+    /// and draw should be chosen over two single-job cards, even ones played
+    /// more; lands and cards already in never come back.
+    #[test]
+    fn complete_prefers_two_job_cards() {
+        let mut d = Deck::new("c", "Cmd");
+        d.auto_basics = false;
+        d.change_basic("Forest", 35); // land target met
+        card(&mut d, "Sol Ring", "Artifact", &["ramp"]);
+        let targets = Targets { lands: 35, ramp: 2, draw: 1, targeted: 0, mass: 0, plan: 1 };
+        let tagged: HashMap<&'static str, Vec<Card>> = [
+            (
+                Category::Ramp.label(),
+                vec![scry("Sol Ring", "Artifact"), scry("Arcane Signet", "Artifact"), scry("Ramp Draw", "Creature")],
+            ),
+            (Category::Draw.label(), vec![scry("Rhystic Study", "Enchantment"), scry("Ramp Draw", "Creature")]),
+        ]
+        .into();
+        let edhrec: EdhrecPlay =
+            [("Arcane Signet".to_string(), (0.9, 0.0)), ("Rhystic Study".to_string(), (0.9, 0.0))].into();
+        let pool = vec![
+            plan("Rhystic Study", None),
+            plan("Command Tower", Some("Land")),
+            plan("Craterhoof", None),
+            plan("Second Plan", None),
+        ];
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool);
+        let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Ramp Draw", "Craterhoof"]);
+        assert!(c.still_short.is_empty());
+        assert!(!c.out_of_room);
+    }
+
+    /// Room is 100 minus the deck minus lands still to come.
+    #[test]
+    fn complete_stops_at_100_keeping_room_for_lands() {
+        let mut d = Deck::new("c", "Cmd");
+        d.auto_basics = false;
+        d.set_land_target(36);
+        d.change_basic("Forest", 34); // 2 lands still to come
+        for i in 0..62 {
+            card(&mut d, &format!("Plan {i}"), "Creature", &[]);
+        }
+        // 1 + 62 + 34 = 97, minus 2 for lands: room for 1.
+        let targets = Targets { lands: 36, ramp: 3, draw: 0, targeted: 0, mass: 0, plan: 0 };
+        let tagged: HashMap<&'static str, Vec<Card>> =
+            [(Category::Ramp.label(), vec![scry("A", "Artifact"), scry("B", "Artifact"), scry("C", "Artifact")])].into();
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[]);
+        assert_eq!(c.picks.len(), 1);
+        assert!(c.out_of_room);
+        assert_eq!(c.still_short, vec![(Category::Ramp, 2)]);
     }
 
     #[test]

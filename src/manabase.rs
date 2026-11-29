@@ -10,6 +10,8 @@
 //!   land has no colour identity of its own, so it is legal in any deck;
 //!   this is about being useful, not legal.)
 //! - Utility lands: EDHREC's ten most played for this commander.
+//! - Mana rocks: the 20 most played in the commander's colours (not lands,
+//!   but this is where the deck's mana is planned).
 //!
 //! Each box shows whether that land is in the deck; ticking adds it, unticking
 //! removes it. The fixed lists are looked up on Scryfall in one request the
@@ -80,6 +82,8 @@ pub enum Edit {
     Reload,
     /// "Try again" after the MDFC search failed.
     ReloadMdfcs,
+    /// "Try again" after the mana rock search failed.
+    ReloadRocks,
     /// The land slider moved.
     LandTarget(u32),
     /// The "Fill the rest with basics automatically" box.
@@ -108,6 +112,26 @@ pub fn mdfc_query(identity: &[String]) -> String {
 
 pub async fn load_mdfcs(identity: &[String]) -> Result<Vec<Card>, String> {
     scryfall::search(&mdfc_query(identity)).await.map(|p| p.data)
+}
+
+const ROCK_COUNT: usize = 20;
+
+/// Mana rocks inside the commander's colour identity, most played first
+/// (Scryfall's `order=edhrec`, across all Commander decks in those colours,
+/// not just this commander's). Scryfall Tagger's `mana-rock` tag also covers
+/// sacrifice altars (Ashnod's, Phyrexian), which aren't what anyone means by
+/// a rock, so they're left out. Checked 2026-11-29: about 190 for mono-green.
+pub fn rocks_query(identity: &[String]) -> String {
+    let ci = if identity.is_empty() { "c".to_string() } else { identity.concat() };
+    format!("otag:mana-rock -otag:sacrifice-outlet t:artifact legal:commander id<={ci}")
+}
+
+pub async fn load_rocks(identity: &[String]) -> Result<Vec<Card>, String> {
+    scryfall::search(&rocks_query(identity)).await.map(|p| {
+        let mut cards = p.data;
+        cards.truncate(ROCK_COUNT);
+        cards
+    })
 }
 
 /// What an MDFC's front is: "Instant", "Creature", or "Land" for a Pathway.
@@ -181,6 +205,7 @@ pub fn show(
     identity: &[String],
     lands: &Lands,
     mdfcs: &Lands,
+    rocks: &Lands,
     utility: Option<&[CardView]>,
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
@@ -277,6 +302,35 @@ pub fn show(
                 egui::CollapsingHeader::new(format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len()))
                     .id_salt("utility-lands")
                     .show(ui, |ui| rows(ui, deck, &mut edits, &items));
+            }
+        }
+        ui.add_space(10.0);
+
+        ui.strong("Mana rocks");
+        match rocks {
+            Lands::NotLoaded | Lands::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Finding mana rocks in your colours…");
+                });
+            }
+            Lands::Failed(e) => {
+                ui.colored_label(crate::theme::error(), format!("Couldn't find mana rocks: {e}"));
+                if ui.button("Try again").clicked() {
+                    edits.push(Edit::ReloadRocks);
+                }
+            }
+            Lands::Loaded(cards) => {
+                let items: Vec<Item> = cards.iter().map(Item::from_card).collect();
+                let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+                egui::CollapsingHeader::new(format!(
+                    "Top {} for your colours, most played first ({in_deck} in deck)",
+                    items.len()
+                ))
+                .id_salt("mana-rocks")
+                .show(ui, |ui| rows(ui, deck, &mut edits, &items))
+                .header_response
+                .on_hover_text("Most played across all Commander decks that can use these colours, not just this commander's.");
             }
         }
     });
@@ -410,6 +464,26 @@ mod tests {
         let green = scryfall::block(load_mdfcs(&id("G"))).unwrap();
         assert!(green.len() >= 8, "only {}", green.len());
         assert!(green.iter().all(|c| fits(&c.color_identity, &id("G"))));
+    }
+
+    #[test]
+    fn rocks_query_uses_identity() {
+        assert_eq!(
+            rocks_query(&id("WUBG")),
+            "otag:mana-rock -otag:sacrifice-outlet t:artifact legal:commander id<=WUBG"
+        );
+        assert!(rocks_query(&[]).ends_with("id<=c"));
+    }
+
+    /// Hits Scryfall: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_rocks_fit_identity() {
+        let rocks = scryfall::block(load_rocks(&id("BG"))).unwrap();
+        assert_eq!(rocks.len(), ROCK_COUNT);
+        assert_eq!(rocks[0].name, "Sol Ring");
+        assert!(rocks.iter().all(|c| fits(&c.color_identity, &id("BG"))));
+        assert!(!rocks.iter().any(|c| c.name.contains("Altar")), "{:?}", rocks.iter().map(|c| &c.name).collect::<Vec<_>>());
     }
 
     #[test]

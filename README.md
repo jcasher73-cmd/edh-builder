@@ -90,6 +90,9 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
      and the land // land Pathways) inside the commander's colours, most
      played first, in a drop-down.
    - *Utility lands*: a drop-down of EDHREC's ten most played for this commander.
+   - *Mana rocks*: a drop-down of the 20 most played rocks in the commander's
+     colours (across all Commander decks, via Scryfall Tagger's `mana-rock`
+     tag; sacrifice altars, which the tag also covers, are left out).
 
    **Price**: the deck panel shows the deck's total, with a **Prices from**
    chooser (remembered between runs), and Stats… adds the five most expensive
@@ -129,6 +132,16 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    best-synergy cards for the commander, leaving out lands and anything in the
    other categories. Short on lands points to Mana base. Cards already in the
    deck are never suggested.
+
+   **Complete deck (adds N)** adds suggestions until every non-land
+   category meets its target, as far as it can. It searches the full
+   suggestion lists (not just the 10 shown) and picks one card at a time:
+   the card that fills the most still-short categories (so one card that's
+   ramp and draw beats two that do one job each), ties going to the card
+   this commander's EDHREC decks play most. It stops at 100, keeping room
+   for the lands the Mana base total still needs. Hover the button to see
+   which cards it would add; a line below says what it couldn't fill.
+   It waits until every card in the deck is sorted into categories.
 
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's

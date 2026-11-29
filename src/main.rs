@@ -62,6 +62,8 @@ enum Msg {
     ManaLands(Result<Vec<Card>, String>),
     /// MDFCs in one commander's colours.
     Mdfcs { commander_id: String, result: Result<Vec<Card>, String> },
+    /// The most played mana rocks in one commander's colours.
+    Rocks { commander_id: String, result: Result<Vec<Card>, String> },
     /// Every printing of one card, for the Version window.
     Printings { name: String, result: Result<Vec<Card>, String> },
 }
@@ -179,6 +181,8 @@ struct App {
     mana_lands: manabase::Lands,
     /// Which commander's MDFCs these are, and the search's state.
     mana_mdfcs: (String, manabase::Lands),
+    /// Same, for the mana rocks.
+    mana_rocks: (String, manabase::Lands),
 
     stats_open: bool,
     /// How the Deck view tab is showing the deck.
@@ -240,6 +244,7 @@ impl App {
             mana_open: false,
             mana_lands: manabase::Lands::NotLoaded,
             mana_mdfcs: (String::new(), manabase::Lands::NotLoaded),
+            mana_rocks: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
             view: deckview::Settings::load(),
             template_open: false,
@@ -396,6 +401,24 @@ impl App {
         self.look_up_details(&commander_id, id, name, ctx);
     }
 
+    /// Template's "Complete deck": adds them all, saves once, and looks up
+    /// their categories in one batch (4 requests per 15 cards) rather than
+    /// 4 requests each.
+    fn add_many_to_deck(&mut self, picks: Vec<template::Pick>, ctx: &egui::Context) {
+        let Some(deck) = &mut self.deck else { return };
+        let added: Vec<template::Pick> =
+            picks.into_iter().filter(|p| deck.add(&p.id, &p.name, p.type_line.clone())).collect();
+        if added.is_empty() {
+            return;
+        }
+        let commander_id = deck.commander_id.clone();
+        self.save_deck();
+        self.look_up_roles(&commander_id, added.iter().map(|p| p.name.clone()).collect(), ctx);
+        for p in added {
+            self.look_up_details(&commander_id, p.id, p.name, ctx);
+        }
+    }
+
     /// What each card does (ramp, draw, removal, board wipe), for the
     /// template. Batched: 4 requests per 15 cards.
     fn look_up_roles(&self, commander_id: &str, names: Vec<String>, ctx: &egui::Context) {
@@ -473,9 +496,24 @@ impl App {
         });
     }
 
+    /// Mana rocks, like MDFCs, are searched per commander.
+    fn load_rocks(&mut self, ctx: &egui::Context) {
+        let Some(cmd) = &self.commander else { return };
+        self.mana_rocks = (cmd.id.clone(), manabase::Lands::Loading);
+        let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let result = manabase::load_rocks(&identity).await;
+            let _ = tx.send(Msg::Rocks { commander_id, result });
+            ctx.request_repaint();
+        });
+    }
+
     fn mana_base_window(&mut self, ctx: &egui::Context) {
         if self.commander.as_ref().is_some_and(|c| c.id != self.mana_mdfcs.0) {
             self.load_mdfcs(ctx);
+        }
+        if self.commander.as_ref().is_some_and(|c| c.id != self.mana_rocks.0) {
+            self.load_rocks(ctx);
         }
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
         let utility = match &self.suggestions {
@@ -494,6 +532,7 @@ impl App {
                     &cmd.color_identity,
                     &self.mana_lands,
                     &self.mana_mdfcs.1,
+                    &self.mana_rocks.1,
                     utility.as_deref(),
                 );
             });
@@ -506,6 +545,7 @@ impl App {
                 manabase::Edit::LandTarget(n) => self.apply_deck_edit(DeckEdit::LandTarget(n)),
                 manabase::Edit::AutoBasics(on) => self.apply_deck_edit(DeckEdit::AutoBasics(on)),
                 manabase::Edit::ReloadMdfcs => self.load_mdfcs(ctx),
+                manabase::Edit::ReloadRocks => self.load_rocks(ctx),
             }
         }
     }
@@ -797,7 +837,16 @@ impl App {
                 for cv in lists.iter().flat_map(|l| &l.cardviews) {
                     edhrec.insert(cv.name.clone(), (cv.inclusion(), cv.synergy));
                 }
+                // EDHREC's cards carry no type, so lands are known only by
+                // the list they're in ("Lands", "Utility Lands"); without
+                // this they could be suggested as plan cards.
+                let lands: std::collections::HashSet<&str> = lists
+                    .iter()
+                    .filter(|l| l.header.contains("Lands"))
+                    .flat_map(|l| l.cardviews.iter().map(|cv| cv.name.as_str()))
+                    .collect();
                 best.iter()
+                    .filter(|cv| !lands.contains(cv.name.as_str()))
                     .map(|cv| template::Pick {
                         id: cv.id.clone(),
                         name: cv.name.clone(),
@@ -840,6 +889,7 @@ impl App {
                 }
                 template::Edit::MatchLands(n) => self.apply_deck_edit(DeckEdit::LandTarget(n)),
                 template::Edit::Add { id, name, type_line } => self.add_to_deck(id, name, type_line, ctx),
+                template::Edit::AddMany(picks) => self.add_many_to_deck(picks, ctx),
                 template::Edit::OpenManaBase => self.open_mana_base(ctx),
                 template::Edit::RetrySuggestions => self.load_template_suggestions(ctx),
             }
@@ -910,6 +960,13 @@ impl App {
                     };
                 }
                 Msg::Mdfcs { .. } => {} // for a commander no longer shown
+                Msg::Rocks { commander_id, result } if commander_id == self.mana_rocks.0 => {
+                    self.mana_rocks.1 = match result {
+                        Ok(cards) => manabase::Lands::Loaded(cards),
+                        Err(e) => manabase::Lands::Failed(e),
+                    };
+                }
+                Msg::Rocks { .. } => {}
                 Msg::Printings { name, result } if name == self.printings.0 => {
                     self.printings.1 = match result {
                         Ok(list) => versions::Printings::Loaded(list),
