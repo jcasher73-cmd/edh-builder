@@ -35,6 +35,12 @@ pub enum Source {
 impl Source {
     pub const ALL: [Source; 3] = [Source::Tcgplayer, Source::ManaPool, Source::CardKingdom];
 
+    /// Whether this build can get the prices: the stores' lists are desktop
+    /// only for now (see `download`).
+    pub fn available(self) -> bool {
+        self == Source::Tcgplayer || cfg!(not(target_arch = "wasm32"))
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Source::Tcgplayer => "TCGplayer",
@@ -147,7 +153,12 @@ const CHOICE_KEY: &str = "price-source.json";
 
 /// Which store was picked last, so the app opens on it.
 pub fn saved_choice() -> Source {
-    storage::read(CHOICE_KEY).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    // A store this build can't price from (one picked before the web
+    // version greyed them out) falls back to TCGplayer.
+    storage::read(CHOICE_KEY)
+        .and_then(|b| serde_json::from_slice::<Source>(&b).ok())
+        .filter(|s| s.available())
+        .unwrap_or_default()
 }
 
 pub fn save_choice(source: Source) {

@@ -934,6 +934,10 @@ impl App {
     /// Deck value it depends on what the deck already costs.
     fn budget_rule(&self) -> Option<budget::Rule> {
         let total = match (&self.deck, self.budget.constraint) {
+            // With no store prices, the deck is priced at TCGplayer too.
+            (Some(d), budget::Constraint::DeckValue) if self.budget.on && self.budget_uses_tcgplayer() => {
+                stats::price(d, |id, f| stats::tcgplayer_lookup(&self.prices, id, f)).total
+            }
             (Some(d), budget::Constraint::DeckValue) if self.budget.on => self.deck_price(d).0.total,
             _ => 0.0,
         };
@@ -949,8 +953,19 @@ impl App {
         )
     }
 
+    /// The chosen store's list failed to load (or can't, in a browser):
+    /// Budget judges by TCGplayer's prices rather than hiding every card.
+    fn budget_uses_tcgplayer(&self) -> bool {
+        self.price_source != prices::Source::Tcgplayer
+            && matches!(self.store_lists.get(&self.price_source), Some(StoreList::Failed(_)))
+    }
+
     /// The price the Budget switch judges a suggested card by.
     fn budget_price(&self, id: &str) -> Option<f32> {
+        if self.budget_uses_tcgplayer() {
+            let p = self.prices.get(id)?;
+            return budget::judged_price(p.for_finish("nonfoil"), p.for_finish("foil"), p.for_finish("etched"));
+        }
         budget::judged_price(self.card_price(id, "nonfoil"), self.card_price(id, "foil"), self.card_price(id, "etched"))
     }
 
@@ -1520,6 +1535,11 @@ impl App {
                     ui.label(RichText::new("Looking up prices…").weak());
                 } else if let Some(e) = &self.budget_prices_error {
                     ui.colored_label(theme::error(), format!("Couldn't look up prices: {e}"));
+                } else if self.budget_uses_tcgplayer() && self.price_source != prices::Source::Tcgplayer {
+                    ui.colored_label(
+                        theme::warn(),
+                        format!("{} prices couldn't load, so Budget uses TCGplayer's.", self.price_source.label()),
+                    );
                 } else if self.price_source != prices::Source::Tcgplayer
                     && !matches!(self.store_lists.get(&self.price_source), Some(StoreList::Loaded(_)))
                 {
@@ -1705,7 +1725,10 @@ impl App {
             ));
             egui::ComboBox::from_id_salt("price-source").selected_text(self.price_source.label()).show_ui(ui, |ui| {
                 for s in prices::Source::ALL {
-                    if ui.selectable_label(self.price_source == s, s.label()).clicked() {
+                    let item = ui
+                        .add_enabled(s.available(), egui::SelectableLabel::new(self.price_source == s, s.label()))
+                        .on_disabled_hover_text("Desktop version only for now: its price list is too big for a browser");
+                    if item.clicked() {
                         new_source = Some(s);
                     }
                 }

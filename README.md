@@ -124,6 +124,9 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    Mana Pool and Card Kingdom each publish one list of every card's price
    (about 68 MB, roughly 20 s to download). It's fetched the first time that
    store is picked and kept for a day in `%APPDATA%\EDH Builder\prices\`.
+   Desktop only for now: the web version greys these two out (too big for a
+   browser, and Mana Pool's doesn't allow it). If a store's list can't be
+   loaded, Budget judges cards by TCGplayer's prices instead and says so.
    Star City Games publishes no price list and bars automated searches, so
    instead each card's Version window has a **Look up on Star City Games**
    link that opens its search in your browser.
