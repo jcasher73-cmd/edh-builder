@@ -154,14 +154,18 @@ pub async fn collection(identifiers: Vec<serde_json::Value>) -> Result<Vec<Card>
     Ok(reply.data)
 }
 
+/// Names asked about per tag search: 30 keeps the address under about 2 KB
+/// while halving the searches (Scryfall allows 2 a second).
+const TAG_BATCH: usize = 30;
+
 /// Which of `names` carry a Scryfall Tagger function tag (`otag:ramp`,
 /// `otag:board-wipe`, ...): crowd-sourced labels for what a card does.
-/// Asked 15 names at a time. Only exact name matches count: `!"Swords to
+/// Asked `TAG_BATCH` names at a time. Only exact name matches count: `!"Swords to
 /// Plowshares"` also finds the double-faced "Emeritus of Truce // Swords to
 /// Plowshares" (2026-11-29), which isn't the card in the deck.
 pub async fn names_with_tag(tag: &str, names: &[String]) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
-    for chunk in names.chunks(15) {
+    for chunk in names.chunks(TAG_BATCH) {
         let list: Vec<String> = chunk.iter().map(|n| format!("!\"{}\"", n.replace('"', ""))).collect();
         let q = format!("otag:{tag} ({})", list.join(" or "));
         let page = search(&q).await?;

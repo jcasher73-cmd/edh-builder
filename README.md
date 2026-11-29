@@ -164,15 +164,23 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    other categories. Short on lands points to Mana base. Cards already in the
    deck are never suggested.
 
-   **Complete deck (adds N)** fills the deck to 100. It searches the full
-   suggestion lists (not just the 10 shown) and picks one card at a time:
-   first the card that fills the most still-short categories (so one card
-   that's ramp and draw beats two that do one job each), ties going to the
-   card this commander's EDHREC decks play most; once every target is met,
-   the most played of the rest. Room is kept for the lands the Mana base
-   total still needs: with automatic basics off, those are added as basics
-   in the commander's colours. Hover the button to see what it would add; a
-   line below says if a target still can't be met.
+   **Complete deck (adds N)** fills the deck to 100. Its candidates are the
+   full suggestion lists (not just the 10 shown) and, for plan cards, every
+   card EDHREC lists for the commander (not just the top 100 by synergy).
+   When the window opens it first checks what those plan candidates really
+   do (about 10-20 s, once per commander), so a card Scryfall's category
+   searches missed (Ruby, Daring Tracker is ramp) is counted as what it is.
+   It then picks one card at a time: first the card that fills the most
+   still-short categories (so one card that's ramp and draw beats two that
+   do one job each), then the one that pushes the fewest full categories
+   further over (a category already at 16/10 is avoided harder than one at
+   10/10), ties going to the card this commander's EDHREC decks play most.
+   Once every target is met, the rest are the cards with the best synergy
+   with this commander that don't overfill ramp, draw or removal. Room is
+   kept for the lands the Mana base total still needs: with automatic
+   basics off, those are added as basics in the commander's colours. Hover
+   the button to see what it would add; a line below says if a target still
+   can't be met, and why.
    It waits until every card in the deck is sorted into categories.
    With **Budget: Yes** on the Cards page, the Template's suggestions and
    Complete deck follow it too (unknown prices left out), and a note above
@@ -180,7 +188,12 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    card if the cheapest of the remaining suggestions could still fill the
    rest of the deck with the money left after it, so the finished deck fits
    the budget; if even the cheapest cards can't reach 100, it fills as many
-   as the money allows and says so.
+   as the money allows and says so. It also spreads the money: a pick may
+   cost up to twice the average left per open slot (unless nothing under
+   that fills as many gaps), so a few dear cards early can't leave only the
+   cheapest bulk for the rest. Checked on Minsc & Boo, 2026-11-29: $40 gave
+   12/12 card advantage, 12/12 targeted, 6/6 mass, 13/10 ramp, 37 plan
+   cards; a very tight $25 can't find enough cheap plan cards (19/30).
 
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's

@@ -48,7 +48,7 @@ impl Default for Targets {
 }
 
 /// Looks up which roles each card has. Every name asked about gets an
-/// entry, empty if it has none. 4 tags, one request per 15 cards each.
+/// entry, empty if it has none. 4 tags, one request per 30 cards each.
 pub async fn look_up_roles(names: &[String]) -> Result<HashMap<String, Vec<String>>, String> {
     let mut roles: HashMap<String, Vec<String>> = names.iter().map(|n| (n.clone(), Vec::new())).collect();
     for (role, tag) in TAGS {
@@ -131,10 +131,18 @@ pub fn picks(candidates: &[Card], deck: &Deck, edhrec: &EdhrecPlay, keep: Keep) 
 /// commander (or, with no EDHREC page, its most-played cards in colour),
 /// already ordered; anything that's a land or in one of the tag searches is
 /// left out, as it would count toward another category.
-pub fn plan_picks(pool: Vec<Pick>, deck: &Deck, tagged: &HashMap<&'static str, Vec<Card>>, keep: Keep) -> Vec<Pick> {
+pub fn plan_picks(
+    pool: Vec<Pick>,
+    deck: &Deck,
+    tagged: &HashMap<&'static str, Vec<Card>>,
+    roles: &PlanRoles,
+    keep: Keep,
+) -> Vec<Pick> {
     let in_tags = |name: &str| tagged.values().flatten().any(|c| c.name == name);
+    // Looked up and found to be ramp, draw or removal: not a plan card.
+    let other_job = |name: &str| roles.get(name).is_some_and(|r| !r.is_empty());
     pool.into_iter()
-        .filter(|p| !deck.contains(&p.name) && !in_tags(&p.name) && keep(&p.id))
+        .filter(|p| !deck.contains(&p.name) && !in_tags(&p.name) && !other_job(&p.name) && keep(&p.id))
         .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
         .take(10)
         .collect()
@@ -168,15 +176,19 @@ pub struct Money<'a> {
 /// Fills the template's non-land categories as far as the suggestions allow.
 ///
 /// Greedy: each step adds the candidate that fills the most categories the
-/// deck is still short on (a ramp spell that draws counts twice), ties going
-/// to the card this commander's EDHREC decks play most, then to the more
-/// popular one. Candidates are the full tag searches (not just the 10 shown
-/// per category) and the plan pool (non-lands not in any tag search). A card
+/// deck is still short on (a ramp spell that draws counts twice); among
+/// those, the one that pushes the fewest full categories further over
+/// their target; then the card this commander's EDHREC decks play most, and
+/// the more popular one. Candidates are the full tag searches (not just the
+/// 10 shown per category) and the plan pool: every card EDHREC lists for the
+/// commander, each counted by what it really does (`roles`, looked up first:
+/// a plan candidate that turns out to be ramp is a ramp candidate). A card
 /// in the targeted search is never a board wipe, matching how `fill` counts.
-/// Once every target is met it carries on with the best of the rest (most
-/// played by this commander's decks first) until the deck is at 100, after
-/// the lands the Mana base total still needs, which are added as basics if
-/// automatic basics are off.
+/// Once every target is met it carries on until the deck is at 100, after
+/// the lands the Mana base total still needs (added as basics if automatic
+/// basics are off): still avoiding categories that are already over, then
+/// by synergy with this commander rather than general popularity, so the
+/// rest is plan cards for this commander rather than more staples.
 pub fn complete(
     deck: &Deck,
     f: &Fill,
@@ -184,6 +196,7 @@ pub fn complete(
     tagged: &HashMap<&'static str, Vec<Card>>,
     edhrec: &EdhrecPlay,
     plan_pool: &[Pick],
+    roles: &PlanRoles,
     keep: Keep,
     money: Option<Money>,
 ) -> Completion {
@@ -191,6 +204,8 @@ pub fn complete(
         pick: Pick,
         cats: Vec<Category>,
         share: f32,
+        /// EDHREC synergy with this commander (0 if it isn't listed).
+        synergy: f32,
         /// What it costs (0 with no deck value budget).
         price: f32,
         pos: usize,
@@ -222,6 +237,7 @@ pub fn complete(
                 },
                 cats: vec![cat],
                 share: edhrec.get(&c.name).map_or(0.0, |p| p.0),
+                synergy: edhrec.get(&c.name).map_or(0.0, |p| p.1),
                 price: 0.0,
                 pos,
             });
@@ -239,8 +255,10 @@ pub fn complete(
         index.insert(p.name.clone(), cands.len());
         cands.push(Cand {
             pick: Pick { note: String::new(), ..p.clone() },
-            cats: vec![Category::Plan],
+            // What it really does, if looked up; else a plan card.
+            cats: roles.get(&p.name).map_or_else(|| vec![Category::Plan], |r| categories_for(r)),
             share: edhrec.get(&p.name).map_or(0.0, |e| e.0),
+            synergy: edhrec.get(&p.name).map_or(0.0, |e| e.1),
             price: 0.0,
             pos,
         });
@@ -250,6 +268,12 @@ pub fn complete(
         .into_iter()
         .filter(|c| *c != Category::Lands)
         .map(|c| (c.label(), c.target(targets).saturating_sub(f.count(c))))
+        .collect();
+    // How far each category already is past its target.
+    let mut over: HashMap<&'static str, u32> = Category::ALL
+        .into_iter()
+        .filter(|c| *c != Category::Lands)
+        .map(|c| (c.label(), f.count(c).saturating_sub(c.target(targets))))
         .collect();
     let lands_to_come = deck.land_target().saturating_sub(deck.land_count());
     let basics = if deck.auto_basics { 0 } else { lands_to_come };
@@ -261,6 +285,7 @@ pub fn complete(
     // even the cheapest cards can't fill every slot, aim for as many as the
     // money can buy.
     const CENT: f32 = 0.005; // rounding slack on sums of prices
+    const SPREAD: f32 = 2.0; // a pick may cost up to this many average shares
     let mut money_left = money.as_ref().map(|m| m.left);
     let mut out_of_money = false;
     let mut spend = 0.0;
@@ -313,13 +338,52 @@ pub fn complete(
                     .collect()
             }
         };
-        // Cards that fill a gap win; with no gaps left, the best of the rest.
+        // How much a card would push full categories further over: one more
+        // for each, plus how far over they already are, so a category at
+        // 16/10 is avoided harder than one at 10/10. Plan cards don't count:
+        // the template's 30 is "about", and spare slots are best spent on
+        // what the deck is for.
+        let overfill = |c: &Cand| {
+            c.cats
+                .iter()
+                .filter(|k| **k != Category::Plan && need[k.label()] == 0)
+                .map(|k| 1 + over[k.label()])
+                .sum::<u32>()
+        };
+        // Cards that fill a gap win, then the ones that overfill least; while
+        // filling gaps, the most played by this commander's decks; with no
+        // gaps left, the best synergy with this commander.
+        // Deck value: spread the money. Prefer cards costing at most twice
+        // the average left per open slot, so a few dear cards early can't
+        // leave only the cheapest bulk (board wipes, mostly) for the rest;
+        // a dearer card is still allowed when nothing under the cap fills
+        // as many gaps.
+        let mut allowed = affordable.clone();
+        if let Some(left) = money_left {
+            let cap = SPREAD * left / room.max(1) as f32;
+            let best_gain = |capped: bool| {
+                (0..cands.len())
+                    .filter(|i| affordable[*i] && (!capped || cands[*i].price <= cap))
+                    .map(|i| gain(&cands[i]))
+                    .max()
+            };
+            let capped = best_gain(true);
+            if capped.is_some() && capped == best_gain(false) {
+                allowed = (0..cands.len()).map(|i| affordable[i] && cands[i].price <= cap).collect();
+            }
+        }
         let best = cands
             .iter()
             .enumerate()
-            .filter(|(i, _)| affordable[*i])
+            .filter(|(i, _)| allowed[*i])
             .max_by(|(_, a), (_, b)| {
-                gain(a).cmp(&gain(b)).then(a.share.total_cmp(&b.share)).then(b.pos.cmp(&a.pos))
+                let by_fit = gain(a).cmp(&gain(b)).then(overfill(b).cmp(&overfill(a)));
+                let by_choice = if gain(a) == 0 && gain(b) == 0 {
+                    a.synergy.total_cmp(&b.synergy).then(a.share.total_cmp(&b.share))
+                } else {
+                    a.share.total_cmp(&b.share).then(a.synergy.total_cmp(&b.synergy))
+                };
+                by_fit.then(by_choice).then(b.pos.cmp(&a.pos))
             })
             .map(|(i, _)| i);
         let Some(i) = best else { break };
@@ -330,7 +394,11 @@ pub fn complete(
         let c = cands.swap_remove(i);
         for k in &c.cats {
             let n = need.get_mut(k.label()).unwrap();
-            *n = n.saturating_sub(1);
+            if *n > 0 {
+                *n -= 1;
+            } else {
+                *over.get_mut(k.label()).unwrap() += 1;
+            }
         }
         room -= 1;
         if let Some(left) = money_left.as_mut() {
@@ -410,6 +478,34 @@ impl Category {
         }
     }
 }
+
+/// The categories a card with these roles counts toward, by the same rules
+/// as `fill`: a board wipe is mass disruption only, and a card with none of
+/// the four roles is a plan card.
+pub fn categories_for(roles: &[String]) -> Vec<Category> {
+    let has = |r: &str| roles.iter().any(|x| x == r);
+    let mut out = Vec::new();
+    if has("ramp") {
+        out.push(Category::Ramp);
+    }
+    if has("draw") {
+        out.push(Category::Draw);
+    }
+    if has("wipe") {
+        out.push(Category::Mass);
+    } else if has("removal") {
+        out.push(Category::Targeted);
+    }
+    if out.is_empty() {
+        out.push(Category::Plan);
+    }
+    out
+}
+
+/// What each plan candidate really does (name -> roles), looked up once per
+/// commander, so a card the tag searches missed (Ruby, Daring Tracker is
+/// ramp) isn't counted as a plan card.
+pub type PlanRoles = HashMap<String, Vec<String>>;
 
 /// The deck's cards in each category. A card can be in more than one.
 /// Cards whose roles aren't known yet are in none (counted in `unknown`).
@@ -499,6 +595,15 @@ pub struct SuggestInput<'a> {
     pub budget_note: Option<String>,
     /// Budget by deck value: what Complete deck may spend.
     pub money: Option<Money<'a>>,
+    /// What the plan candidates really do: `Loading` until looked up.
+    pub roles: RolesState<'a>,
+}
+
+pub enum RolesState<'a> {
+    Loading(usize),
+    Known(&'a PlanRoles),
+    /// The lookup failed: Complete deck goes by the tag searches alone.
+    Failed(&'a str),
 }
 
 pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
@@ -627,9 +732,34 @@ fn suggestions(
     if let Some(note) = &sugg.budget_note {
         ui.label(RichText::new(note).color(crate::theme::info()));
     }
-    if let Some(tagged) = tagged {
-        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, sugg.keep, sugg.money, edits);
+    let no_roles = PlanRoles::new();
+    let roles = match sugg.roles {
+        RolesState::Known(r) => Some(r),
+        RolesState::Failed(e) => {
+            ui.label(
+                RichText::new(format!(
+                    "Couldn't check what the plan candidates do ({e}); Complete deck goes by Scryfall's tag searches only."
+                ))
+                .weak(),
+            );
+            Some(&no_roles)
+        }
+        RolesState::Loading(n) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "Checking what {n} candidate plan cards do (about {} s, once per commander)…",
+                    (n.div_ceil(30) * 4 * 55).div_ceil(100)
+                ));
+            });
+            None
+        }
+    };
+    if let (Some(tagged), Some(roles)) = (tagged, roles) {
+        let budget_on = sugg.budget_note.is_some();
+        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, roles, sugg.keep, sugg.money, budget_on, edits);
     }
+    let roles = roles.unwrap_or(&no_roles);
     let mut plan_pool = Some(sugg.plan_pool);
     for &cat in short {
         let need = cat.target(targets) - f.count(cat);
@@ -648,7 +778,7 @@ fn suggestions(
         }
         let Some(tagged) = tagged else { continue };
         let list = match cat {
-            Category::Plan => plan_picks(plan_pool.take().unwrap_or_default(), deck, tagged, sugg.keep),
+            Category::Plan => plan_picks(plan_pool.take().unwrap_or_default(), deck, tagged, roles, sugg.keep),
             _ => picks(tagged.get(cat.label()).map(Vec::as_slice).unwrap_or(&[]), deck, sugg.edhrec, sugg.keep),
         };
         egui::CollapsingHeader::new(header).id_salt(("suggest", cat.label())).default_open(true).show(ui, |ui| {
@@ -682,12 +812,14 @@ fn complete_button(
     tagged: &HashMap<&'static str, Vec<Card>>,
     edhrec: &EdhrecPlay,
     plan_pool: &[Pick],
+    roles: &PlanRoles,
     keep: Keep,
     money: Option<Money>,
+    budget_on: bool,
     edits: &mut Vec<Edit>,
 ) {
     let budgeted = money.as_ref().map(|m| m.left);
-    let c = complete(deck, f, targets, tagged, edhrec, plan_pool, keep, money);
+    let c = complete(deck, f, targets, tagged, edhrec, plan_pool, roles, keep, money);
     let n = c.picks.len() as u32 + c.basics;
     // Nothing to add (already at 100, or no suggestions left): no button.
     if n > 0 || f.unknown > 0 {
@@ -708,8 +840,8 @@ fn complete_button(
                 };
                 button.on_hover_text(format!(
                     "Fills the deck to 100. First the suggestions that fill the most of what the template \
-                     is missing (cards that do two jobs first), then the cards this commander's decks play \
-                     most.{cost}\n\n{}",
+                     is missing (cards that do two jobs first, without overfilling a category), then the \
+                     cards with the best synergy with this commander.{cost}\n\n{}",
                     names.join(", ")
                 ))
             };
@@ -729,6 +861,8 @@ fn complete_button(
         let left: Vec<String> = c.still_short.iter().map(|(cat, n)| format!("{} {n}", cat.label().to_lowercase())).collect();
         let why = if c.out_of_room {
             "the deck reaches 100 first"
+        } else if budget_on {
+            "there's nothing more to suggest within the budget"
         } else {
             "there's nothing more to suggest"
         };
@@ -822,11 +956,12 @@ mod tests {
             plan("Craterhoof", None),
             plan("Second Plan", None),
         ];
-        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool, &|_| true, None);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool, &PlanRoles::new(), &|_| true, None);
         let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         // The gaps first (two-job card, then the plan card), then the rest
-        // to fill toward 100: most played, then most popular.
-        assert_eq!(names, ["Ramp Draw", "Craterhoof", "Rhystic Study", "Arcane Signet", "Second Plan"]);
+        // to fill toward 100: a plan card before anything that would push
+        // the full draw and ramp categories over their targets.
+        assert_eq!(names, ["Ramp Draw", "Craterhoof", "Second Plan", "Rhystic Study", "Arcane Signet"]);
         assert!(c.still_short.is_empty());
         assert!(!c.out_of_room);
         assert_eq!(c.basics, 0);
@@ -843,7 +978,7 @@ mod tests {
         let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 0 };
         let many: Vec<Card> = (0..200).map(|i| scry(&format!("Card {i}"), "Artifact")).collect();
         let tagged: HashMap<&'static str, Vec<Card>> = [(Category::Ramp.label(), many)].into();
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true, None);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &PlanRoles::new(), &|_| true, None);
         assert_eq!(c.basics, 6);
         assert_eq!(d.count() + c.picks.len() as u32 + c.basics, 100);
     }
@@ -860,13 +995,13 @@ mod tests {
             [(Category::Ramp.label(), vec![scry("Mana Crypt", "Artifact"), scry("Mind Stone", "Artifact")])].into();
         let pool = vec![plan("Mana Crypt", None), plan("The Great Henge", None), plan("Cheap Plan", None)];
         let cheap = |id: &str| !matches!(id, "Mana Crypt" | "The Great Henge");
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &pool, &cheap, None);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &pool, &PlanRoles::new(), &cheap, None);
         let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["Cheap Plan", "Mind Stone"]);
         let shown = picks(&tagged[Category::Ramp.label()], &d, &EdhrecPlay::new(), &cheap);
         assert_eq!(shown.len(), 1);
-        assert!(plan_picks(pool, &d, &tagged, &cheap).iter().all(|p| p.name == "Cheap Plan"));
+        assert!(plan_picks(pool, &d, &tagged, &PlanRoles::new(), &cheap).iter().all(|p| p.name == "Cheap Plan"));
     }
 
     /// Deck value: 3 slots, $10 left. The best card ($8) can't be taken,
@@ -901,7 +1036,7 @@ mod tests {
             _ => None,
         };
         let money = Money { left: 10.0, price: &price };
-        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &|_| true, Some(money));
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &PlanRoles::new(), &|_| true, Some(money));
         let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["Five", "One", "Two"], "fills all 3 within $10");
@@ -910,13 +1045,97 @@ mod tests {
 
         // $2.50 buys only two of the cheapest: it stops short, and says why.
         let money = Money { left: 2.5, price: &price };
-        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &|_| true, Some(money));
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &PlanRoles::new(), &|_| true, Some(money));
         let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
         // Two cards would be at least $1 + $2 = $3: only one fits, and then
         // the more played of those that fit ($2 "Two" over $1 "One").
         assert_eq!(names, ["Two"]);
         assert!(c.out_of_money && !c.out_of_room);
+    }
+
+    /// A plan-pool card that really is ramp (the tag searches missed it) is
+    /// a ramp candidate, not a plan card: it isn't suggested as a plan card,
+    /// and Complete deck counts it toward ramp.
+    #[test]
+    fn looked_up_roles_reclassify_plan_candidates() {
+        let mut d = Deck::new("c", "Cmd");
+        d.change_basic("Forest", 36);
+        let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 1 };
+        let tagged: HashMap<&'static str, Vec<Card>> = HashMap::new();
+        let pool = vec![plan("Ruby, Daring Tracker", None), plan("Real Plan", None)];
+        let roles: PlanRoles = [
+            ("Ruby, Daring Tracker".to_string(), vec!["ramp".to_string()]),
+            ("Real Plan".to_string(), vec![]),
+        ]
+        .into();
+        let shown = plan_picks(pool.clone(), &d, &tagged, &roles, &|_| true);
+        assert_eq!(shown.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Real Plan"]);
+        // With room for just these two, Ruby fills ramp and Real Plan fills plan.
+        for i in 0..61 {
+            card(&mut d, &format!("Filler {i}"), "Creature", &["draw"]);
+        }
+        assert_eq!(d.count(), 98);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &pool, &roles, &|_| true, None);
+        let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Real Plan", "Ruby, Daring Tracker"]);
+        assert!(c.still_short.is_empty(), "{:?}", c.still_short);
+    }
+
+    /// With every target met, the last slots go to the card with the best
+    /// synergy for this commander that doesn't push a full category over,
+    /// not to the most played ramp staple.
+    #[test]
+    fn filling_past_targets_avoids_overfull_categories() {
+        let mut d = Deck::new("c", "Cmd");
+        d.change_basic("Forest", 36);
+        card(&mut d, "Ramp 1", "Artifact", &["ramp"]);
+        for i in 0..61 {
+            card(&mut d, &format!("Plan {i}"), "Creature", &[]);
+        }
+        assert_eq!(d.count(), 99, "room for one more");
+        let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 1 };
+        let tagged: HashMap<&'static str, Vec<Card>> = [(Category::Ramp.label(), vec![scry("Staple", "Artifact")])].into();
+        let edhrec: EdhrecPlay =
+            [("Staple".to_string(), (0.9, 0.05)), ("Synergy Plan".to_string(), (0.3, 0.6))].into();
+        let pool = vec![plan("Synergy Plan", None)];
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool, &PlanRoles::new(), &|_| true, None);
+        assert_eq!(c.picks.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Synergy Plan"]);
+    }
+
+    /// Deck value spreads the money: with $4 for 4 slots, the $3 favourite
+    /// isn't the first pick (it would leave 33 cents a slot); once cheap
+    /// cards have filled most slots, what's left can afford it.
+    #[test]
+    fn deck_value_spreads_the_money() {
+        let mut d = Deck::new("c", "Cmd");
+        d.auto_basics = false;
+        d.set_land_target(25);
+        d.change_basic("Forest", 25);
+        for i in 0..70 {
+            card(&mut d, &format!("Have {i}"), "Creature", &["draw"]);
+        }
+        assert_eq!(d.count(), 96, "4 slots");
+        let targets = Targets { lands: 25, ramp: 0, draw: 0, targeted: 0, mass: 0, plan: 4 };
+        let pool: Vec<Pick> = ["Dear", "C1", "C2", "C3", "C4", "C5"].iter().map(|n| plan(n, None)).collect();
+        let edhrec: EdhrecPlay = [("Dear".to_string(), (0.9, 0.9))].into();
+        let price = |id: &str| Some(if id == "Dear" { 3.0 } else { 0.2 });
+        let money = Money { left: 4.0, price: &price };
+        let c = complete(&d, &fill(&d), &targets, &HashMap::new(), &edhrec, &pool, &PlanRoles::new(), &|_| true, Some(money));
+        let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names.len(), 4);
+        assert_ne!(names[0], "Dear", "{names:?}");
+        assert!(c.spend <= 4.0 + 0.001, "spent {}", c.spend);
+    }
+
+    #[test]
+    fn roles_to_categories() {
+        let r = |v: &[&str]| categories_for(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(r(&["ramp", "draw"]), [Category::Ramp, Category::Draw]);
+        assert_eq!(r(&["removal", "wipe"]), [Category::Mass], "a wipe isn't also targeted");
+        assert_eq!(r(&["removal"]), [Category::Targeted]);
+        assert_eq!(r(&[]), [Category::Plan]);
     }
 
     /// Room is 100 minus the deck minus lands still to come.
@@ -933,7 +1152,7 @@ mod tests {
         let targets = Targets { lands: 36, ramp: 3, draw: 0, targeted: 0, mass: 0, plan: 0 };
         let tagged: HashMap<&'static str, Vec<Card>> =
             [(Category::Ramp.label(), vec![scry("A", "Artifact"), scry("B", "Artifact"), scry("C", "Artifact")])].into();
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true, None);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &PlanRoles::new(), &|_| true, None);
         assert_eq!(c.picks.len(), 1);
         assert!(c.out_of_room);
         assert_eq!(c.still_short, vec![(Category::Ramp, 2)]);
@@ -965,7 +1184,7 @@ mod tests {
             note: String::new(),
         };
         let pool = vec![pick("Cultivate", None), pick("Rogue's Passage", Some("Land")), pick("Craterhoof Behemoth", None)];
-        let names: Vec<String> = plan_picks(pool, &d, &tagged, &|_| true).into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = plan_picks(pool, &d, &tagged, &PlanRoles::new(), &|_| true).into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["Craterhoof Behemoth"]);
     }
 

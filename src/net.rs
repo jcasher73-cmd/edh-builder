@@ -1,8 +1,16 @@
 //! The one place that talks HTTP, on the desktop and in a browser.
 //!
-//! Scryfall asks clients for 50-100 ms between requests and a descriptive
-//! User-Agent; EDHREC publishes no rules, so we treat it just as politely.
-//! Every request goes through `throttle`.
+//! Every request goes through `throttle`, which keeps a separate queue per
+//! kind of server, each with its own spacing (`gap_for`):
+//! - Scryfall's search-like endpoints (`/cards/search`, `/cards/collection`,
+//!   `/cards/named`, `/cards/random`): at most 2 a second, Scryfall's hard
+//!   limit (docs/api/rate-limits, checked 2026-11-29). Going faster gets
+//!   HTTP 429 and a while blocked, which hid categories and prices.
+//! - The rest of api.scryfall.com: 10 a second.
+//! - EDHREC (no published rules): 10 a second, in its own queue, so it
+//!   doesn't wait behind Scryfall.
+//! - Anything else (card images on cards.scryfall.io, which has no limit;
+//!   the stores' price lists): not throttled.
 //!
 //! The lookups the deck builder makes (`get_json`, `post_json`) are `async`
 //! so the same code runs in both places, started with `spawn`:
@@ -20,7 +28,23 @@ use std::sync::Mutex;
 use std::time::Duration;
 use web_time::Instant;
 
-const MIN_GAP: Duration = Duration::from_millis(100);
+/// Which queue a request waits in, and how far apart that queue's
+/// requests are. `None`: not throttled.
+fn gap_for(url: &str) -> Option<(usize, Duration)> {
+    let host_and_path = url.split("://").nth(1).unwrap_or(url);
+    if let Some(path) = host_and_path.strip_prefix("api.scryfall.com") {
+        let slow = ["/cards/search", "/cards/collection", "/cards/named", "/cards/random"];
+        if slow.iter().any(|p| path.starts_with(p)) {
+            // 2 a second, with a little to spare for clock jitter.
+            return Some((0, Duration::from_millis(550)));
+        }
+        return Some((1, Duration::from_millis(100)));
+    }
+    if host_and_path.starts_with("json.edhrec.com") {
+        return Some((2, Duration::from_millis(100)));
+    }
+    None
+}
 
 /// Runs a task in the background; it reports back through a channel.
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,15 +58,16 @@ pub fn spawn(task: impl std::future::Future<Output = ()> + 'static) {
     wasm_bindgen_futures::spawn_local(task);
 }
 
-/// Waits until at least `MIN_GAP` has passed since the last request.
-async fn throttle() {
-    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Waits for this request's turn in its queue (see `gap_for`).
+async fn throttle(url: &str) {
+    static NEXT: Mutex<[Option<Instant>; 3]> = Mutex::new([None; 3]);
+    let Some((queue, gap)) = gap_for(url) else { return };
     // Book this request's slot, then wait for it outside the lock.
     let wait = {
         let mut next = NEXT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
-        let slot = next.map_or(now, |t| t.max(now));
-        *next = Some(slot + MIN_GAP);
+        let slot = next[queue].map_or(now, |t| t.max(now));
+        next[queue] = Some(slot + gap);
         slot - now
     };
     if !wait.is_zero() {
@@ -65,7 +90,7 @@ async fn sleep(d: Duration) {
 /// here": Scryfall answers 404 to a search with no results, and EDHREC answers
 /// 403 for a commander it has no page for. Neither is an error to the user.
 pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<Option<T>, String> {
-    throttle().await;
+    throttle(url).await;
     #[cfg(not(target_arch = "wasm32"))]
     {
         match agent().get(url).set("Accept", "application/json").call() {
@@ -89,7 +114,7 @@ pub async fn get_json<T: DeserializeOwned>(url: &str) -> Result<Option<T>, Strin
 
 /// Fetch a file's raw bytes (card images for the deck picture).
 pub async fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
-    throttle().await;
+    throttle(url).await;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let resp = agent().get(url).call().map_err(|e| e.to_string())?;
@@ -109,7 +134,7 @@ pub async fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
 
 /// POST a JSON body and decode the JSON reply (Scryfall's `/cards/collection`).
 pub async fn post_json<T: DeserializeOwned>(url: &str, body: &serde_json::Value) -> Result<T, String> {
-    throttle().await;
+    throttle(url).await;
     #[cfg(not(target_arch = "wasm32"))]
     {
         agent()
@@ -153,9 +178,9 @@ mod desktop {
         })
     }
 
-    /// The blocking callers below share the async throttle's spacing.
-    fn throttle_blocking() {
-        pollster::block_on(super::throttle());
+    /// The blocking callers below share the async throttle's queues.
+    fn throttle_blocking(url: &str) {
+        pollster::block_on(super::throttle(url));
     }
 
     /// For whole-catalogue price lists (Mana Pool, Card Kingdom: about 68 MB
@@ -169,7 +194,7 @@ mod desktop {
                 .timeout(Duration::from_secs(300))
                 .build()
         });
-        throttle_blocking();
+        throttle_blocking(url);
         agent
             .get(url)
             .set("Accept", "application/json")
@@ -195,7 +220,7 @@ mod desktop {
     ) -> Result<T, HttpError> {
         let mut attempt = 0;
         loop {
-            throttle_blocking();
+            throttle_blocking(url);
             let mut req = agent().request(method, url).set("Accept", "application/json");
             for (k, v) in headers {
                 req = req.set(k, v);
@@ -247,13 +272,34 @@ mod desktop {
 
 #[cfg(test)]
 mod tests {
-    /// Three requests in a row are spaced at least `MIN_GAP` apart.
+    use super::gap_for;
+    use std::time::Duration;
+
     #[test]
-    fn throttle_spaces_requests() {
+    fn queues_and_gaps() {
+        let slow = Some((0, Duration::from_millis(550)));
+        assert_eq!(gap_for("https://api.scryfall.com/cards/search?q=x"), slow);
+        assert_eq!(gap_for("https://api.scryfall.com/cards/collection"), slow);
+        assert_eq!(gap_for("https://api.scryfall.com/cards/named?exact=Forest&format=image"), slow);
+        assert_eq!(gap_for("https://api.scryfall.com/cards/random?q=x"), slow);
+        assert_eq!(gap_for("https://api.scryfall.com/cards/abc-123"), Some((1, Duration::from_millis(100))));
+        assert_eq!(gap_for("https://json.edhrec.com/pages/tags.json"), Some((2, Duration::from_millis(100))));
+        assert_eq!(gap_for("https://cards.scryfall.io/normal/front/a/b/x.jpg"), None, "images aren't limited");
+    }
+
+    /// Three searches in a row are spaced at least 550 ms apart, while an
+    /// EDHREC request in the same moment doesn't wait behind them.
+    #[test]
+    fn throttle_spaces_each_queue() {
+        let search = "https://api.scryfall.com/cards/search?q=t";
         let start = web_time::Instant::now();
         for _ in 0..3 {
-            pollster::block_on(super::throttle());
+            pollster::block_on(super::throttle(search));
         }
-        assert!(start.elapsed() >= super::MIN_GAP * 2, "{:?}", start.elapsed());
+        let searches = start.elapsed();
+        assert!(searches >= Duration::from_millis(1100), "{searches:?}");
+        let before = web_time::Instant::now();
+        pollster::block_on(super::throttle("https://json.edhrec.com/pages/x.json"));
+        assert!(before.elapsed() < Duration::from_millis(50), "EDHREC waited {:?}", before.elapsed());
     }
 }

@@ -65,6 +65,8 @@ enum Msg {
     ManaLands(Result<Vec<Card>, String>),
     /// MDFCs in one commander's colours.
     Mdfcs { commander_id: String, result: Result<Vec<Card>, String> },
+    /// What the Template's plan candidates really do, for one commander.
+    PlanRoles { commander_id: String, result: Result<template::PlanRoles, String> },
     /// EDHREC's list of deck themes, for the commander search.
     Themes(Result<Vec<edhrec::Theme>, String>),
     /// A pasted list or share link, looked up on Scryfall.
@@ -253,6 +255,9 @@ struct App {
     /// How the Deck view tab is showing the deck.
     view: deckview::Settings,
     template_open: bool,
+    /// The plan candidates' roles: whose, how many asked about, and the
+    /// result (`None` while looking).
+    plan_roles: (String, usize, Option<Result<template::PlanRoles, String>>),
     /// Which commander the template suggestions are for, and their state.
     template_suggest: (String, template::Suggestions),
 
@@ -325,6 +330,7 @@ impl App {
             shared: Shared::None,
             view: deckview::Settings::load(),
             template_open: false,
+            plan_roles: (String::new(), 0, None),
             template_suggest: (String::new(), template::Suggestions::Loading),
             version_card: None,
             printings: (String::new(), versions::Printings::Loading),
@@ -667,7 +673,7 @@ impl App {
     }
 
     /// Template's "Complete deck": adds them all, saves once, and looks up
-    /// their categories in one batch (4 requests per 15 cards) rather than
+    /// their categories in one batch (4 requests per 30 cards) rather than
     /// 4 requests each.
     fn add_many_to_deck(&mut self, picks: Vec<template::Pick>, basics: u32, ctx: &egui::Context) {
         let (Some(deck), Some(cmd)) = (&mut self.deck, &self.commander) else { return };
@@ -693,7 +699,7 @@ impl App {
     }
 
     /// What each card does (ramp, draw, removal, board wipe), for the
-    /// template. Batched: 4 requests per 15 cards.
+    /// template. Batched: 4 requests per 30 cards.
     fn look_up_roles(&self, commander_id: &str, names: Vec<String>, ctx: &egui::Context) {
         if names.is_empty() {
             return;
@@ -1159,10 +1165,12 @@ impl App {
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
 
         // How this commander's decks play each card, and the plan-card pool:
-        // EDHREC's best-synergy cards, or the most-played cards without it.
+        // every card EDHREC lists for the commander, best synergy first (not
+        // just the top 100, so Budget has cheaper ones to choose from), or
+        // the most-played cards without an EDHREC page.
         let mut edhrec = template::EdhrecPlay::new();
         let plan_pool: Vec<template::Pick> = match &self.suggestions {
-            SuggestState::Edhrec { lists, best } => {
+            SuggestState::Edhrec { lists, .. } => {
                 for cv in lists.iter().flat_map(|l| &l.cardviews) {
                     edhrec.insert(cv.name.clone(), (cv.inclusion(), cv.synergy));
                 }
@@ -1174,8 +1182,14 @@ impl App {
                     .filter(|l| l.header.contains("Lands"))
                     .flat_map(|l| l.cardviews.iter().map(|cv| cv.name.as_str()))
                     .collect();
-                best.iter()
-                    .filter(|cv| !lands.contains(cv.name.as_str()))
+                let mut seen = std::collections::HashSet::new();
+                let mut all: Vec<&CardView> = lists
+                    .iter()
+                    .flat_map(|l| l.cardviews.iter())
+                    .filter(|cv| !lands.contains(cv.name.as_str()) && seen.insert(cv.name.as_str()))
+                    .collect();
+                all.sort_by(|a, b| b.synergy.total_cmp(&a.synergy));
+                all.into_iter()
                     .map(|cv| template::Pick {
                         id: cv.id.clone(),
                         name: cv.name.clone(),
@@ -1198,6 +1212,34 @@ impl App {
             _ => Vec::new(),
         };
 
+        // Once per commander, when both the pool and the tag searches are
+        // in: what the candidates that aren't in any tag search really do.
+        let mut lookup: Option<Vec<String>> = None;
+        if self.plan_roles.0 != cmd.id && !plan_pool.is_empty() {
+            if let template::Suggestions::Loaded(tagged) = &self.template_suggest.1 {
+                let in_tags: std::collections::HashSet<&str> =
+                    tagged.values().flatten().map(|c| c.name.as_str()).collect();
+                let names: Vec<String> = plan_pool
+                    .iter()
+                    .filter(|p| !in_tags.contains(p.name.as_str()) && !deck.contains(&p.name))
+                    .map(|p| p.name.clone())
+                    .collect();
+                lookup = Some(names);
+            }
+        }
+        if let Some(names) = lookup {
+            let commander_id = cmd.id.clone();
+            self.plan_roles = (commander_id.clone(), names.len(), None);
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            net::spawn(async move {
+                let result = template::look_up_roles(&names).await;
+                let _ = tx.send(Msg::PlanRoles { commander_id, result });
+                ctx.request_repaint();
+            });
+            return; // drawn next frame, with the borrows released
+        }
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
+
         let mut open = true;
         let mut edits = Vec::new();
         fit_window(ctx, egui::Window::new(format!("Template: {}", cmd.name)), 480.0)
@@ -1209,6 +1251,11 @@ impl App {
                 let price = |id: &str| self.budget_price(id);
                 let budget_note = rule.map(|r| self.budget_line(&r, "suggested or added"));
                 let money = rule.and_then(|r| r.money_left()).map(|left| template::Money { left, price: &price });
+                let roles = match &self.plan_roles {
+                    (id, _, Some(Ok(r))) if *id == cmd.id => template::RolesState::Known(r),
+                    (id, _, Some(Err(e))) if *id == cmd.id => template::RolesState::Failed(e),
+                    (_, n, _) => template::RolesState::Loading(*n),
+                };
                 let sugg = template::SuggestInput {
                     tagged: &self.template_suggest.1,
                     edhrec: &edhrec,
@@ -1216,6 +1263,7 @@ impl App {
                     keep: &keep,
                     budget_note,
                     money,
+                    roles,
                 };
                 edits = template::show(ui, deck, sugg);
             });
@@ -1262,6 +1310,10 @@ impl App {
                 }
                 Msg::Commanders { .. } => {} // stale
                 Msg::Themes(result) => self.themes = Some(result),
+                Msg::PlanRoles { commander_id, result } if commander_id == self.plan_roles.0 => {
+                    self.plan_roles.2 = Some(result);
+                }
+                Msg::PlanRoles { .. } => {} // for a commander no longer shown
                 Msg::SuggestionPrices { commander_id, result } => {
                     let current = self.commander.as_ref().map(|c| &c.id) == Some(&commander_id);
                     match result {
