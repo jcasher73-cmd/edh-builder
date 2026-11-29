@@ -77,6 +77,15 @@ From this folder:
    removal that's also a board wipe counts as mass disruption only, and
    non-land cards with none of those are plan cards.
 
+   For each category the deck is short on, the window suggests up to 10
+   cards with a **+** to add them. Ramp, card advantage and disruption come
+   from one Scryfall search each for the most-played cards with that tag in
+   the commander's colours, the ones this commander's EDHREC decks play put
+   first (with how many of its decks run them). Plan cards come from EDHREC's
+   best-synergy cards for the commander, leaving out lands and anything in the
+   other categories. Short on lands points to Mana base. Cards already in the
+   deck are never suggested.
+
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's
    colours the coloured symbols in your spells' costs beside the lands that
@@ -88,7 +97,23 @@ From this folder:
    - *Salt*: the deck's total EDHREC salt score (each card's 0-4 score added
      up, commander included), the average per card, and the five saltiest.
 
-4. **My inventory** (tab at the top). Your Mana Pool store: search by name or set
+4. **Deck view** (tab at the top). The whole deck, full width, shown the ways
+   the big deck sites do, mixed together:
+   - *List*: grouped text with mana cost and price beside each card, flowing
+     into columns (like MTGGoldfish).
+   - *Table*: one row per card: quantity, name, type, cost, mana value,
+     version, finish, price, salt, Game Changer (like Moxfield's table).
+   - *Stacks*: overlapping card images in a column per group; hover a card to
+     see it whole (like Moxfield's and Archidekt's stacks).
+   - *Grid*: every card's image, grouped (like Moxfield's visual spoiler).
+
+   **Group by** type, mana value, colour, template category (each card under
+   its first category, like Archidekt's categories) or nothing; **sort by**
+   name, mana value or price. Group headings show card count and price.
+   Basics show once with a count (×12). Right-click a card to pick its
+   version or remove it.
+
+5. **My inventory** (tab at the top). Your Mana Pool store: search by name or set
    code (as you type a name, a dropdown suggests matching card names from your
    store: ↑/↓ and Enter or Tab to pick, Esc to close, or click one), filter
    singles/sealed, sort by price, quantity or value. Type a new

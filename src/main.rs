@@ -6,6 +6,7 @@
 //! channel (`Msg`); `update` drains the channel at the start of every frame.
 
 mod deck;
+mod deckview;
 mod edhrec;
 mod inventory_ui;
 mod manabase;
@@ -43,6 +44,11 @@ enum Msg {
     StoreList { source: prices::Source, result: Result<prices::PriceList, String> },
     /// Template categories for deck cards, by name.
     Roles { commander_id: String, roles: std::collections::HashMap<String, Vec<String>> },
+    /// The template's tag searches for one commander's colours.
+    TemplateSuggestions {
+        commander_id: String,
+        result: Result<std::collections::HashMap<&'static str, Vec<Card>>, String>,
+    },
     /// The Mana base window's fixed lands, looked up once.
     ManaLands(Result<Vec<Card>, String>),
     /// MDFCs in one commander's colours.
@@ -76,6 +82,7 @@ enum SuggestState {
 #[derive(PartialEq)]
 enum Tab {
     Builder,
+    DeckView,
     Inventory,
 }
 
@@ -112,7 +119,11 @@ struct App {
     mana_mdfcs: (String, manabase::Lands),
 
     stats_open: bool,
+    /// How the Deck view tab is showing the deck.
+    view: deckview::Settings,
     template_open: bool,
+    /// Which commander the template suggestions are for, and their state.
+    template_suggest: (String, template::Suggestions),
 
     /// The deck card whose Version window is open, and its printings.
     version_card: Option<String>,
@@ -158,7 +169,9 @@ impl App {
             mana_lands: manabase::Lands::NotLoaded,
             mana_mdfcs: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
+            view: deckview::Settings::default(),
             template_open: false,
+            template_suggest: (String::new(), template::Suggestions::Loading),
             version_card: None,
             printings: (String::new(), versions::Printings::Loading),
             prices: std::collections::HashMap::new(),
@@ -470,6 +483,92 @@ impl App {
         }
     }
 
+    /// One card's price at the chosen store, if it's known.
+    fn card_price(&self, id: &str, finish: &str) -> Option<f32> {
+        match (self.price_source, self.store_lists.get(&self.price_source)) {
+            (prices::Source::Tcgplayer, _) => self.prices.get(id)?.for_finish(finish),
+            (_, Some(StoreList::Loaded(list))) => list.cards.get(id)?.for_finish(finish),
+            _ => None,
+        }
+    }
+
+    /// The Deck view tab.
+    fn deck_view(&mut self, ui: &mut egui::Ui) {
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(120.0);
+                ui.heading("No deck yet");
+                ui.label("Pick a commander in the Deck builder tab first.");
+            });
+            return;
+        };
+        let mut rows = vec![deckview::Row {
+            name: cmd.name.clone(),
+            qty: 1,
+            image: cmd.image_url(),
+            type_line: cmd.type_line.clone().unwrap_or_default(),
+            mana_cost: cmd.mana_cost(),
+            cmc: cmd.cmc,
+            is_land: false,
+            is_commander: true,
+            is_basic: false,
+            price: self.card_price(&deck.commander_id, "nonfoil"),
+            printing: format!("{} {}", cmd.set.to_uppercase(), cmd.collector_number),
+            finish: "Non-foil".into(),
+            game_changer: cmd.game_changer,
+            salt: deck.commander_salt,
+            category: None,
+        }];
+        for c in &deck.cards {
+            rows.push(deckview::Row {
+                name: c.name.clone(),
+                qty: 1,
+                image: scryfall::image_url_for_id(&c.id),
+                type_line: c.type_line.clone().unwrap_or_default(),
+                mana_cost: c.mana_cost.clone().unwrap_or_default(),
+                cmc: c.cmc.unwrap_or(0.0),
+                is_land: c.is_land(),
+                is_commander: false,
+                is_basic: false,
+                price: self.card_price(&c.id, c.finish()),
+                printing: c.printing_label(),
+                finish: versions::finish_label(c.finish()).to_string(),
+                game_changer: c.is_game_changer(),
+                salt: c.salt,
+                category: template::primary(c.roles.as_ref()),
+            });
+        }
+        for land in deck::basics_for(&cmd.color_identity) {
+            let qty = deck.basic(land);
+            if qty > 0 {
+                rows.push(deckview::Row {
+                    name: land.to_string(),
+                    qty,
+                    image: scryfall::image_url_for_name(land),
+                    type_line: format!("Basic Land — {land}"),
+                    mana_cost: String::new(),
+                    cmc: 0.0,
+                    is_land: true,
+                    is_commander: false,
+                    is_basic: true,
+                    price: None,
+                    printing: String::new(),
+                    finish: String::new(),
+                    game_changer: false,
+                    salt: None,
+                    category: None,
+                });
+            }
+        }
+        let edits = deckview::show(ui, &mut self.view, &rows, self.price_source.label());
+        for edit in edits {
+            match edit {
+                deckview::Edit::Remove(name) => self.apply_deck_edit(DeckEdit::Remove(name)),
+                deckview::Edit::PickVersion(name) => self.open_versions(name, ui.ctx()),
+            }
+        }
+    }
+
     /// The deck's price at the chosen store, and what to say about it.
     fn deck_price(&self, deck: &deck::Deck) -> (stats::Price, String, Option<String>, Option<String>) {
         use stats::Lookup;
@@ -492,14 +591,69 @@ impl App {
         }
     }
 
+    /// The four tag searches behind the template's suggestions, once per
+    /// commander (its colours decide them).
+    fn load_template_suggestions(&mut self, ctx: &egui::Context) {
+        let Some(cmd) = &self.commander else { return };
+        self.template_suggest = (cmd.id.clone(), template::Suggestions::Loading);
+        let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = template::load_suggestions(&identity);
+            let _ = tx.send(Msg::TemplateSuggestions { commander_id, result });
+            ctx.request_repaint();
+        });
+    }
+
     fn template_window(&mut self, ctx: &egui::Context) {
-        let (true, Some(deck), Some(cmd)) = (self.template_open, &self.deck, &self.commander) else { return };
+        if !self.template_open {
+            return;
+        }
+        if self.commander.as_ref().is_some_and(|c| c.id != self.template_suggest.0) {
+            self.load_template_suggestions(ctx);
+        }
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
+
+        // How this commander's decks play each card, and the plan-card pool:
+        // EDHREC's best-synergy cards, or the most-played cards without it.
+        let mut edhrec = template::EdhrecPlay::new();
+        let plan_pool: Vec<template::Pick> = match &self.suggestions {
+            SuggestState::Edhrec { lists, best } => {
+                for cv in lists.iter().flat_map(|l| &l.cardviews) {
+                    edhrec.insert(cv.name.clone(), (cv.inclusion(), cv.synergy));
+                }
+                best.iter()
+                    .map(|cv| template::Pick {
+                        id: cv.id.clone(),
+                        name: cv.name.clone(),
+                        type_line: None,
+                        image: scryfall::image_url_for_id(&cv.id),
+                        note: format!("synergy {:+.0}%, in {:.0}% of decks", cv.synergy * 100.0, cv.inclusion() * 100.0),
+                    })
+                    .collect()
+            }
+            SuggestState::Popular(cards) => cards
+                .iter()
+                .map(|c| template::Pick {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    type_line: c.type_line.clone(),
+                    image: c.image_url(),
+                    note: "popular in these colours".into(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
         let mut open = true;
         let mut edits = Vec::new();
         egui::Window::new(format!("Template: {}", cmd.name))
             .open(&mut open)
-            .default_width(460.0)
-            .show(ctx, |ui| edits = template::show(ui, deck));
+            .default_width(480.0)
+            .default_height(620.0)
+            .show(ctx, |ui| {
+                let sugg = template::SuggestInput { tagged: &self.template_suggest.1, edhrec: &edhrec, plan_pool };
+                edits = template::show(ui, deck, sugg);
+            });
         self.template_open = open;
         for edit in edits {
             match edit {
@@ -510,6 +664,9 @@ impl App {
                     self.save_deck();
                 }
                 template::Edit::MatchLands(n) => self.apply_deck_edit(DeckEdit::LandTarget(n)),
+                template::Edit::Add { id, name, type_line } => self.add_to_deck(id, name, type_line, ctx),
+                template::Edit::OpenManaBase => self.open_mana_base(ctx),
+                template::Edit::RetrySuggestions => self.load_template_suggestions(ctx),
             }
         }
     }
@@ -579,6 +736,13 @@ impl App {
                 }
                 Msg::CommanderSalt { .. } => {}
                 Msg::Prices(list) => self.prices.extend(list),
+                Msg::TemplateSuggestions { commander_id, result } if commander_id == self.template_suggest.0 => {
+                    self.template_suggest.1 = match result {
+                        Ok(map) => template::Suggestions::Loaded(map),
+                        Err(e) => template::Suggestions::Failed(e),
+                    };
+                }
+                Msg::TemplateSuggestions { .. } => {} // for a commander no longer shown
                 Msg::Roles { commander_id, roles } => {
                     if let Some(deck) = self.deck.as_mut().filter(|d| d.commander_id == commander_id) {
                         for (name, r) in roles {
@@ -1008,11 +1172,17 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Builder, RichText::new("Deck builder").heading());
+                ui.selectable_value(&mut self.tab, Tab::DeckView, RichText::new("Deck view").heading());
                 ui.selectable_value(&mut self.tab, Tab::Inventory, RichText::new("My inventory").heading());
             });
         });
         if self.tab == Tab::Inventory {
             self.inventory.show(ctx);
+            return;
+        }
+        if self.tab == Tab::DeckView {
+            egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
+            self.versions_window(ctx);
             return;
         }
         egui::SidePanel::left("commanders")

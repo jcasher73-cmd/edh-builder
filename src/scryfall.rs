@@ -164,6 +164,12 @@ pub fn names_with_tag(tag: &str, names: &[String]) -> Result<Vec<String>, String
     Ok(found)
 }
 
+/// A card's picture by name, for cards the deck holds no id for (basics).
+/// Scryfall answers with a redirect to the image.
+pub fn image_url_for_name(name: &str) -> String {
+    format!("{API}/cards/named?exact={}&format=image&version=normal", urlencoding::encode(name))
+}
+
 /// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
 pub fn card(id: &str) -> Result<Option<Card>, String> {
     net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id)))
