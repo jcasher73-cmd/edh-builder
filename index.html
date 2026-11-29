@@ -8,9 +8,9 @@
     <title>EDH Builder</title>
 
     <!-- Trunk builds the Rust app (this folder's Cargo.toml) into the page.
-         wasm-opt (which shrinks the download) is off for now: Trunk's download
-         of it timed out on 2026-11-29. Turn it back on before publishing. -->
-    <link data-trunk rel="rust" data-wasm-opt="0">
+         data-wasm-opt="z": release builds are shrunk by wasm-opt (from
+         binaryen), which Trunk downloads and caches on first use. -->
+    <link data-trunk rel="rust" data-wasm-opt="z">
 
     <style>
         html, body {

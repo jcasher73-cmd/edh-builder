@@ -20,9 +20,9 @@ The browser version is live at **https://mtgjim.com/edh/** (HostGator).
 (so `dist\` and `index.html` are untouched) and hands it to
 `..\hostgator-publish.ps1`, which uploads, swaps it in and checks every live
 file matches. `hostgator.htaccess` serves `.wasm` with the type browsers
-require, compresses it (4.5 MB → 2.1 MB download), and lets browsers keep the
-hash-named files. wasm-opt is still off (see `index.html`); turning it on
-would shrink the download further.
+require, compresses it, and makes browsers check for a newer copy on each
+visit. wasm-opt (`data-wasm-opt="z"` in `index.html`) shrinks the release
+build; Trunk downloads it on first use.
 
 What differs between the two (everything else is shared):
 

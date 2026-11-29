@@ -9,14 +9,13 @@ DirectoryIndex index.html
 AddType application/wasm .wasm
 
 <IfModule mod_headers.c>
-  # The page names the current build's files, so always check it for changes.
-  <FilesMatch "\.html$">
+  # Browsers must ask whether each file changed (an unchanged file costs only
+  # a tiny "not modified" reply). Not "immutable": Trunk names the .wasm from
+  # the code BEFORE wasm-opt, so a new build can keep the same file name with
+  # different contents, and a stale cached copy then fails the page's
+  # integrity check and the app won't start.
+  <FilesMatch "\.(html|js|wasm)$">
     Header set Cache-Control "no-cache"
-  </FilesMatch>
-  # Trunk puts a content hash in every other file name: a changed file gets a
-  # new name, so these can be kept for a long time.
-  <FilesMatch "\.(js|wasm)$">
-    Header set Cache-Control "public, max-age=31536000, immutable"
   </FilesMatch>
 </IfModule>
 
