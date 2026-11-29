@@ -1993,6 +1993,9 @@ impl eframe::App for App {
                 });
             } else {
                 ui.horizontal(|ui| {
+                    // As tall as the logo from the start, so everything to
+                    // its left is centred on it rather than on the top.
+                    ui.set_min_height(LOGO_HEIGHT);
                     self.top_bar(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.top_bar_right(ui));
                 });
@@ -2174,7 +2177,7 @@ impl App {
         // The logo goes at the far right: first in the wide bar (which is
         // laid out right to left), last on a phone (left to right).
         if !narrow {
-            logo(ui, 30.0);
+            logo(ui, LOGO_HEIGHT);
         }
         theme::menu(ui);
         let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
@@ -2183,7 +2186,7 @@ impl App {
             self.import_open = true;
         }
         if narrow {
-            logo(ui, 24.0);
+            logo(ui, 36.0);
         }
     }
 
@@ -2218,6 +2221,9 @@ impl App {
         }
     }
 }
+
+/// The logo's height in the wide menu bar (on a phone it's smaller).
+const LOGO_HEIGHT: f32 = 52.0;
 
 /// The MTG Jim logo, `height` points tall. Built into the app from
 /// `assets/logo.png` (made from the original with its white background
