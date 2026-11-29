@@ -1,12 +1,31 @@
 # EDH Builder
 
-A desktop deck-building tool for Magic: The Gathering Commander, in Rust + egui.
+A deck-building tool for Magic: The Gathering Commander, in Rust + egui. It
+builds two ways from the same code: a desktop app, and a web app for the
+browser (on its way: being made for a Discord server and friends, with share
+links and phone support).
 
 ## Run it
 
 From this folder:
 
     cargo run
+
+The browser build compiles with `cargo build --target wasm32-unknown-unknown`
+(after `rustup target add wasm32-unknown-unknown`); serving it as a page comes
+next.
+
+What differs between the two (everything else is shared):
+
+- *Network*: the desktop runs each lookup on its own thread with blocking
+  requests; the browser uses its own `fetch`. Both go through `net.rs`, which
+  keeps requests 100 ms apart.
+- *Saving*: `storage.rs` keeps decks and settings as files under
+  `%APPDATA%\EDH Builder\` on the desktop, and in the browser's local storage
+  on the web.
+- *Desktop only*: the **My inventory** tab (it uses your Mana Pool seller
+  login, which must never be in a web page) and downloading the 68 MB store
+  price lists (the web version will get boiled-down copies from its server).
 
 ## What it does so far
 

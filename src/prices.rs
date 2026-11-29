@@ -5,19 +5,22 @@
 //! Pool and Card Kingdom each publish one public list of every card's price,
 //! keyed by Scryfall id, about 68 MB each (2026-11-29). That's downloaded the
 //! first time the store is picked, boiled down to just id -> prices, and kept
-//! in `%APPDATA%\EDH Builder\prices\` for a day before being fetched again.
+//! for a day (see `storage`; on the desktop, `%APPDATA%\EDH Builder\prices\`)
+//! before being fetched again.
 //!
 //! Star City Games publishes no price list, and its robots.txt bars automated
 //! access to its search, so it's offered as a link to open in the browser
 //! instead (see `versions.rs`).
 
-use crate::net;
+use crate::storage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+use web_time::SystemTime;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MANA_POOL_URL: &str = "https://manapool.com/api/v1/prices/singles";
+#[cfg(not(target_arch = "wasm32"))]
 const CARD_KINGDOM_URL: &str = "https://api.cardkingdom.com/api/v2/pricelist";
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -81,6 +84,7 @@ impl Cents {
 
     /// Keeps the cheaper of two prices for a finish (a card can be listed
     /// more than once: languages, variants).
+    #[cfg(not(target_arch = "wasm32"))]
     fn keep_cheapest(slot: &mut Option<u32>, new: Option<u32>) {
         if let Some(n) = new {
             *slot = Some(slot.map_or(n, |old| old.min(n)));
@@ -94,78 +98,81 @@ pub struct PriceList {
     /// When the store says the list was made, as it wrote it.
     pub as_of: String,
     pub cards: HashMap<String, Cents>,
+    /// When this copy was downloaded, in seconds since 1970, so a cached copy
+    /// knows its age wherever it's kept. 0 (lists cached before this field
+    /// existed) counts as stale.
+    #[serde(default)]
+    pub fetched_at: u64,
 }
 
-/// The store's price list: from the cache if it's under a day old, else
-/// downloaded (17-24 s) and cached. Call from a background thread.
-pub fn load(source: Source) -> Result<PriceList, String> {
-    let path = cache_dir().join(source.file());
-    let fresh = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < MAX_AGE);
-    if fresh {
-        if let Some(list) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
-            return Ok(list);
-        }
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The store's price list: the saved copy if it's under a day old, else
+/// downloaded (17-24 s on the desktop) and saved.
+pub async fn load(source: Source) -> Result<PriceList, String> {
+    let key = format!("prices/{}", source.file());
+    let cached: Option<PriceList> = storage::read(&key).and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(list) = cached.filter(|l| now_secs().saturating_sub(l.fetched_at) < MAX_AGE.as_secs()) {
+        return Ok(list);
     }
-    let list = match source {
-        Source::Tcgplayer => return Err("TCGplayer prices come from Scryfall, not a list".into()),
-        Source::ManaPool => mana_pool()?,
-        Source::CardKingdom => card_kingdom()?,
-    };
-    // A failed cache write only costs a download next time.
-    if std::fs::create_dir_all(cache_dir()).is_ok() {
-        if let Ok(json) = serde_json::to_vec(&list) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        }
+    let mut list = download(source).await?;
+    list.fetched_at = now_secs();
+    // A failed save only costs a download next time.
+    if let Ok(json) = serde_json::to_vec(&list) {
+        let _ = storage::write(&key, &json);
     }
     Ok(list)
 }
 
-/// Which store was picked last, so the app opens on it.
-pub fn saved_choice() -> Source {
-    std::fs::read(app_dir().join("price-source.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_choice(source: Source) {
-    if std::fs::create_dir_all(app_dir()).is_ok() {
-        if let Ok(json) = serde_json::to_vec(&source) {
-            let _ = std::fs::write(app_dir().join("price-source.json"), json);
-        }
+#[cfg(not(target_arch = "wasm32"))]
+async fn download(source: Source) -> Result<PriceList, String> {
+    match source {
+        Source::Tcgplayer => Err("TCGplayer prices come from Scryfall, not a list".into()),
+        Source::ManaPool => mana_pool(),
+        Source::CardKingdom => card_kingdom(),
     }
 }
 
-pub fn app_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("EDH Builder")
+/// In a browser the 68 MB lists are too much to download, and Mana Pool's
+/// doesn't allow it (no CORS header, checked 2026-11-29): the web version
+/// will get a boiled-down copy from its own server instead.
+#[cfg(target_arch = "wasm32")]
+async fn download(source: Source) -> Result<PriceList, String> {
+    Err(format!("{} prices aren't available in the web version yet", source.label()))
 }
 
-fn cache_dir() -> PathBuf {
-    app_dir().join("prices")
+const CHOICE_KEY: &str = "price-source.json";
+
+/// Which store was picked last, so the app opens on it.
+pub fn saved_choice() -> Source {
+    storage::read(CHOICE_KEY).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_choice(source: Source) {
+    if let Ok(json) = serde_json::to_vec(&source) {
+        let _ = storage::write(CHOICE_KEY, &json);
+    }
 }
 
 // Mana Pool: one row per card, prices in cents, `null` when nothing's listed.
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct MpList {
     meta: MpMeta,
     data: Vec<MpRow>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct MpMeta {
     #[serde(default)]
     as_of: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct MpRow {
     #[serde(default)]
@@ -175,11 +182,13 @@ struct MpRow {
     price_cents_etched: Option<u32>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn mana_pool() -> Result<PriceList, String> {
-    let raw: MpList = net::get_big_json(MANA_POOL_URL)?;
+    let raw: MpList = crate::net::get_big_json(MANA_POOL_URL)?;
     Ok(from_mana_pool(raw))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn from_mana_pool(raw: MpList) -> PriceList {
     let mut cards: HashMap<String, Cents> = HashMap::new();
     for row in raw.data {
@@ -189,24 +198,27 @@ fn from_mana_pool(raw: MpList) -> PriceList {
         Cents::keep_cheapest(&mut c.foil, row.price_cents_foil);
         Cents::keep_cheapest(&mut c.etched, row.price_cents_etched);
     }
-    PriceList { as_of: raw.meta.as_of, cards }
+    PriceList { as_of: raw.meta.as_of, cards, fetched_at: 0 }
 }
 
 // Card Kingdom: one row per card per foil-or-not, prices as dollar strings.
 // Etched cards are foil rows whose variation says "Foil Etched".
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct CkList {
     meta: CkMeta,
     data: Vec<CkRow>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct CkMeta {
     #[serde(default)]
     created_at: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize)]
 struct CkRow {
     #[serde(default)]
@@ -219,11 +231,13 @@ struct CkRow {
     price_retail: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn card_kingdom() -> Result<PriceList, String> {
-    let raw: CkList = net::get_big_json(CARD_KINGDOM_URL)?;
+    let raw: CkList = crate::net::get_big_json(CARD_KINGDOM_URL)?;
     Ok(from_card_kingdom(raw))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn from_card_kingdom(raw: CkList) -> PriceList {
     let mut cards: HashMap<String, Cents> = HashMap::new();
     for row in raw.data {
@@ -239,10 +253,11 @@ fn from_card_kingdom(raw: CkList) -> PriceList {
         };
         Cents::keep_cheapest(slot, Some(cents));
     }
-    PriceList { as_of: raw.meta.created_at, cards }
+    PriceList { as_of: raw.meta.created_at, cards, fetched_at: 0 }
 }
 
 /// "1.79" -> 179. Done on the digits, so no float rounding can creep in.
+#[cfg(not(target_arch = "wasm32"))]
 fn dollars_to_cents(s: &str) -> Option<u32> {
     let s = s.trim();
     let (whole, frac) = s.split_once('.').unwrap_or((s, ""));

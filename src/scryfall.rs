@@ -131,21 +131,27 @@ impl Prices {
 
 /// Many cards by Scryfall id, 75 per request (Scryfall's limit), so a whole
 /// deck takes two requests. Ids Scryfall doesn't know are left out.
-pub fn cards_by_id(ids: &[String]) -> Result<Vec<Card>, String> {
+pub async fn cards_by_id(ids: &[String]) -> Result<Vec<Card>, String> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(75) {
+        let identifiers: Vec<serde_json::Value> = chunk.iter().map(|id| serde_json::json!({ "id": id })).collect();
+        out.extend(collection(identifiers).await?);
+    }
+    Ok(out)
+}
+
+/// Scryfall's `/cards/collection`: up to 75 cards in one request, each named
+/// by an identifier object (`{"id": ...}` or `{"name": ...}`). Ones it
+/// doesn't know are left out.
+pub async fn collection(identifiers: Vec<serde_json::Value>) -> Result<Vec<Card>, String> {
     #[derive(Deserialize)]
     struct Reply {
         #[serde(default)]
         data: Vec<Card>,
     }
-    let mut out = Vec::new();
-    for chunk in ids.chunks(75) {
-        let identifiers: Vec<serde_json::Value> = chunk.iter().map(|id| serde_json::json!({ "id": id })).collect();
-        let body = serde_json::json!({ "identifiers": identifiers });
-        let reply: Reply = net::send_json("POST", &format!("{API}/cards/collection"), &[], Some(&body))
-            .map_err(|e| e.message)?;
-        out.extend(reply.data);
-    }
-    Ok(out)
+    let body = serde_json::json!({ "identifiers": identifiers });
+    let reply: Reply = net::post_json(&format!("{API}/cards/collection"), &body).await?;
+    Ok(reply.data)
 }
 
 /// Which of `names` carry a Scryfall Tagger function tag (`otag:ramp`,
@@ -153,12 +159,12 @@ pub fn cards_by_id(ids: &[String]) -> Result<Vec<Card>, String> {
 /// Asked 15 names at a time. Only exact name matches count: `!"Swords to
 /// Plowshares"` also finds the double-faced "Emeritus of Truce // Swords to
 /// Plowshares" (2026-11-29), which isn't the card in the deck.
-pub fn names_with_tag(tag: &str, names: &[String]) -> Result<Vec<String>, String> {
+pub async fn names_with_tag(tag: &str, names: &[String]) -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     for chunk in names.chunks(15) {
         let list: Vec<String> = chunk.iter().map(|n| format!("!\"{}\"", n.replace('"', ""))).collect();
         let q = format!("otag:{tag} ({})", list.join(" or "));
-        let page = search(&q)?;
+        let page = search(&q).await?;
         found.extend(page.data.into_iter().map(|c| c.name).filter(|n| chunk.contains(n)));
     }
     Ok(found)
@@ -171,22 +177,28 @@ pub fn image_url_for_name(name: &str) -> String {
 }
 
 /// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
-pub fn card(id: &str) -> Result<Option<Card>, String> {
-    net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id)))
+pub async fn card(id: &str) -> Result<Option<Card>, String> {
+    net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id))).await
 }
 
 /// Every paper printing of a card, newest first. One page holds 175, more
 /// than any non-basic card has (Sol Ring: 140 on 2026-11-29).
-pub fn printings(name: &str) -> Result<Vec<Card>, String> {
+pub async fn printings(name: &str) -> Result<Vec<Card>, String> {
     let q = format!("!\"{name}\" unique:prints -is:digital");
     let url = format!("{API}/cards/search?q={}&order=released&dir=desc", urlencoding::encode(&q));
-    Ok(net::get_json::<SearchPage>(&url)?.unwrap_or_default().data)
+    Ok(net::get_json::<SearchPage>(&url).await?.unwrap_or_default().data)
 }
 
 /// One page (up to 175 cards), most-played first.
-pub fn search(query: &str) -> Result<SearchPage, String> {
+pub async fn search(query: &str) -> Result<SearchPage, String> {
     let url = format!("{API}/cards/search?q={}&order=edhrec", urlencoding::encode(query));
-    Ok(net::get_json(&url)?.unwrap_or_default())
+    Ok(net::get_json(&url).await?.unwrap_or_default())
+}
+
+/// Runs an async lookup to the end, for tests on the desktop.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+    pollster::block_on(f)
 }
 
 #[cfg(test)]
@@ -196,10 +208,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_cards_by_id_in_batches() {
-        let page = super::search("legal:commander").unwrap();
+        let page = super::block(super::search("legal:commander")).unwrap();
         let ids: Vec<String> = page.data.iter().take(100).map(|c| c.id.clone()).collect();
         assert_eq!(ids.len(), 100);
-        let cards = super::cards_by_id(&ids).unwrap();
+        let cards = super::block(super::cards_by_id(&ids)).unwrap();
         assert_eq!(cards.len(), 100);
         let priced = cards.iter().filter(|c| c.prices.for_finish("nonfoil").is_some()).count();
         assert!(priced > 80, "only {priced} of 100 have a price");

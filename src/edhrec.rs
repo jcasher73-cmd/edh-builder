@@ -106,15 +106,15 @@ struct CardInfo {
 /// card's own page (about 150 KB), as commander pages don't carry it. A card
 /// EDHREC has no page for counts as 0. Checked on 2026-11-29: Sol Ring 1.59,
 /// Cyclonic Rift 2.35, Llanowar Elves 0.25.
-pub fn card_salt(name: &str) -> Result<f32, String> {
+pub async fn card_salt(name: &str) -> Result<f32, String> {
     let url = format!("https://json.edhrec.com/pages/cards/{}.json", slug(name));
-    Ok(net::get_json::<CardPage>(&url)?.map(|p| p.container.json_dict.card.salt).unwrap_or(0.0))
+    Ok(net::get_json::<CardPage>(&url).await?.map(|p| p.container.json_dict.card.salt).unwrap_or(0.0))
 }
 
 /// `Ok(None)` when EDHREC has no page for this commander (new or rarely played).
-pub fn commander_lists(name: &str) -> Result<Option<Vec<CardList>>, String> {
+pub async fn commander_lists(name: &str) -> Result<Option<Vec<CardList>>, String> {
     let url = format!("https://json.edhrec.com/pages/commanders/{}.json", slug(name));
-    Ok(net::get_json::<Page>(&url)?.map(|p| p.container.json_dict.cardlists))
+    Ok(net::get_json::<Page>(&url).await?.map(|p| p.container.json_dict.cardlists))
 }
 
 #[cfg(test)]
@@ -133,10 +133,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_salt() {
-        let rift = super::card_salt("Cyclonic Rift").unwrap();
+        let rift = crate::scryfall::block(super::card_salt("Cyclonic Rift")).unwrap();
         assert!(rift > 1.5, "Cyclonic Rift salt {rift}");
         // Double-faced: the page is under the front face's name.
-        let esika = super::card_salt("Esika, God of the Tree // The Prismatic Bridge").unwrap();
+        let esika = crate::scryfall::block(super::card_salt("Esika, God of the Tree // The Prismatic Bridge")).unwrap();
         assert!(esika > 0.0, "Esika salt {esika}");
         println!("Cyclonic Rift {rift:.2}, Esika {esika:.2}");
     }
@@ -146,7 +146,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_edhrec_page() {
-        let lists = super::commander_lists("Syr Konrad, the Grim").unwrap().expect("page exists");
+        let lists = crate::scryfall::block(super::commander_lists("Syr Konrad, the Grim")).unwrap().expect("page exists");
         let cards: usize = lists.iter().map(|l| l.cardviews.len()).sum();
         assert!(cards > 50, "only {cards} cards");
         assert!(lists.iter().flat_map(|l| &l.cardviews).all(|c| c.id.len() == 36));

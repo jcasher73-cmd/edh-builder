@@ -38,7 +38,7 @@ pub enum SortBy {
     Price,
 }
 
-/// Remembered between runs in `%APPDATA%\EDH Builder\deck-view.json`.
+/// Remembered between runs (key `deck-view.json`, see `storage`).
 /// A setting missing from the file (or a file that can't be read) falls back
 /// to the default, so an older or damaged file never stops the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,19 +59,13 @@ const SETTINGS_FILE: &str = "deck-view.json";
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read(crate::prices::app_dir().join(SETTINGS_FILE))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        crate::storage::read(SETTINGS_FILE).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
     /// Best effort: if it can't be written, the choice just isn't remembered.
     pub fn save(&self) {
-        let dir = crate::prices::app_dir();
-        if std::fs::create_dir_all(&dir).is_ok() {
-            if let Ok(json) = serde_json::to_vec_pretty(self) {
-                let _ = std::fs::write(dir.join(SETTINGS_FILE), json);
-            }
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = crate::storage::write(SETTINGS_FILE, &json);
         }
     }
 }

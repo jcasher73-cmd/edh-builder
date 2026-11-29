@@ -48,12 +48,11 @@ impl Default for Targets {
 }
 
 /// Looks up which roles each card has. Every name asked about gets an
-/// entry, empty if it has none. Call from a background thread: 4 tags, one
-/// request per 15 cards each.
-pub fn look_up_roles(names: &[String]) -> Result<HashMap<String, Vec<String>>, String> {
+/// entry, empty if it has none. 4 tags, one request per 15 cards each.
+pub async fn look_up_roles(names: &[String]) -> Result<HashMap<String, Vec<String>>, String> {
     let mut roles: HashMap<String, Vec<String>> = names.iter().map(|n| (n.clone(), Vec::new())).collect();
     for (role, tag) in TAGS {
-        for name in crate::scryfall::names_with_tag(tag, names)? {
+        for name in crate::scryfall::names_with_tag(tag, names).await? {
             if let Some(r) = roles.get_mut(&name) {
                 r.push(role.to_string());
             }
@@ -76,13 +75,12 @@ pub fn suggestion_query(cat: Category, identity: &[String]) -> Option<String> {
     Some(format!("{tag} -t:land legal:commander id<={ci}"))
 }
 
-/// The four tag searches for a commander's colours. Call from a background
-/// thread: four requests.
-pub fn load_suggestions(identity: &[String]) -> Result<HashMap<&'static str, Vec<Card>>, String> {
+/// The four tag searches for a commander's colours: four requests.
+pub async fn load_suggestions(identity: &[String]) -> Result<HashMap<&'static str, Vec<Card>>, String> {
     let mut out = HashMap::new();
     for cat in Category::ALL {
         if let Some(q) = suggestion_query(cat, identity) {
-            out.insert(cat.label(), crate::scryfall::search(&q)?.data);
+            out.insert(cat.label(), crate::scryfall::search(&q).await?.data);
         }
     }
     Ok(out)
@@ -531,7 +529,7 @@ mod tests {
     #[ignore]
     fn live_suggestion_searches() {
         let id: Vec<String> = ["G", "W"].iter().map(|s| s.to_string()).collect();
-        let s = load_suggestions(&id).unwrap();
+        let s = crate::scryfall::block(load_suggestions(&id)).unwrap();
         for cat in [Category::Ramp, Category::Draw, Category::Targeted, Category::Mass] {
             let cards = &s[cat.label()];
             assert!(cards.len() >= 20, "{}: only {}", cat.label(), cards.len());
@@ -557,7 +555,7 @@ mod tests {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-        let roles = look_up_roles(&names).unwrap();
+        let roles = crate::scryfall::block(look_up_roles(&names)).unwrap();
         assert!(roles["Sol Ring"].contains(&"ramp".to_string()));
         assert!(roles["Rhystic Study"].contains(&"draw".to_string()));
         assert!(roles["Swords to Plowshares"].contains(&"removal".to_string()));

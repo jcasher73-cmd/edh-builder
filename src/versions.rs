@@ -146,7 +146,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_printings() {
-        let list = crate::scryfall::printings("Sol Ring").unwrap();
+        let list = crate::scryfall::block(crate::scryfall::printings("Sol Ring")).unwrap();
         assert!(list.len() > 100, "only {}", list.len());
         // A Secret Lair reversible printing is named "Sol Ring // Sol Ring".
         assert!(list.iter().all(|p| p.name == "Sol Ring" || p.name == "Sol Ring // Sol Ring"));

@@ -4,14 +4,14 @@
 //! deck holds each card once and basics as counts. A full deck is exactly 100
 //! cards, commander included.
 //!
-//! Each commander has its own deck, saved as JSON under
-//! `%APPDATA%\EDH Builder\decks\` after every change, and loaded again when
-//! that commander is picked. Outside the project folder on purpose, so decks
-//! never end up in git.
+//! Each commander has its own deck, saved as JSON after every change (key
+//! `decks/<commander>.json`, see `storage`: on the desktop
+//! `%APPDATA%\EDH Builder\decks\`, in a browser its local storage), and
+//! loaded again when that commander is picked. Outside the project folder on
+//! purpose, so decks never end up in git.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 pub const DECK_SIZE: u32 = 100;
 
@@ -334,24 +334,15 @@ impl Deck {
     }
 
     pub fn load(commander_id: &str, commander_name: &str) -> Self {
-        std::fs::read_to_string(file_for(commander_name))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Deck>(&s).ok())
+        crate::storage::read(&key_for(commander_name))
+            .and_then(|b| serde_json::from_slice::<Deck>(&b).ok())
             .filter(|d| d.commander_id == commander_id || d.commander_name == commander_name)
             .unwrap_or_else(|| Deck::new(commander_id, commander_name))
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = file_for(&self.commander_name);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
-        }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        // Write a temporary file and rename it over the old one, so a crash
-        // mid-write can't leave a half-written deck.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| format!("couldn't save {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("couldn't save {}: {e}", path.display()))
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::storage::write(&key_for(&self.commander_name), &json)
     }
 }
 
@@ -390,13 +381,10 @@ pub fn group_for(type_line: &str) -> &'static str {
     "Other"
 }
 
-fn decks_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("EDH Builder").join("decks")
-}
-
-fn file_for(commander_name: &str) -> PathBuf {
-    decks_dir().join(format!("{}.json", crate::edhrec::slug(commander_name)))
+/// Same names as the files the desktop app has always written, so existing
+/// decks keep loading.
+fn key_for(commander_name: &str) -> String {
+    format!("decks/{}.json", crate::edhrec::slug(commander_name))
 }
 
 #[cfg(test)]

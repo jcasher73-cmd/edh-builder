@@ -8,12 +8,15 @@
 mod deck;
 mod deckview;
 mod edhrec;
+#[cfg(not(target_arch = "wasm32"))]
 mod inventory_ui;
 mod manabase;
+#[cfg(not(target_arch = "wasm32"))]
 mod manapool;
 mod net;
 mod prices;
 mod scryfall;
+mod storage;
 mod stats;
 mod template;
 mod versions;
@@ -83,11 +86,13 @@ enum SuggestState {
 enum Tab {
     Builder,
     DeckView,
+    #[cfg(not(target_arch = "wasm32"))]
     Inventory,
 }
 
 struct App {
     tab: Tab,
+    #[cfg(not(target_arch = "wasm32"))]
     inventory: inventory_ui::InventoryTab,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -148,6 +153,7 @@ impl App {
         let (tx, rx) = channel();
         let mut app = Self {
             tab: Tab::Builder,
+            #[cfg(not(target_arch = "wasm32"))]
             inventory: inventory_ui::InventoryTab::new(),
             tx,
             rx,
@@ -214,8 +220,8 @@ impl App {
         self.search_error = None;
         let (generation, query, tx, ctx) =
             (self.search_generation, self.commander_query(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = scryfall::search(&query);
+        net::spawn(async move {
+            let result = scryfall::search(&query).await;
             let _ = tx.send(Msg::Commanders { generation, result });
             ctx.request_repaint();
         });
@@ -245,8 +251,8 @@ impl App {
         let ids: Vec<String> = deck.cards.iter().map(|c| c.id.clone()).collect();
         if !ids.is_empty() {
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                if let Ok(cards) = scryfall::cards_by_id(&ids) {
+            net::spawn(async move {
+                if let Ok(cards) = scryfall::cards_by_id(&ids).await {
                     let _ = tx.send(Msg::Prices(cards.into_iter().map(|c| (c.id, c.prices)).collect()));
                     ctx.request_repaint();
                 }
@@ -261,22 +267,22 @@ impl App {
         self.look_up_roles(&card.id, no_roles, &ctx);
         if need_commander_salt {
             let (commander_id, n, tx, ctx) = (card.id.clone(), card.name.clone(), self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let salt = edhrec::card_salt(&n).ok();
+            net::spawn(async move {
+                let salt = edhrec::card_salt(&n).await.ok();
                 let _ = tx.send(Msg::CommanderSalt { commander_id, salt });
                 ctx.request_repaint();
             });
         }
         self.commander = Some(card);
-        std::thread::spawn(move || {
-            let result = match edhrec::commander_lists(&name) {
+        net::spawn(async move {
+            let result = match edhrec::commander_lists(&name).await {
                 Ok(Some(lists)) => Ok(Suggestions::Edhrec(lists)),
                 Ok(None) => {
                     // Colour identity is the deck's hard limit: every card must
                     // fit inside it, which is exactly Scryfall's `id<=`.
                     let ci = if identity.is_empty() { "c".to_string() } else { identity.concat() };
                     let q = format!("legal:commander -t:basic id<={ci} -!\"{name}\"");
-                    scryfall::search(&q).map(|p| Suggestions::Popular(p.data))
+                    scryfall::search(&q).await.map(|p| Suggestions::Popular(p.data))
                 }
                 Err(e) => Err(e),
             };
@@ -306,9 +312,9 @@ impl App {
             return;
         }
         let (commander_id, tx, ctx) = (commander_id.to_string(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        net::spawn(async move {
             // On failure nothing is sent; they're tried again on reopening.
-            if let Ok(roles) = template::look_up_roles(&names) {
+            if let Ok(roles) = template::look_up_roles(&names).await {
                 let _ = tx.send(Msg::Roles { commander_id, roles });
                 ctx.request_repaint();
             }
@@ -317,10 +323,10 @@ impl App {
 
     fn look_up_details(&self, commander_id: &str, card_id: String, name: String, ctx: &egui::Context) {
         let (commander_id, tx, ctx) = (commander_id.to_string(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        net::spawn(async move {
             // A failed lookup leaves the card under "Other" and out of the
             // stats; it's tried again next time the deck is opened.
-            let card = scryfall::card(&card_id).ok().flatten();
+            let card = scryfall::card(&card_id).await.ok().flatten();
             if let Some(c) = &card {
                 let _ = tx.send(Msg::Prices(vec![(c.id.clone(), c.prices.clone())]));
             }
@@ -333,7 +339,7 @@ impl App {
                 collector_number: c.collector_number,
                 game_changer: c.game_changer,
             });
-            let salt = edhrec::card_salt(&name).ok();
+            let salt = edhrec::card_salt(&name).await.ok();
             let _ = tx.send(Msg::CardDetails { commander_id, name, details, salt });
             ctx.request_repaint();
         });
@@ -356,8 +362,8 @@ impl App {
         if matches!(self.mana_lands, manabase::Lands::NotLoaded | manabase::Lands::Failed(_)) {
             self.mana_lands = manabase::Lands::Loading;
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(Msg::ManaLands(manabase::load()));
+            net::spawn(async move {
+                let _ = tx.send(Msg::ManaLands(manabase::load().await));
                 ctx.request_repaint();
             });
         }
@@ -369,8 +375,8 @@ impl App {
         let Some(cmd) = &self.commander else { return };
         self.mana_mdfcs = (cmd.id.clone(), manabase::Lands::Loading);
         let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = manabase::load_mdfcs(&identity);
+        net::spawn(async move {
+            let result = manabase::load_mdfcs(&identity).await;
             let _ = tx.send(Msg::Mdfcs { commander_id, result });
             ctx.request_repaint();
         });
@@ -420,8 +426,8 @@ impl App {
         if self.printings.0 != name || matches!(self.printings.1, versions::Printings::Failed(_)) {
             self.printings = (name.clone(), versions::Printings::Loading);
             let (n, tx, ctx) = (name.clone(), self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let result = scryfall::printings(&n);
+            net::spawn(async move {
+                let result = scryfall::printings(&n).await;
                 let _ = tx.send(Msg::Printings { name: n, result });
                 ctx.request_repaint();
             });
@@ -475,8 +481,8 @@ impl App {
         if needs_list {
             self.store_lists.insert(source, StoreList::Loading);
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let result = prices::load(source);
+            net::spawn(async move {
+                let result = prices::load(source).await;
                 let _ = tx.send(Msg::StoreList { source, result });
                 ctx.request_repaint();
             });
@@ -601,8 +607,8 @@ impl App {
         let Some(cmd) = &self.commander else { return };
         self.template_suggest = (cmd.id.clone(), template::Suggestions::Loading);
         let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = template::load_suggestions(&identity);
+        net::spawn(async move {
+            let result = template::load_suggestions(&identity).await;
             let _ = tx.send(Msg::TemplateSuggestions { commander_id, result });
             ctx.request_repaint();
         });
@@ -1177,9 +1183,11 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Builder, RichText::new("Deck builder").heading());
                 ui.selectable_value(&mut self.tab, Tab::DeckView, RichText::new("Deck view").heading());
+                #[cfg(not(target_arch = "wasm32"))]
                 ui.selectable_value(&mut self.tab, Tab::Inventory, RichText::new("My inventory").heading());
             });
         });
+        #[cfg(not(target_arch = "wasm32"))]
         if self.tab == Tab::Inventory {
             self.inventory.show(ctx);
             return;
@@ -1269,6 +1277,33 @@ fn identity_pips(ui: &mut egui::Ui, identity: &[String]) {
     ui.spacing_mut().item_spacing.x = 8.0;
 }
 
+/// The browser build: draws the app into the page's `<canvas id="the_canvas_id">`.
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use eframe::wasm_bindgen::JsCast as _;
+    wasm_bindgen_futures::spawn_local(async {
+        let canvas = eframe::web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id("the_canvas_id"))
+            .and_then(|e| e.dyn_into::<eframe::web_sys::HtmlCanvasElement>().ok())
+            .expect("the page has no <canvas id=\"the_canvas_id\">");
+        let started = eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|cc| {
+                    egui_extras::install_image_loaders(&cc.egui_ctx);
+                    Ok(Box::new(App::new(&cc.egui_ctx)))
+                }),
+            )
+            .await;
+        if let Err(e) = started {
+            eframe::web_sys::console::error_1(&e);
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

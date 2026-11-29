@@ -15,10 +15,8 @@
 
 use crate::deck::{self, Deck};
 use crate::edhrec::{CardList, CardView};
-use crate::net;
 use crate::scryfall::{self, Card};
 use eframe::egui::{self, RichText};
-use serde::Deserialize;
 
 pub const TRIOMES: [&str; 10] = [
     // Ikoria: Lair of Behemoths
@@ -86,12 +84,7 @@ pub enum Edit {
 }
 
 /// All 30 fixed lands in one Scryfall request (its limit is 75 per request).
-pub fn load() -> Result<Vec<Card>, String> {
-    #[derive(Deserialize)]
-    struct Reply {
-        #[serde(default)]
-        data: Vec<Card>,
-    }
+pub async fn load() -> Result<Vec<Card>, String> {
     let identifiers: Vec<serde_json::Value> = TRIOMES
         .iter()
         .chain(SHOCKS.iter())
@@ -99,10 +92,7 @@ pub fn load() -> Result<Vec<Card>, String> {
         .chain(FETCHES.iter().map(|(name, _)| *name))
         .map(|name| serde_json::json!({ "name": name }))
         .collect();
-    let body = serde_json::json!({ "identifiers": identifiers });
-    net::send_json::<Reply>("POST", "https://api.scryfall.com/cards/collection", &[], Some(&body))
-        .map(|r| r.data)
-        .map_err(|e| e.message)
+    scryfall::collection(identifiers).await
 }
 
 /// Modal double-faced cards with a land side (spell // land, and the
@@ -113,8 +103,8 @@ pub fn mdfc_query(identity: &[String]) -> String {
     format!("is:mdfc t:land legal:commander id<={ci}")
 }
 
-pub fn load_mdfcs(identity: &[String]) -> Result<Vec<Card>, String> {
-    scryfall::search(&mdfc_query(identity)).map(|p| p.data)
+pub async fn load_mdfcs(identity: &[String]) -> Result<Vec<Card>, String> {
+    scryfall::search(&mdfc_query(identity)).await.map(|p| p.data)
 }
 
 /// What an MDFC's front is: "Instant", "Creature", or "Land" for a Pathway.
@@ -383,7 +373,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_lands_all_found() {
-        let cards = load().unwrap();
+        let cards = scryfall::block(load()).unwrap();
         assert_eq!(cards.len(), 30, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
         let atraxa = id("WUBG");
         let n = |names: &[&str]| pick(&cards, names, |c| fits(&c.color_identity, &atraxa)).len();
@@ -404,7 +394,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_mdfcs_fit_identity() {
-        let green = load_mdfcs(&id("G")).unwrap();
+        let green = scryfall::block(load_mdfcs(&id("G"))).unwrap();
         assert!(green.len() >= 8, "only {}", green.len());
         assert!(green.iter().all(|c| fits(&c.color_identity, &id("G"))));
     }
