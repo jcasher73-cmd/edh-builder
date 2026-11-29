@@ -76,6 +76,10 @@ pub struct DeckCard {
     /// EDHREC salt score, 0 to 4. `None` until looked up.
     #[serde(default)]
     pub salt: Option<f32>,
+    /// What the card does, for the deckbuilding template: any of "ramp",
+    /// "draw", "removal", "wipe" (from Scryfall Tagger). `None` until looked up.
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
 }
 
 /// What's looked up on Scryfall for each card after it's added.
@@ -148,6 +152,9 @@ pub struct Deck {
     /// The commander's EDHREC salt score. `None` until looked up.
     #[serde(default)]
     pub commander_salt: Option<f32>,
+    /// This deck's template targets. `None` = the Command Zone's numbers.
+    #[serde(default)]
+    pub template: Option<crate::template::Targets>,
 }
 
 fn yes() -> bool {
@@ -192,8 +199,15 @@ impl Deck {
             finish: None,
             game_changer: None,
             salt: None,
+            roles: None,
         });
         true
+    }
+
+    pub fn set_roles(&mut self, name: &str, roles: Vec<String>) {
+        for c in self.cards.iter_mut().filter(|c| c.name == name) {
+            c.roles = Some(roles.clone());
+        }
     }
 
     pub fn set_salt(&mut self, name: &str, salt: f32) {

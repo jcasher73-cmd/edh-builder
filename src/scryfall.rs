@@ -148,6 +148,22 @@ pub fn cards_by_id(ids: &[String]) -> Result<Vec<Card>, String> {
     Ok(out)
 }
 
+/// Which of `names` carry a Scryfall Tagger function tag (`otag:ramp`,
+/// `otag:board-wipe`, ...): crowd-sourced labels for what a card does.
+/// Asked 15 names at a time. Only exact name matches count: `!"Swords to
+/// Plowshares"` also finds the double-faced "Emeritus of Truce // Swords to
+/// Plowshares" (2026-11-29), which isn't the card in the deck.
+pub fn names_with_tag(tag: &str, names: &[String]) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for chunk in names.chunks(15) {
+        let list: Vec<String> = chunk.iter().map(|n| format!("!\"{}\"", n.replace('"', ""))).collect();
+        let q = format!("otag:{tag} ({})", list.join(" or "));
+        let page = search(&q)?;
+        found.extend(page.data.into_iter().map(|c| c.name).filter(|n| chunk.contains(n)));
+    }
+    Ok(found)
+}
+
 /// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
 pub fn card(id: &str) -> Result<Option<Card>, String> {
     net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id)))

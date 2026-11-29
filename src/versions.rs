@@ -97,6 +97,12 @@ pub fn show(ui: &mut egui::Ui, card: &DeckCard, printings: &Printings) -> Vec<Ed
         });
     });
 
+    // Star City Games has no price list to read, and bars automated searches,
+    // so this opens its search in the browser for the user to look themselves.
+    let scg = format!("https://starcitygames.com/search/?search_query={}", urlencoding::encode(&card.name));
+    ui.hyperlink_to("Look up on Star City Games ↗", scg)
+        .on_hover_text("Opens Star City Games' search for this card in your browser");
+
     ui.separator();
     ui.label(RichText::new(format!("{} printings, newest first. Hover to see one, click to use it.", list.len())).weak());
     egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {

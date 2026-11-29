@@ -11,8 +11,10 @@ mod inventory_ui;
 mod manabase;
 mod manapool;
 mod net;
+mod prices;
 mod scryfall;
 mod stats;
+mod template;
 mod versions;
 
 use eframe::egui::{self, Color32, RichText};
@@ -37,6 +39,10 @@ enum Msg {
     CommanderSalt { commander_id: String, salt: Option<f32> },
     /// Scryfall prices, by card (printing) id.
     Prices(Vec<(String, scryfall::Prices)>),
+    /// A store's whole price list (Mana Pool, Card Kingdom).
+    StoreList { source: prices::Source, result: Result<prices::PriceList, String> },
+    /// Template categories for deck cards, by name.
+    Roles { commander_id: String, roles: std::collections::HashMap<String, Vec<String>> },
     /// The Mana base window's fixed lands, looked up once.
     ManaLands(Result<Vec<Card>, String>),
     /// MDFCs in one commander's colours.
@@ -106,6 +112,7 @@ struct App {
     mana_mdfcs: (String, manabase::Lands),
 
     stats_open: bool,
+    template_open: bool,
 
     /// The deck card whose Version window is open, and its printings.
     version_card: Option<String>,
@@ -114,6 +121,15 @@ struct App {
     /// Scryfall prices by card (printing) id, for the deck price. In memory
     /// only: fetched fresh each time a deck is opened.
     prices: std::collections::HashMap<String, scryfall::Prices>,
+    /// Which store the deck is priced at, and the store lists loaded so far.
+    price_source: prices::Source,
+    store_lists: std::collections::HashMap<prices::Source, StoreList>,
+}
+
+enum StoreList {
+    Loading,
+    Loaded(prices::PriceList),
+    Failed(String),
 }
 
 impl App {
@@ -142,10 +158,14 @@ impl App {
             mana_lands: manabase::Lands::NotLoaded,
             mana_mdfcs: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
+            template_open: false,
             version_card: None,
             printings: (String::new(), versions::Printings::Loading),
             prices: std::collections::HashMap::new(),
+            price_source: prices::Source::Tcgplayer,
+            store_lists: std::collections::HashMap::new(),
         };
+        app.choose_price_source(prices::saved_choice(), ctx);
         app.start_search(ctx); // open on the most popular commanders
         app
     }
@@ -219,11 +239,13 @@ impl App {
                 }
             });
         }
+        let no_roles: Vec<String> = deck.cards.iter().filter(|c| c.roles.is_none()).map(|c| c.name.clone()).collect();
         self.deck = Some(deck);
         self.deck_error = None;
         for (card_id, card_name) in untyped {
             self.look_up_details(&card.id, card_id, card_name, &ctx);
         }
+        self.look_up_roles(&card.id, no_roles, &ctx);
         if need_commander_salt {
             let (commander_id, n, tx, ctx) = (card.id.clone(), card.name.clone(), self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -260,7 +282,24 @@ impl App {
         }
         let commander_id = deck.commander_id.clone();
         self.save_deck();
+        self.look_up_roles(&commander_id, vec![name.clone()], ctx);
         self.look_up_details(&commander_id, id, name, ctx);
+    }
+
+    /// What each card does (ramp, draw, removal, board wipe), for the
+    /// template. Batched: 4 requests per 15 cards.
+    fn look_up_roles(&self, commander_id: &str, names: Vec<String>, ctx: &egui::Context) {
+        if names.is_empty() {
+            return;
+        }
+        let (commander_id, tx, ctx) = (commander_id.to_string(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // On failure nothing is sent; they're tried again on reopening.
+            if let Ok(roles) = template::look_up_roles(&names) {
+                let _ = tx.send(Msg::Roles { commander_id, roles });
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn look_up_details(&self, commander_id: &str, card_id: String, name: String, ctx: &egui::Context) {
@@ -413,6 +452,68 @@ impl App {
         }
     }
 
+    /// Switches the store the deck is priced at, remembering it for next time
+    /// and loading its price list (cached for a day, else a 68 MB download).
+    fn choose_price_source(&mut self, source: prices::Source, ctx: &egui::Context) {
+        self.price_source = source;
+        prices::save_choice(source);
+        let needs_list = source != prices::Source::Tcgplayer
+            && matches!(self.store_lists.get(&source), None | Some(StoreList::Failed(_)));
+        if needs_list {
+            self.store_lists.insert(source, StoreList::Loading);
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let result = prices::load(source);
+                let _ = tx.send(Msg::StoreList { source, result });
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// The deck's price at the chosen store, and what to say about it.
+    fn deck_price(&self, deck: &deck::Deck) -> (stats::Price, String, Option<String>, Option<String>) {
+        use stats::Lookup;
+        let source = self.price_source;
+        match (source, self.store_lists.get(&source)) {
+            (prices::Source::Tcgplayer, _) => {
+                (stats::price(deck, |id, f| stats::tcgplayer_lookup(&self.prices, id, f)), String::new(), None, None)
+            }
+            (_, Some(StoreList::Loaded(list))) => {
+                let p = stats::price(deck, |id, f| {
+                    list.cards.get(id).and_then(|c| c.for_finish(f)).map_or(Lookup::NoPrice, Lookup::Usd)
+                });
+                (p, String::new(), Some(list.as_of.clone()), None)
+            }
+            (_, Some(StoreList::Failed(e))) => (stats::Price::default(), String::new(), None, Some(e.clone())),
+            _ => {
+                let waiting = format!("downloading {}'s price list (about 20 s, once a day)", source.label());
+                (stats::price(deck, |_, _| Lookup::Loading), waiting, None, None)
+            }
+        }
+    }
+
+    fn template_window(&mut self, ctx: &egui::Context) {
+        let (true, Some(deck), Some(cmd)) = (self.template_open, &self.deck, &self.commander) else { return };
+        let mut open = true;
+        let mut edits = Vec::new();
+        egui::Window::new(format!("Template: {}", cmd.name))
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ctx, |ui| edits = template::show(ui, deck));
+        self.template_open = open;
+        for edit in edits {
+            match edit {
+                template::Edit::Targets(t) => {
+                    if let Some(d) = &mut self.deck {
+                        d.template = Some(t);
+                    }
+                    self.save_deck();
+                }
+                template::Edit::MatchLands(n) => self.apply_deck_edit(DeckEdit::LandTarget(n)),
+            }
+        }
+    }
+
     /// Every change to the deck ends here: top the basics back up to the land
     /// target (if that's switched on), then save.
     fn save_deck(&mut self) {
@@ -478,6 +579,21 @@ impl App {
                 }
                 Msg::CommanderSalt { .. } => {}
                 Msg::Prices(list) => self.prices.extend(list),
+                Msg::Roles { commander_id, roles } => {
+                    if let Some(deck) = self.deck.as_mut().filter(|d| d.commander_id == commander_id) {
+                        for (name, r) in roles {
+                            deck.set_roles(&name, r);
+                        }
+                        self.save_deck();
+                    }
+                }
+                Msg::StoreList { source, result } => {
+                    let state = match result {
+                        Ok(list) => StoreList::Loaded(list),
+                        Err(e) => StoreList::Failed(e),
+                    };
+                    self.store_lists.insert(source, state);
+                }
                 Msg::CardDetails { commander_id, name, details, salt } => {
                     match &mut self.deck {
                         Some(deck) if deck.commander_id == commander_id => {
@@ -742,15 +858,37 @@ impl App {
         let game_changers =
             deck.cards.iter().filter(|c| c.is_game_changer()).count() + usize::from(cmd.game_changer);
         ui.label(format!("Game Changers: {game_changers}")).on_hover_text(stats::bracket_note(game_changers));
-        let price = stats::price(deck, &self.prices);
-        let mut price_text = format!("Price: ${:.2}", price.total);
-        if price.loading > 0 {
-            price_text.push_str(" (still fetching)");
+        let (price, waiting, _, error) = self.deck_price(deck);
+        let mut new_source = None;
+        ui.horizontal(|ui| {
+            let text = if error.is_some() {
+                "Price: couldn't load".to_string()
+            } else if !waiting.is_empty() {
+                "Price: …".to_string()
+            } else if price.loading > 0 {
+                format!("Price: ${:.2} (still fetching)", price.total)
+            } else {
+                format!("Price: ${:.2}", price.total)
+            };
+            ui.label(text).on_hover_text(format!(
+                "Each card at the version and finish you picked, commander included, basic lands not. {} \
+                 Stats… lists the most expensive.",
+                self.price_source.explain()
+            ));
+            egui::ComboBox::from_id_salt("price-source").selected_text(self.price_source.label()).show_ui(ui, |ui| {
+                for s in prices::Source::ALL {
+                    if ui.selectable_label(self.price_source == s, s.label()).clicked() {
+                        new_source = Some(s);
+                    }
+                }
+            });
+        });
+        if !waiting.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(&waiting).weak());
+            });
         }
-        ui.label(price_text).on_hover_text(
-            "Each card at the version and finish you picked, commander included, basic lands not. \
-             TCGplayer market prices via Scryfall. Stats… lists the most expensive.",
-        );
         if let Some(e) = &self.deck_error {
             ui.colored_label(Color32::LIGHT_RED, format!("Not saved: {e}"));
         }
@@ -761,6 +899,10 @@ impl App {
             }
             if ui.button("Stats…").on_hover_text("Mana curve, average mana value and colours").clicked() {
                 self.stats_open = true;
+            }
+            let hint = "Compare the deck with the Command Zone's deckbuilding template";
+            if ui.button("Template…").on_hover_text(hint).clicked() {
+                self.template_open = true;
             }
         });
         ui.separator();
@@ -836,6 +978,9 @@ impl App {
         if open_mana {
             self.open_mana_base(ui.ctx());
         }
+        if let Some(s) = new_source {
+            self.choose_price_source(s, ui.ctx());
+        }
         if let Some(name) = open_version {
             self.open_versions(name, ui.ctx());
         }
@@ -886,13 +1031,21 @@ impl eframe::App for App {
         }
         self.versions_window(ctx);
         if let (true, Some(deck), Some(cmd)) = (self.stats_open, &self.deck, &self.commander) {
+            let (price, _, as_of, error) = self.deck_price(deck);
+            let note = stats::PriceNote {
+                store: self.price_source.label(),
+                explain: self.price_source.explain(),
+                as_of: as_of.as_deref(),
+                error: error.as_deref(),
+            };
             let mut open = true;
             egui::Window::new(format!("Deck stats: {}", cmd.name))
                 .open(&mut open)
                 .default_width(420.0)
-                .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &self.prices));
+                .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &price, &note));
             self.stats_open = open;
         }
+        self.template_window(ctx);
     }
 }
 

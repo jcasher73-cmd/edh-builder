@@ -47,6 +47,27 @@ pub fn get_json<T: DeserializeOwned>(url: &str) -> Result<Option<T>, String> {
     }
 }
 
+/// For whole-catalogue price lists (Mana Pool, Card Kingdom: about 68 MB
+/// each, 17-24 s to download on 2026-11-29), which `agent`'s 20 s limit would
+/// cut off.
+pub fn get_big_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    static BIG: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = BIG.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .user_agent("edh-builder/0.1")
+            .timeout(Duration::from_secs(300))
+            .build()
+    });
+    throttle();
+    agent
+        .get(url)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_json::<T>()
+        .map_err(|e| format!("couldn't read the price list: {e}"))
+}
+
 /// A request that carries headers and maybe a JSON body, for APIs that need a
 /// login (Mana Pool). Unlike `get_json`, every non-2xx status is an error,
 /// because here a 403 means "your token is wrong", not "nothing here".

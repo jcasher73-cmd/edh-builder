@@ -48,26 +48,41 @@ pub struct Price {
     pub total: f32,
     /// The five most expensive cards, dearest first.
     pub dearest: Vec<(String, f32)>,
-    /// Cards Scryfall has no price for in the chosen finish.
+    /// Cards the store has no price for in the chosen finish.
     pub unpriced: Vec<String>,
     /// Cards whose prices haven't arrived yet.
     pub loading: u32,
 }
 
-/// `prices`: Scryfall prices by card id (`id` is a printing, so this is the
-/// chosen printing's price).
-pub fn price(deck: &Deck, prices: &HashMap<String, Prices>) -> Price {
+/// One card's price from whichever store is chosen.
+pub enum Lookup {
+    /// Not arrived yet.
+    Loading,
+    /// The store has none for this printing in this finish.
+    NoPrice,
+    Usd(f32),
+}
+
+/// TCGplayer prices (from Scryfall) by card id: `id` is a printing, so this
+/// is the chosen printing's price. Missing = still being fetched.
+pub fn tcgplayer_lookup(prices: &HashMap<String, Prices>, id: &str, finish: &str) -> Lookup {
+    match prices.get(id) {
+        None => Lookup::Loading,
+        Some(pr) => pr.for_finish(finish).map_or(Lookup::NoPrice, Lookup::Usd),
+    }
+}
+
+/// `lookup(card id, finish)` gives each card's price from the chosen store.
+pub fn price(deck: &Deck, lookup: impl Fn(&str, &str) -> Lookup) -> Price {
     let mut p = Price::default();
     let mut priced: Vec<(String, f32)> = Vec::new();
     let commander = (deck.commander_name.as_str(), deck.commander_id.as_str(), "nonfoil");
     let cards = deck.cards.iter().map(|c| (c.name.as_str(), c.id.as_str(), c.finish()));
     for (name, id, finish) in std::iter::once(commander).chain(cards) {
-        match prices.get(id) {
-            None => p.loading += 1,
-            Some(pr) => match pr.for_finish(finish) {
-                Some(usd) => priced.push((name.to_string(), usd)),
-                None => p.unpriced.push(name.to_string()),
-            },
+        match lookup(id, finish) {
+            Lookup::Loading => p.loading += 1,
+            Lookup::NoPrice => p.unpriced.push(name.to_string()),
+            Lookup::Usd(usd) => priced.push((name.to_string(), usd)),
         }
     }
     p.total = priced.iter().map(|(_, usd)| usd).sum();
@@ -167,15 +182,19 @@ pub fn compute(deck: &Deck, commander_gc: bool) -> Stats {
 }
 
 /// The Stats window's contents. Only the commander's colours are listed.
-pub fn show(
-    ui: &mut egui::Ui,
-    deck: &Deck,
-    identity: &[String],
-    commander_gc: bool,
-    prices: &HashMap<String, Prices>,
-) {
+/// What the Price section says about where its numbers come from.
+pub struct PriceNote<'a> {
+    pub store: &'a str,
+    /// What the number means at that store.
+    pub explain: &'a str,
+    /// "as of" stamp, for the stores that publish one.
+    pub as_of: Option<&'a str>,
+    /// Shown instead of a total if the store's list couldn't be loaded.
+    pub error: Option<&'a str>,
+}
+
+pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], commander_gc: bool, p: &Price, note: &PriceNote) {
     let s = compute(deck, commander_gc);
-    let p = price(deck, prices);
 
     let waiting = s.pending.max(s.salt_pending);
     if waiting > 0 {
@@ -185,14 +204,18 @@ pub fn show(
         });
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
-        price_section(ui, &p);
+        price_section(ui, p, note);
         ui.add_space(12.0);
         sections(ui, &s, identity);
     });
 }
 
-fn price_section(ui: &mut egui::Ui, p: &Price) {
-    ui.heading("Price");
+fn price_section(ui: &mut egui::Ui, p: &Price, note: &PriceNote) {
+    ui.heading(format!("Price at {}", note.store));
+    if let Some(e) = note.error {
+        ui.colored_label(Color32::LIGHT_RED, format!("Couldn't load {}'s prices: {e}", note.store));
+        return;
+    }
     ui.label(RichText::new(format!("${:.2}", p.total)).size(28.0).strong());
     if p.loading > 0 {
         ui.horizontal(|ui| {
@@ -211,13 +234,15 @@ fn price_section(ui: &mut egui::Ui, p: &Price) {
         });
     }
     if !p.unpriced.is_empty() {
-        ui.label(format!("No price on Scryfall (not in the total): {}", p.unpriced.join(", ")));
+        ui.label(format!("No price at {} (not in the total): {}", note.store, p.unpriced.join(", ")));
     }
+    let as_of = note.as_of.map(|d| format!(" Price list as of {d}.")).unwrap_or_default();
     ui.label(
-        RichText::new(
+        RichText::new(format!(
             "Each card at the version and finish you picked, commander included, basic lands not. \
-             TCGplayer market prices via Scryfall, in US dollars, updated daily.",
-        )
+             US dollars. {}{as_of}",
+            note.explain
+        ))
         .weak(),
     );
 }
@@ -418,7 +443,7 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
 
-        let p = price(&d, &prices);
+        let p = price(&d, |id, finish| tcgplayer_lookup(&prices, id, finish));
         assert!((p.total - (4.0 + 1.5 + 35.25)).abs() < 1e-4, "{}", p.total);
         assert_eq!(p.dearest[0], ("Cyclonic Rift".to_string(), 35.25), "the foil price");
         assert_eq!(p.unpriced, ["Promo Thing"], "no etched price");

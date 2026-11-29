@@ -47,12 +47,35 @@ From this folder:
      played first, in a drop-down.
    - *Utility lands*: a drop-down of EDHREC's ten most played for this commander.
 
-   **Price**: the deck panel shows the deck's total, and Stats… adds the five
-   most expensive cards and any Scryfall has no price for. Each card is priced
-   at the version and finish picked for it (foil at the foil price), commander
-   included, basic lands not. TCGplayer market prices in US dollars via
-   Scryfall, fetched fresh each time a deck is opened (two requests for a
-   whole deck), never saved.
+   **Price**: the deck panel shows the deck's total, with a **Prices from**
+   chooser (remembered between runs), and Stats… adds the five most expensive
+   cards and any the store has no price for. Each card is priced at the
+   version and finish picked for it (foil at the foil price), commander
+   included, basic lands not. US dollars.
+   - *TCGplayer*: market price via Scryfall, fetched fresh each time a deck is
+     opened (two requests for a whole deck), never saved.
+   - *Mana Pool*: the cheapest current listing in that finish.
+   - *Card Kingdom*: its retail price.
+
+   Mana Pool and Card Kingdom each publish one list of every card's price
+   (about 68 MB, roughly 20 s to download). It's fetched the first time that
+   store is picked and kept for a day in `%APPDATA%\EDH Builder\prices\`.
+   Star City Games publishes no price list and bars automated searches, so
+   instead each card's Version window has a **Look up on Star City Games**
+   link that opens its search in your browser.
+
+   **Template…** compares the deck with The Command Zone's deckbuilding
+   template (episode 658, "Commander Deckbuilding Template for the New Era",
+   2025): 38 lands, 10 ramp, 12 card advantage, 12 targeted disruption, 6 mass
+   disruption, about 30 plan cards. Each row shows target, count, a progress
+   bar and how many are still needed, and lists the cards in it. The targets
+   add up to more than 99 on purpose: a card that does two jobs counts for
+   both. Targets can be changed per deck (with a reset), and a button sets the
+   Mana base land total to the template's. Categories come from Scryfall
+   Tagger's crowd-sourced function tags (`otag:ramp`, `card-advantage`,
+   `removal`, `board-wipe`), looked up once per card and saved with the deck;
+   removal that's also a board wipe counts as mass disruption only, and
+   non-land cards with none of those are plan cards.
 
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's
