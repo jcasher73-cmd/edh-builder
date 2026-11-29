@@ -268,7 +268,7 @@ fn group_title(ui: &mut egui::Ui, title: &str, list: &[&Row]) {
 
 fn gc_tag(ui: &mut egui::Ui, r: &Row) {
     if r.game_changer {
-        ui.label(RichText::new("GC").small().strong().color(Color32::from_rgb(230, 160, 60)))
+        ui.label(RichText::new("GC").small().strong().color(crate::theme::warn()))
             .on_hover_text("Game Changer");
     }
 }

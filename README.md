@@ -38,13 +38,27 @@ What differs between the two (everything else is shared):
 
 ## What it does so far
 
+**🎨 Colours** (top right) opens when hovered, or tapped on a phone:
+*Light mode*, *Dark mode*, or *Red-green mode* (dark, with blue for good and
+orange for problems instead of green and red, and colour-blind-safe pips).
+The choice is remembered. All meaningful colours live in `theme.rs`.
+
 1. **Find a commander.** Lists every card that may legally lead a Commander deck
    (Scryfall's `is:commander legal:commander`, so banned cards never appear),
    most played first. Filter by colour identity (exactly, or within) and by name
    or any Scryfall search syntax, e.g. `o:tokens`, `t:dragon`.
+   **Pick a random commander** chooses one at random from everything the
+   search and colours match (not just the 175 listed), via Scryfall's random
+   card search.
 2. **Cards that work with it.** Pick a commander and it shows EDHREC's suggestions
    with synergy and play rate, sortable by category. If EDHREC has no page for that
    commander, it falls back to the most-played cards inside its colour identity.
+   **Budget: No / Yes** switches the list to cards under $1 only, with a
+   Price column. The price is the printing **+** would add, non-foil (else
+   its cheapest finish), at the chosen price source; cards with no known
+   price are hidden. The choice is remembered.
+   The commander's picture above the list is a small thumbnail in the web
+   version (full size on the desktop); click it to enlarge or shrink it.
 3. **Your deck** (right-hand panel). Click **+** next to any suggestion to add
    it; a card already in shows ✓ (one copy of each, Commander's singleton
    rule). Cards are grouped by type and count toward 100, commander included;
@@ -66,10 +80,12 @@ What differs between the two (everything else is shared):
      basics by hand. Spell/land MDFCs aren't counted as lands but are shown
      beside the count.
    - *Triomes* (Ikoria and Streets of New Capenna) whose three colours all fit
-     the commander, with an "Add all" box.
-   - *Shock lands* whose two colours both fit, with an "Add all" box.
+     the commander, with an "Add all" box. Not shown for a commander with
+     fewer than three colours.
+   - *Shock lands* whose two colours both fit, with an "Add all" box. Not
+     shown for a mono-colour or colourless commander.
    - *Fetch lands* that find at least one of the commander's colours, with an
-     "Add all" box.
+     "Add all" box: mono-green gets all four that find a Forest.
    - *MDFCs*: every modal double-faced card with a land side (spell // land,
      and the land // land Pathways) inside the commander's colours, most
      played first, in a drop-down.

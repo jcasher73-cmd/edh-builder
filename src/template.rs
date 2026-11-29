@@ -16,7 +16,7 @@
 
 use crate::deck::{self, Deck};
 use crate::scryfall::Card;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -319,9 +319,9 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
                 ui.horizontal(|ui| {
                     progress(ui, have, want);
                     let (text, colour) = if have >= want {
-                        ("✓".to_string(), Color32::from_rgb(110, 200, 110))
+                        ("✓".to_string(), crate::theme::good())
                     } else {
-                        (format!("need {}", want - have), Color32::from_rgb(230, 160, 60))
+                        (format!("need {}", want - have), crate::theme::warn())
                     };
                     ui.colored_label(colour, text);
                 });
@@ -398,7 +398,7 @@ fn suggestions(
             None
         }
         Suggestions::Failed(e) => {
-            ui.colored_label(Color32::LIGHT_RED, format!("Couldn't load suggestions: {e}"));
+            ui.colored_label(crate::theme::error(), format!("Couldn't load suggestions: {e}"));
             if ui.button("Try again").clicked() {
                 edits.push(Edit::RetrySuggestions);
             }
@@ -449,7 +449,7 @@ fn suggestions(
 fn progress(ui: &mut egui::Ui, have: u32, want: u32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(120.0, 10.0), egui::Sense::hover());
     let share = if want == 0 { 1.0 } else { (have as f32 / want as f32).min(1.0) };
-    let colour = if have >= want { Color32::from_rgb(110, 200, 110) } else { Color32::from_rgb(230, 160, 60) };
+    let colour = if have >= want { crate::theme::good() } else { crate::theme::warn() };
     ui.painter().rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
     let mut filled = rect;
     filled.set_width(rect.width() * share);

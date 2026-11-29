@@ -5,6 +5,7 @@
 //! own short-lived background thread and posts its result back through a
 //! channel (`Msg`); `update` drains the channel at the start of every frame.
 
+mod budget;
 mod deck;
 mod deckview;
 mod edhrec;
@@ -19,6 +20,7 @@ mod scryfall;
 mod storage;
 mod stats;
 mod template;
+mod theme;
 mod versions;
 
 use eframe::egui::{self, Color32, RichText};
@@ -36,6 +38,10 @@ const COLOURS: [(&str, &str); 5] = [
 
 enum Msg {
     Commanders { generation: u64, result: Result<scryfall::SearchPage, String> },
+    /// Prices for one commander's suggested cards, for the Budget switch.
+    SuggestionPrices { commander_id: String, result: Result<Vec<(String, scryfall::Prices)>, String> },
+    /// "Pick a random commander": Scryfall's pick, or `None` if none match.
+    RandomCommander(Result<Option<Card>, String>),
     Suggestions { commander_id: String, result: Result<Suggestions, String> },
     /// A deck card's type line, looked up after it was added.
     /// Either half may be missing if its lookup failed.
@@ -99,6 +105,14 @@ enum Pane {
     Deck,
 }
 
+/// The chosen commander's picture: full size, or a thumbnail. Clicking it
+/// switches. The web version starts with the thumbnail, so the suggestions
+/// get the screen (on a phone the big picture filled most of it); the
+/// desktop starts big.
+const ART_BIG: f32 = 240.0;
+const ART_SMALL: f32 = 72.0;
+const ART_BIG_BY_DEFAULT: bool = cfg!(not(target_arch = "wasm32"));
+
 /// Narrower than this (in egui points) counts as a phone.
 const NARROW: f32 = 720.0;
 
@@ -137,9 +151,22 @@ struct App {
     results: Vec<Card>,
     total_results: u32,
     search_error: Option<String>,
+    /// A random commander is being picked.
+    picking_random: bool,
+    /// The random pick, waiting to be chosen (that needs the egui context).
+    random_pick: Option<Card>,
+    random_error: Option<String>,
 
     commander: Option<Card>,
     suggestions: SuggestState,
+    /// The commander's picture at full size (else a thumbnail); click toggles.
+    commander_art_big: bool,
+    /// The Budget switch: list only suggested cards under $1.
+    budget: bool,
+    /// The commander whose suggestions' prices were asked for (once each).
+    budget_prices_for: Option<String>,
+    budget_prices_loading: bool,
+    budget_prices_error: Option<String>,
     /// 0 = "Best synergy"; n = EDHREC's list n-1.
     category: usize,
 
@@ -197,8 +224,16 @@ impl App {
             results: Vec::new(),
             total_results: 0,
             search_error: None,
+            picking_random: false,
+            random_pick: None,
+            random_error: None,
             commander: None,
             suggestions: SuggestState::Idle,
+            commander_art_big: ART_BIG_BY_DEFAULT,
+            budget: budget::saved(),
+            budget_prices_for: None,
+            budget_prices_loading: false,
+            budget_prices_error: None,
             category: 0,
             deck: None,
             deck_error: None,
@@ -215,6 +250,7 @@ impl App {
             price_source: prices::Source::Tcgplayer,
             store_lists: std::collections::HashMap::new(),
         };
+        theme::apply(ctx, theme::saved());
         app.choose_price_source(prices::saved_choice(), ctx);
         app.start_search(ctx); // open on the most popular commanders
         app
@@ -256,6 +292,27 @@ impl App {
             let _ = tx.send(Msg::Commanders { generation, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Asks Scryfall for one random commander matching the current search.
+    fn pick_random_commander(&mut self, ctx: &egui::Context) {
+        self.picking_random = true;
+        self.random_error = None;
+        let (query, tx, ctx) = (self.commander_query(), self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let result = scryfall::random(&query).await;
+            let _ = tx.send(Msg::RandomCommander(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Chooses the random pick, if one has arrived. Scryfall's random card is
+    /// any printing; if the commander is in the list, use the list's copy so
+    /// it shows as selected there.
+    fn apply_random_pick(&mut self, ctx: &egui::Context) {
+        let Some(card) = self.random_pick.take() else { return };
+        let card = self.results.iter().find(|c| c.name == card.name).cloned().unwrap_or(card);
+        self.choose_commander(card, ctx);
     }
 
     fn choose_commander(&mut self, card: Card, ctx: &egui::Context) {
@@ -305,6 +362,7 @@ impl App {
             });
         }
         self.commander = Some(card);
+        self.commander_art_big = ART_BIG_BY_DEFAULT;
         // On a phone, picking a commander moves on to its cards.
         self.pane = Pane::Cards;
         net::spawn(async move {
@@ -549,6 +607,54 @@ impl App {
         });
     }
 
+    /// With the Budget switch on, looks up the prices of this commander's
+    /// suggested cards, once, as soon as the suggestions are there. Only
+    /// needed for TCGplayer (Scryfall); the stores' lists already hold them.
+    fn request_suggestion_prices(&mut self, ctx: &egui::Context) {
+        let Some(cmd) = &self.commander else { return };
+        if !self.budget || self.budget_prices_for.as_ref() == Some(&cmd.id) {
+            return;
+        }
+        let ids: Vec<String> = match &self.suggestions {
+            SuggestState::Edhrec { lists, .. } => {
+                let mut ids: Vec<String> =
+                    lists.iter().flat_map(|l| &l.cardviews).map(|cv| cv.id.clone()).collect();
+                ids.sort();
+                ids.dedup();
+                ids
+            }
+            // Searched on Scryfall, so their prices came with them.
+            SuggestState::Popular(cards) => {
+                let found: Vec<(String, scryfall::Prices)> =
+                    cards.iter().map(|c| (c.id.clone(), c.prices.clone())).collect();
+                self.prices.extend(found);
+                Vec::new()
+            }
+            _ => return, // not loaded yet: try again next frame
+        };
+        let ids: Vec<String> = ids.into_iter().filter(|id| !self.prices.contains_key(id)).collect();
+        let commander_id = cmd.id.clone();
+        self.budget_prices_for = Some(commander_id.clone());
+        self.budget_prices_error = None;
+        if ids.is_empty() {
+            return;
+        }
+        self.budget_prices_loading = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let result = scryfall::cards_by_id(&ids)
+                .await
+                .map(|cards| cards.into_iter().map(|c| (c.id, c.prices)).collect());
+            let _ = tx.send(Msg::SuggestionPrices { commander_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// The price the Budget switch judges a suggested card by.
+    fn budget_price(&self, id: &str) -> Option<f32> {
+        budget::judged_price(self.card_price(id, "nonfoil"), self.card_price(id, "foil"), self.card_price(id, "etched"))
+    }
+
     /// One card's price at the chosen store, if it's known.
     fn card_price(&self, id: &str, finish: &str) -> Option<f32> {
         match (self.price_source, self.store_lists.get(&self.price_source)) {
@@ -764,6 +870,26 @@ impl App {
                     }
                 }
                 Msg::Commanders { .. } => {} // stale
+                Msg::SuggestionPrices { commander_id, result } => {
+                    let current = self.commander.as_ref().map(|c| &c.id) == Some(&commander_id);
+                    match result {
+                        // Prices are good to keep even if the commander changed.
+                        Ok(list) => self.prices.extend(list),
+                        Err(e) if current => self.budget_prices_error = Some(e),
+                        Err(_) => {}
+                    }
+                    if current {
+                        self.budget_prices_loading = false;
+                    }
+                }
+                Msg::RandomCommander(result) => {
+                    self.picking_random = false;
+                    match result {
+                        Ok(Some(card)) => self.random_pick = Some(card),
+                        Ok(None) => self.random_error = Some("No legal commanders match.".to_string()),
+                        Err(e) => self.random_error = Some(format!("Couldn't pick one: {e}")),
+                    }
+                }
                 Msg::Suggestions { commander_id, result } => {
                     if self.commander.as_ref().map(|c| &c.id) != Some(&commander_id) {
                         continue; // user picked someone else meanwhile
@@ -861,7 +987,7 @@ impl App {
         ui.horizontal(|ui| {
             for (i, (letter, label)) in COLOURS.iter().enumerate() {
                 let on = self.colours[i];
-                let text = RichText::new(*letter).strong().color(if on { Color32::BLACK } else { pip_colour(letter) });
+                let text = RichText::new(*letter).strong().color(if on { theme::on_pip() } else { pip_colour(letter) });
                 let button = egui::Button::new(text).fill(if on { pip_colour(letter) } else { Color32::TRANSPARENT });
                 if ui.add(button).on_hover_text(*label).clicked() {
                     self.colours[i] = !on;
@@ -881,8 +1007,22 @@ impl App {
             go |= ui.radio_value(&mut self.exact_colours, true, "Exactly these").changed();
             go |= ui.radio_value(&mut self.exact_colours, false, "Within these").changed();
         });
-        if ui.button("Search").clicked() {
-            go = true;
+        ui.horizontal(|ui| {
+            if ui.button("Search").clicked() {
+                go = true;
+            }
+            let random = ui
+                .add_enabled(!self.picking_random, egui::Button::new("Pick a random commander"))
+                .on_hover_text("Any commander matching the search and colours above, not only the ones listed.");
+            if random.clicked() {
+                self.pick_random_commander(ui.ctx());
+            }
+            if self.picking_random {
+                ui.spinner();
+            }
+        });
+        if let Some(e) = &self.random_error {
+            ui.colored_label(theme::error(), e);
         }
         if go {
             self.start_search(ui.ctx());
@@ -895,7 +1035,7 @@ impl App {
                 ui.label("Searching Scryfall…");
             });
         } else if let Some(e) = &self.search_error {
-            ui.colored_label(Color32::LIGHT_RED, format!("Search failed: {e}"));
+            ui.colored_label(theme::error(), format!("Search failed: {e}"));
         } else if self.results.is_empty() {
             ui.label("No legal commanders match.");
         } else {
@@ -940,8 +1080,17 @@ impl App {
             return;
         };
 
+        let mut toggle_art = false;
         ui.horizontal_top(|ui| {
-            ui.add(egui::Image::new(cmd.image_url()).max_width(240.0));
+            let (width, hint) = if self.commander_art_big {
+                (ART_BIG, "Click to shrink")
+            } else {
+                (ART_SMALL, "Click to enlarge")
+            };
+            let art = ui.add(egui::Image::new(cmd.image_url()).max_width(width).sense(egui::Sense::click()));
+            if art.on_hover_text(hint).clicked() {
+                toggle_art = true;
+            }
             ui.vertical(|ui| {
                 ui.heading(&cmd.name);
                 ui.label(cmd.mana_cost());
@@ -961,9 +1110,37 @@ impl App {
                 }
             });
         });
+        if toggle_art {
+            self.commander_art_big = !self.commander_art_big;
+        }
 
         ui.separator();
         ui.heading("2. Cards that work with it");
+
+        ui.horizontal(|ui| {
+            let label = if self.budget { "Budget: Yes" } else { "Budget: No" };
+            let hint = format!(
+                "Yes: only list cards under ${:.2} at {} (the printing + would add, non-foil).",
+                budget::LIMIT,
+                self.price_source.label()
+            );
+            if ui.toggle_value(&mut self.budget, label).on_hover_text(hint).changed() {
+                budget::save(self.budget);
+            }
+            if self.budget {
+                if self.budget_prices_loading {
+                    ui.spinner();
+                    ui.label(RichText::new("Looking up prices…").weak());
+                } else if let Some(e) = &self.budget_prices_error {
+                    ui.colored_label(theme::error(), format!("Couldn't look up prices: {e}"));
+                } else if self.price_source != prices::Source::Tcgplayer
+                    && !matches!(self.store_lists.get(&self.price_source), Some(StoreList::Loaded(_)))
+                {
+                    ui.label(RichText::new(format!("Waiting for the {} price list…", self.price_source.label())).weak());
+                }
+            }
+        });
+        self.request_suggestion_prices(ui.ctx());
 
         // A + click, applied after drawing (the lists are borrowed while drawn).
         let mut to_add: Option<(String, String, Option<String>)> = None;
@@ -978,7 +1155,7 @@ impl App {
                 });
             }
             SuggestState::Failed(e) => {
-                ui.colored_label(Color32::LIGHT_RED, format!("Couldn't load suggestions: {e}"));
+                ui.colored_label(theme::error(), format!("Couldn't load suggestions: {e}"));
             }
             SuggestState::Popular(cards) => {
                 ui.label(
@@ -988,18 +1165,31 @@ impl App {
                     )
                     .weak(),
                 );
+                let shown: Vec<&Card> = cards
+                    .iter()
+                    .filter(|c| !self.budget || budget::under_limit(self.budget_price(&c.id)))
+                    .collect();
+                if self.budget {
+                    budget_note(ui, shown.len(), cards.len());
+                }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     egui::Grid::new("popular").striped(true).show(ui, |ui| {
                         ui.label("");
                         ui.strong("Card");
                         ui.strong("Type");
+                        if self.budget {
+                            ui.strong("Price");
+                        }
                         ui.end_row();
-                        for card in cards {
+                        for card in shown {
                             if add_button(ui, deck, &card.name) {
                                 to_add = Some((card.id.clone(), card.name.clone(), card.type_line.clone()));
                             }
                             card_name(ui, &card.name, &card.image_url());
                             ui.label(RichText::new(card.type_line.clone().unwrap_or_default()).weak());
+                            if self.budget {
+                                price_cell(ui, self.budget_price(&card.id));
+                            }
                             ui.end_row();
                         }
                     });
@@ -1033,21 +1223,32 @@ impl App {
                 } else {
                     lists.get(self.category - 1).map(|l| l.cardviews.as_slice()).unwrap_or(&[])
                 };
+                let shown: Vec<&CardView> = rows
+                    .iter()
+                    .filter(|cv| !self.budget || budget::under_limit(self.budget_price(&cv.id)))
+                    .collect();
+                if self.budget {
+                    budget_note(ui, shown.len(), rows.len());
+                }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    egui::Grid::new("suggestions").striped(true).num_columns(4).show(ui, |ui| {
+                    let columns = if self.budget { 5 } else { 4 };
+                    egui::Grid::new("suggestions").striped(true).num_columns(columns).show(ui, |ui| {
                         ui.label("");
                         ui.strong("Card");
                         ui.strong("Synergy");
                         ui.strong("In decks");
+                        if self.budget {
+                            ui.strong("Price");
+                        }
                         ui.end_row();
-                        for cv in rows {
+                        for cv in shown {
                             if add_button(ui, deck, &cv.name) {
                                 to_add = Some((cv.id.clone(), cv.name.clone(), None));
                             }
                             card_name(ui, &cv.name, &scryfall::image_url_for_id(&cv.id));
                             let syn = cv.synergy * 100.0;
                             let colour = if syn >= 20.0 {
-                                Color32::from_rgb(110, 200, 110)
+                                theme::good()
                             } else if syn < 0.0 {
                                 Color32::GRAY
                             } else {
@@ -1055,6 +1256,9 @@ impl App {
                             };
                             ui.colored_label(colour, format!("{syn:+.0}%"));
                             ui.label(format!("{:.0}%", cv.inclusion() * 100.0));
+                            if self.budget {
+                                price_cell(ui, self.budget_price(&cv.id));
+                            }
                             ui.end_row();
                         }
                     });
@@ -1075,16 +1279,16 @@ impl App {
 
         let count = deck.count();
         let colour = if count > deck::DECK_SIZE {
-            Color32::LIGHT_RED
+            theme::error()
         } else if count == deck::DECK_SIZE {
-            Color32::from_rgb(110, 200, 110)
+            theme::good()
         } else {
             ui.visuals().text_color()
         };
         ui.heading("3. Your deck");
         ui.colored_label(colour, RichText::new(format!("{count} / {} cards", deck::DECK_SIZE)).strong());
         if count > deck::DECK_SIZE {
-            ui.colored_label(Color32::LIGHT_RED, format!("{} too many", count - deck::DECK_SIZE));
+            ui.colored_label(theme::error(), format!("{} too many", count - deck::DECK_SIZE));
         }
         ui.label(format!("Lands: {} / {}", deck.land_count(), deck.land_target()))
             .on_hover_text("Lands in the deck / the total set in Mana base");
@@ -1123,7 +1327,7 @@ impl App {
             });
         }
         if let Some(e) = &self.deck_error {
-            ui.colored_label(Color32::LIGHT_RED, format!("Not saved: {e}"));
+            ui.colored_label(theme::error(), format!("Not saved: {e}"));
         }
         ui.horizontal(|ui| {
             let mana = ui.button("Mana base…").on_hover_text("Land total, triomes, shock, fetch, MDFC and utility lands");
@@ -1167,7 +1371,7 @@ impl App {
                             tag.push_str(if c.finish() == "etched" { " ✦ etched" } else { " ✦ foil" });
                         }
                         if c.is_game_changer() {
-                            ui.label(RichText::new("GC").small().strong().color(Color32::from_rgb(230, 160, 60)))
+                            ui.label(RichText::new("GC").small().strong().color(theme::warn()))
                                 .on_hover_text("Game Changer");
                         }
                         if !tag.is_empty() {
@@ -1220,6 +1424,25 @@ impl App {
     }
 }
 
+/// The line above a list filtered by the Budget switch.
+fn budget_note(ui: &mut egui::Ui, shown: usize, total: usize) {
+    ui.label(
+        RichText::new(format!(
+            "Budget: {shown} of {total} cards here are under ${:.2}. Cards with no known price are hidden.",
+            budget::LIMIT
+        ))
+        .weak(),
+    );
+}
+
+/// A suggested card's price, as the Budget switch judged it.
+fn price_cell(ui: &mut egui::Ui, price: Option<f32>) {
+    match price {
+        Some(p) => ui.label(format!("${p:.2}")),
+        None => ui.label(RichText::new("?").weak()),
+    };
+}
+
 /// The + in front of a suggestion; a ✓ instead if the card is already in.
 fn add_button(ui: &mut egui::Ui, deck: Option<&deck::Deck>, name: &str) -> bool {
     match deck {
@@ -1238,12 +1461,16 @@ fn add_button(ui: &mut egui::Ui, deck: Option<&deck::Deck>, name: &str) -> bool 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages();
+        self.apply_random_pick(ctx);
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Builder, RichText::new("Deck builder").heading());
                 ui.selectable_value(&mut self.tab, Tab::DeckView, RichText::new("Deck view").heading());
                 #[cfg(not(target_arch = "wasm32"))]
                 ui.selectable_value(&mut self.tab, Tab::Inventory, RichText::new("My inventory").heading());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::menu(ui);
+                });
             });
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -1314,15 +1541,9 @@ fn card_name(ui: &mut egui::Ui, name: &str, image_url: &str) {
     });
 }
 
+/// A W U B R G pip's colour in the current colour scheme.
 fn pip_colour(letter: &str) -> Color32 {
-    match letter {
-        "W" => Color32::from_rgb(248, 231, 185),
-        "U" => Color32::from_rgb(80, 150, 220),
-        "B" => Color32::from_rgb(150, 130, 140),
-        "R" => Color32::from_rgb(230, 90, 70),
-        "G" => Color32::from_rgb(70, 170, 100),
-        _ => Color32::GRAY,
-    }
+    theme::pip(letter)
 }
 
 fn identity_pips(ui: &mut egui::Ui, identity: &[String]) {

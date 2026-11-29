@@ -213,7 +213,7 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], commander_gc: b
 fn price_section(ui: &mut egui::Ui, p: &Price, note: &PriceNote) {
     ui.heading(format!("Price at {}", note.store));
     if let Some(e) = note.error {
-        ui.colored_label(Color32::LIGHT_RED, format!("Couldn't load {}'s prices: {e}", note.store));
+        ui.colored_label(crate::theme::error(), format!("Couldn't load {}'s prices: {e}", note.store));
         return;
     }
     ui.label(RichText::new(format!("${:.2}", p.total)).size(28.0).strong());

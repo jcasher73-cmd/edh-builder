@@ -1,11 +1,14 @@
 //! The Mana base window: tick lands into the deck by section.
 //!
 //! - Triomes: the ten three-colour lands from Ikoria and Streets of New
-//!   Capenna, offered when all three colours fit the commander.
-//! - Shock lands: offered when both colours fit the commander.
+//!   Capenna, offered when all three colours fit the commander. The section
+//!   is left out entirely for a commander with fewer than three colours.
+//! - Shock lands: offered when both colours fit the commander. Left out
+//!   entirely for a mono-colour or colourless commander.
 //! - Fetch lands: offered when either colour they fetch is one of the
-//!   commander's. (A fetch land has no colour identity of its own, so it is
-//!   legal in any deck; this is about being useful, not legal.)
+//!   commander's, so mono-green gets all four that find a Forest. (A fetch
+//!   land has no colour identity of its own, so it is legal in any deck;
+//!   this is about being useful, not legal.)
 //! - Utility lands: EDHREC's ten most played for this commander.
 //!
 //! Each box shows whether that land is in the deck; ticking adds it, unticking
@@ -123,6 +126,12 @@ pub fn fits(card_identity: &[String], commander: &[String]) -> bool {
     card_identity.iter().all(|c| commander.contains(c))
 }
 
+/// Whether a section of lands with `colours` colours each can hold anything
+/// for this commander; if not, the section isn't shown at all.
+fn can_fit(colours: usize, commander: &[String]) -> bool {
+    commander.len() >= colours
+}
+
 /// At least one of the fetch land's colours is one of the commander's.
 pub fn fetch_fits(colours: &[&str; 2], commander: &[String]) -> bool {
     colours.iter().any(|c| commander.iter().any(|x| x == c))
@@ -186,18 +195,22 @@ pub fn show(
                 });
             }
             Lands::Failed(e) => {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("Couldn't look up lands: {e}"));
+                ui.colored_label(crate::theme::error(), format!("Couldn't look up lands: {e}"));
                 if ui.button("Try again").clicked() {
                     edits.push(Edit::Reload);
                 }
             }
             Lands::Loaded(cards) => {
-                let triomes = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
-                section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"),
-                    "None fit: a triome needs all three of its colours in your commander's.");
-                let shocks = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
-                section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"),
-                    "None fit: a shock land needs both of its colours in your commander's.");
+                if can_fit(3, identity) {
+                    let triomes = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
+                    section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"),
+                        "None fit: a triome needs all three of its colours in your commander's.");
+                }
+                if can_fit(2, identity) {
+                    let shocks = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
+                    section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"),
+                        "None fit: a shock land needs both of its colours in your commander's.");
+                }
                 let fetch_names: Vec<&str> =
                     FETCHES.iter().filter(|(_, cols)| fetch_fits(cols, identity)).map(|(n, _)| *n).collect();
                 let fetches = pick(cards, &fetch_names, |_| true);
@@ -215,7 +228,7 @@ pub fn show(
                 });
             }
             Lands::Failed(e) => {
-                ui.colored_label(egui::Color32::LIGHT_RED, format!("Couldn't find MDFCs: {e}"));
+                ui.colored_label(crate::theme::error(), format!("Couldn't find MDFCs: {e}"));
                 if ui.button("Try again").clicked() {
                     edits.push(Edit::ReloadMdfcs);
                 }
@@ -415,8 +428,24 @@ mod tests {
         assert!(!fetch_fits(strand, &id("BRG")));
         assert!(!fetch_fits(strand, &[]), "colourless");
         // Mono-green: the four fetches that find a Forest.
-        let n = FETCHES.iter().filter(|(_, c)| fetch_fits(c, &id("G"))).count();
-        assert_eq!(n, 4);
+        let mut green: Vec<&str> =
+            FETCHES.iter().filter(|(_, c)| fetch_fits(c, &id("G"))).map(|(n, _)| *n).collect();
+        green.sort();
+        assert_eq!(green, ["Misty Rainforest", "Verdant Catacombs", "Windswept Heath", "Wooded Foothills"]);
+    }
+
+    #[test]
+    fn sections_hidden_when_nothing_can_fit() {
+        // Mono-colour: no shock lands or triomes section at all.
+        assert!(!can_fit(2, &id("G")));
+        assert!(!can_fit(3, &id("G")));
+        assert!(!can_fit(2, &[]), "colourless");
+        // Two colours: shocks, but no triomes.
+        assert!(can_fit(2, &id("BG")));
+        assert!(!can_fit(3, &id("BG")));
+        // Three or more: both.
+        assert!(can_fit(3, &id("BRG")));
+        assert!(can_fit(3, &id("WUBG")));
     }
 
     #[test]

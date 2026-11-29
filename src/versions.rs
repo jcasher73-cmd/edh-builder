@@ -61,7 +61,7 @@ pub fn show(ui: &mut egui::Ui, card: &DeckCard, printings: &Printings) -> Vec<Ed
             return edits;
         }
         Printings::Failed(e) => {
-            ui.colored_label(egui::Color32::LIGHT_RED, format!("Couldn't load printings: {e}"));
+            ui.colored_label(crate::theme::error(), format!("Couldn't load printings: {e}"));
             if ui.button("Try again").clicked() {
                 edits.push(Edit::Reload);
             }

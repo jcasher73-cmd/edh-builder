@@ -305,7 +305,7 @@ impl InventoryTab {
                     });
                 }
                 Load::Failed(e) => {
-                    ui.colored_label(Color32::LIGHT_RED, e);
+                    ui.colored_label(crate::theme::error(), e);
                     ui.horizontal(|ui| {
                         if ui.button("Try again").clicked() {
                             self.start_load(ctx);
@@ -505,7 +505,7 @@ impl InventoryTab {
         ));
 
         if let Some((is_err, text)) = &self.status {
-            let colour = if *is_err { Color32::from_rgb(230, 170, 80) } else { Color32::from_rgb(110, 200, 110) };
+            let colour = if *is_err { crate::theme::warn() } else { crate::theme::good() };
             ui.colored_label(colour, text);
         }
 
@@ -517,7 +517,7 @@ impl InventoryTab {
             }
             ui.label(RichText::new(format!("{} pending change{}", pending.len(), if pending.len() == 1 { "" } else { "s" })).strong());
             if invalid > 0 {
-                ui.colored_label(Color32::LIGHT_RED, format!("{invalid} not valid yet (red)"));
+                ui.colored_label(crate::theme::error(), format!("{invalid} not valid yet (red)"));
             }
             let can_review = !pending.is_empty() && invalid == 0 && !self.applying;
             if ui.add_enabled(can_review, egui::Button::new("Review & apply…")).clicked() {
@@ -621,7 +621,7 @@ impl InventoryTab {
                             edits.entry(key.clone()).or_insert_with(seed).price = text;
                         }
                         if let Some(a) = &item.pricing_anomaly {
-                            ui.colored_label(Color32::from_rgb(230, 170, 80), "⚠").on_hover_text(format!(
+                            ui.colored_label(crate::theme::warn(), "⚠").on_hover_text(format!(
                                 "Mana Pool flags this price as an anomaly: {}",
                                 a.anomaly_type.replace('_', " ")
                             ));
@@ -676,7 +676,7 @@ impl InventoryTab {
                     let mins = at.elapsed().as_secs() / 60;
                     if mins >= 5 {
                         ui.colored_label(
-                            Color32::from_rgb(230, 170, 80),
+                            crate::theme::warn(),
                             format!(
                                 "Your inventory was loaded {mins} minutes ago. New quantities replace what Mana \
                                  Pool has now, so a sale since then would be overwritten."
@@ -721,7 +721,7 @@ impl InventoryTab {
                                     warn.push(format!("price ×{:.1}", c as f64 / it.price_cents.max(1) as f64));
                                 }
                             }
-                            ui.colored_label(Color32::from_rgb(230, 170, 80), warn.join(", "));
+                            ui.colored_label(crate::theme::warn(), warn.join(", "));
                             ui.end_row();
                         }
                     });
@@ -800,9 +800,9 @@ fn plain_price(cents: i64) -> String {
 /// Red for text that won't parse, blue for a valid change, default otherwise.
 fn cell_colour(valid: bool, changed: bool) -> Option<Color32> {
     if !valid {
-        Some(Color32::LIGHT_RED)
+        Some(crate::theme::error())
     } else if changed {
-        Some(Color32::from_rgb(120, 180, 255))
+        Some(crate::theme::info())
     } else {
         None
     }

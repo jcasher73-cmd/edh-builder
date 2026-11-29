@@ -195,6 +195,12 @@ pub async fn search(query: &str) -> Result<SearchPage, String> {
     Ok(net::get_json(&url).await?.unwrap_or_default())
 }
 
+/// One random card matching `query`, chosen by Scryfall from every match (not
+/// just the first page). `Ok(None)` if nothing matches.
+pub async fn random(query: &str) -> Result<Option<Card>, String> {
+    net::get_json(&format!("{API}/cards/random?q={}", urlencoding::encode(query))).await
+}
+
 /// Runs an async lookup to the end, for tests on the desktop.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub fn block<T>(f: impl std::future::Future<Output = T>) -> T {
@@ -203,6 +209,16 @@ pub fn block<T>(f: impl std::future::Future<Output = T>) -> T {
 
 #[cfg(test)]
 mod tests {
+    /// Hits Scryfall: `cargo test -- --ignored`. The random pick obeys the
+    /// query, and a query nothing matches gives `None`, not an error.
+    #[test]
+    #[ignore]
+    fn live_random_commander() {
+        let card = super::block(super::random("is:commander legal:commander id=G")).unwrap().unwrap();
+        assert_eq!(card.color_identity, ["G"], "{}", card.name);
+        assert!(super::block(super::random("is:commander legal:commander id=G t:goblin o:qqqqzz")).unwrap().is_none());
+    }
+
     /// Hits Scryfall: `cargo test -- --ignored`. 100 ids takes two requests
     /// (75 + 25), so this checks the batching as well as the prices.
     #[test]
