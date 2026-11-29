@@ -175,12 +175,8 @@ fn money(p: Option<f32>, qty: u32) -> String {
 
 pub fn show(ui: &mut egui::Ui, settings: &mut Settings, rows: &[Row], store: &str) -> Vec<Edit> {
     let mut edits = Vec::new();
+    // List / Table / Stacks / Grid are chosen in the menu bar at the top.
     ui.horizontal_wrapped(|ui| {
-        ui.label("View:");
-        for (v, label) in [(View::List, "List"), (View::Table, "Table"), (View::Stacks, "Stacks"), (View::Grid, "Grid")] {
-            ui.selectable_value(&mut settings.view, v, label);
-        }
-        ui.separator();
         ui.label("Group by:");
         egui::ComboBox::from_id_salt("group-by")
             .selected_text(match settings.group {

@@ -38,6 +38,14 @@ What differs between the two (everything else is shared):
 
 ## What it does so far
 
+The **menu bar** across the top holds the major options: *Deck builder*;
+the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
+Deck view in that layout); *My inventory* (desktop); the deck's tools
+*Mana base…*, *Template…*, *Stats…* and *Share…* (greyed out until a
+commander is picked; they work from the builder and the deck view); and
+*📥 Import* and *🎨 Colours* at the right. On a phone it wraps onto two or
+three lines.
+
 **🎨 Colours** (top right) opens when hovered, or tapped on a phone:
 *Light mode*, *Dark mode*, or *Red-green mode* (dark, with blue for good and
 orange for problems instead of green and red, and colour-blind-safe pips).
@@ -71,7 +79,7 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    **Non-foil / Foil / Etched** for the finishes that printing was made in.
    The deck shows each card's set and number, and ✦ for foil or etched.
 
-   **Mana base…** (top of the deck panel) opens a window of land checkboxes;
+   **Mana base…** (menu bar) opens a window of land checkboxes;
    a ticked box means that land is in the deck:
    - *Total lands* slider (25-45, starts at 35). With "Fill the rest with
      basics automatically" ticked (the default), basics are kept at the total
@@ -155,7 +163,7 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    - *Salt*: the deck's total EDHREC salt score (each card's 0-4 score added
      up, commander included), the average per card, and the five saltiest.
 
-   **Share…** (deck panel) shows the deck in a choice of formats, with
+   **Share…** (menu bar) shows the deck in a choice of formats, with
    **Copy** and **Save file** (a download in the browser, your Downloads
    folder on the desktop) and *Leave out basic lands*:
    - *Moxfield CSV*: Moxfield's CSV columns, with set, number and foil/etched.
@@ -186,7 +194,8 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    saved deck for that commander. A list with basics keeps them as given
    (automatic basics off); one without has them filled in.
 
-4. **Deck view** (tab at the top). The whole deck, full width, shown the ways
+4. **Deck view** (List / Table / Stacks / Grid in the menu bar; Group by
+   and Sort by above the deck). The whole deck, full width, shown the ways
    the big deck sites do, mixed together:
    - *List*: grouped text with mana cost and price beside each card, flowing
      into columns (like MTGGoldfish).

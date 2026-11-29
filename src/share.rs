@@ -411,7 +411,7 @@ fn image_panel(ui: &mut egui::Ui, state: &mut State, deck: &Deck, commander: &Ca
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         return;
     }
-    let urls = deckimage::urls(deck, commander);
+    let urls = deckimage::tiles(deck, commander);
     let label = if state.image.is_some() { "Make it again" } else { "Make deck image" };
     let mut make = false;
     ui.horizontal(|ui| {

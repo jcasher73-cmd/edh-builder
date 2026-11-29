@@ -1537,7 +1537,6 @@ impl App {
     fn deck_panel(&mut self, ui: &mut egui::Ui) {
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
         let mut edits = Vec::new();
-        let mut open_mana = false;
         let mut open_version = None;
 
         let count = deck.count();
@@ -1592,24 +1591,6 @@ impl App {
         if let Some(e) = &self.deck_error {
             ui.colored_label(theme::error(), format!("Not saved: {e}"));
         }
-        ui.horizontal(|ui| {
-            let mana = ui.button("Mana base…").on_hover_text("Land total, triomes, shock, fetch, MDFC and utility lands");
-            if mana.clicked() {
-                open_mana = true;
-            }
-            if ui.button("Stats…").on_hover_text("Mana curve, average mana value and colours").clicked() {
-                self.stats_open = true;
-            }
-            let hint = "Compare the deck with the Command Zone's deckbuilding template";
-            if ui.button("Template…").on_hover_text(hint).clicked() {
-                self.template_open = true;
-            }
-            let hint = "Copy or save the deck for Moxfield, Archidekt, TCGplayer and others";
-            if ui.button("Share…").on_hover_text(hint).clicked() {
-                self.share_open = true;
-                self.share.deck_changed();
-            }
-        });
         ui.separator();
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1680,9 +1661,6 @@ impl App {
         for edit in edits {
             self.apply_deck_edit(edit);
         }
-        if open_mana {
-            self.open_mana_base(ui.ctx());
-        }
         if let Some(s) = new_source {
             self.choose_price_source(s, ui.ctx());
         }
@@ -1731,19 +1709,18 @@ impl eframe::App for App {
         self.drain_messages();
         self.apply_random_pick(ctx);
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Builder, RichText::new("Deck builder").heading());
-                ui.selectable_value(&mut self.tab, Tab::DeckView, RichText::new("Deck view").heading());
-                #[cfg(not(target_arch = "wasm32"))]
-                ui.selectable_value(&mut self.tab, Tab::Inventory, RichText::new("My inventory").heading());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    theme::menu(ui);
-                    let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
-                    if ui.button("📥 Import").on_hover_text(hint).clicked() {
-                        self.import_open = true;
-                    }
+            if is_narrow(ctx) {
+                // A phone: let the bar wrap onto more lines.
+                ui.horizontal_wrapped(|ui| {
+                    self.top_bar(ui);
+                    self.top_bar_right(ui);
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    self.top_bar(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.top_bar_right(ui));
+                });
+            }
         });
         self.import_window(ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1753,7 +1730,7 @@ impl eframe::App for App {
         }
         if self.tab == Tab::DeckView {
             egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
-            self.versions_window(ctx);
+            self.deck_windows(ctx);
             return;
         }
         if is_narrow(ctx) {
@@ -1771,6 +1748,95 @@ impl eframe::App for App {
             }
             egui::CentralPanel::default().show(ctx, |ui| self.main_panel(ui));
         }
+        self.deck_windows(ctx);
+    }
+}
+
+impl App {
+    /// The menu bar's left part: where you are (builder, each deck view,
+    /// inventory), then the deck's tools.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let size = if is_narrow(ui.ctx()) { 14.0 } else { 18.0 };
+        let tab = |text: &str| RichText::new(text).size(size);
+        ui.selectable_value(&mut self.tab, Tab::Builder, tab("Deck builder"));
+        ui.separator();
+        if !is_narrow(ui.ctx()) {
+            ui.label(RichText::new("Deck view:").weak());
+        }
+        for (v, label, hint) in [
+            (deckview::View::List, "List", "Grouped text, in columns"),
+            (deckview::View::Table, "Table", "One row per card with every detail"),
+            (deckview::View::Stacks, "Stacks", "Overlapping card pictures, a column per group"),
+            (deckview::View::Grid, "Grid", "Every card's picture"),
+        ] {
+            let on = self.tab == Tab::DeckView && self.view.view == v;
+            if ui.selectable_label(on, tab(label)).on_hover_text(hint).clicked() {
+                self.tab = Tab::DeckView;
+                if self.view.view != v {
+                    self.view.view = v;
+                    self.view.save();
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.separator();
+            ui.selectable_value(&mut self.tab, Tab::Inventory, tab("My inventory"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.tab == Tab::Inventory {
+            return;
+        }
+
+        // On a phone the deck's tools start their own line.
+        if is_narrow(ui.ctx()) {
+            ui.end_row();
+        } else {
+            ui.separator();
+        }
+        let has_deck = self.deck.is_some();
+        let narrow = is_narrow(ui.ctx());
+        let tool = |ui: &mut egui::Ui, label: &str, hint: &str| {
+            // "Mana base…" on a wide screen, "Mana base" on a phone.
+            let label = if narrow { label.trim_end_matches('…') } else { label };
+            ui.add_enabled(has_deck, egui::Button::new(label))
+                .on_hover_text(hint)
+                .on_disabled_hover_text("Pick a commander first")
+                .clicked()
+        };
+        if tool(ui, "Mana base…", "Land total, triomes, shock, fetch, MDFC and utility lands, mana rocks") {
+            self.open_mana_base(ui.ctx());
+        }
+        if tool(ui, "Template…", "Compare the deck with the Command Zone's deckbuilding template") {
+            self.template_open = true;
+        }
+        if tool(ui, "Stats…", "Mana curve, average mana value, colours, Game Changers, salt") {
+            self.stats_open = true;
+        }
+        if tool(ui, "Share…", "Moxfield, Archidekt, a share link, a deck image, buy lists") {
+            self.share_open = true;
+            self.share.deck_changed();
+        }
+    }
+
+    /// The menu bar's right end: Import and the colour scheme.
+    fn top_bar_right(&mut self, ui: &mut egui::Ui) {
+        let narrow = is_narrow(ui.ctx());
+        // On a narrow phone they don't fit after the tools: a line of their own.
+        if narrow && ui.ctx().screen_rect().width() < 400.0 {
+            ui.end_row();
+        }
+        theme::menu(ui);
+        let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
+        let label = if narrow { "📥" } else { "📥 Import" };
+        if ui.button(label).on_hover_text(hint).clicked() {
+            self.import_open = true;
+        }
+    }
+
+    /// The deck's windows (Mana base, Version, Stats, Template, Share): on
+    /// both the builder and the deck view.
+    fn deck_windows(&mut self, ctx: &egui::Context) {
         if self.mana_open {
             self.mana_base_window(ctx);
         }
