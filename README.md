@@ -51,13 +51,20 @@ three lines.
 orange for problems instead of green and red, and colour-blind-safe pips).
 The choice is remembered. All meaningful colours live in `theme.rs`.
 
-1. **Find a commander.** Lists every card that may legally lead a Commander deck
-   (Scryfall's `is:commander legal:commander`, so banned cards never appear),
-   most played first. Filter by colour identity (exactly, or within) and by name
-   or any Scryfall search syntax, e.g. `o:tokens`, `t:dragon`.
+1. **Find a commander.** Nothing is listed until you choose: colour identity
+   (exactly, or within), a **Theme**, and/or a name or any Scryfall search
+   syntax (e.g. `o:tokens`, `t:dragon`), then press **Find commanders**
+   (or Enter in the text box). It lists cards that may legally lead a
+   Commander deck (Scryfall's `is:commander legal:commander`, so banned
+   cards never appear), most played first.
+   *Theme* is EDHREC's list of deck themes (421, most decks first: Tokens,
+   +1/+1 Counters, Aristocrats...), with a filter box. With one chosen, the
+   list is the commanders EDHREC's decks of that theme play most (about
+   30): from that colour identity's own theme page with *Exactly these*,
+   or the theme's overall page narrowed to *Within these*.
    **Pick a random commander** chooses one at random from everything the
-   search and colours match (not just the 175 listed), via Scryfall's random
-   card search.
+   choices match (not just the ones listed), via Scryfall's random card
+   search; with no choices, any commander.
 2. **Cards that work with it.** Pick a commander and it shows EDHREC's suggestions
    with synergy and play rate, sortable by category. If EDHREC has no page for that
    commander, it falls back to the most-played cards inside its colour identity.
@@ -110,6 +117,8 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
      tag; sacrifice altars, which the tag also covers, are left out).
    With **Budget: Yes**, every section shows only cards within budget, and
    the rocks and utility lands are the most played ones that are.
+   Every land and rock shows its price beside it (non-foil, at the chosen
+   price source; "?" until it's known).
 
    **Price**: the deck panel shows the deck's total, with a **Prices from**
    chooser (remembered between runs), and Stats… adds the five most expensive

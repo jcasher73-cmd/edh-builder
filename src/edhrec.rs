@@ -44,6 +44,9 @@ pub struct CardView {
     pub num_decks: u32,
     #[serde(default)]
     pub potential_decks: u32,
+    /// The page it links to, on lists of themes: "/tags/tokens".
+    #[serde(default)]
+    pub url: String,
 }
 
 impl CardView {
@@ -117,6 +120,92 @@ pub async fn commander_lists(name: &str) -> Result<Option<Vec<CardList>>, String
     Ok(net::get_json::<Page>(&url).await?.map(|p| p.container.json_dict.cardlists))
 }
 
+/// A deck theme EDHREC tracks ("Tokens", "+1/+1 Counters", "Aristocrats").
+#[derive(Debug, Clone, PartialEq)]
+pub struct Theme {
+    pub name: String,
+    /// Its page name: "tokens", "plus-1-plus-1-counters".
+    pub slug: String,
+    /// How many decks EDHREC has with it.
+    pub decks: u32,
+}
+
+/// Every theme, most decks first (421 on 2026-11-29). One request, ~80 KB.
+pub async fn themes() -> Result<Vec<Theme>, String> {
+    let page = net::get_json::<Page>("https://json.edhrec.com/pages/tags.json")
+        .await?
+        .ok_or("EDHREC has no list of themes")?;
+    let list = page.container.json_dict.cardlists.into_iter().next().map(|l| l.cardviews).unwrap_or_default();
+    Ok(list
+        .into_iter()
+        .filter_map(|cv| {
+            let slug = cv.url.strip_prefix("/tags/")?.to_string();
+            Some(Theme { name: cv.name, slug, decks: cv.num_decks })
+        })
+        .collect())
+}
+
+/// EDHREC's name for a colour identity ("golgari", "mono-green",
+/// "witch-maw", "colorless"), from its letters in any order. All 32 checked
+/// on theme pages, 2026-11-29.
+pub fn colour_slug(letters: &str) -> &'static str {
+    let has = |c: char| letters.contains(c);
+    let key: String = "WUBRG".chars().filter(|c| has(*c)).collect();
+    match key.as_str() {
+        "" => "colorless",
+        "W" => "mono-white",
+        "U" => "mono-blue",
+        "B" => "mono-black",
+        "R" => "mono-red",
+        "G" => "mono-green",
+        "WU" => "azorius",
+        "UB" => "dimir",
+        "BR" => "rakdos",
+        "RG" => "gruul",
+        "WG" => "selesnya",
+        "WB" => "orzhov",
+        "UR" => "izzet",
+        "BG" => "golgari",
+        "WR" => "boros",
+        "UG" => "simic",
+        "WUB" => "esper",
+        "UBR" => "grixis",
+        "BRG" => "jund",
+        "WRG" => "naya",
+        "WUG" => "bant",
+        "WBG" => "abzan",
+        "URG" => "temur",
+        "WBR" => "mardu",
+        "WUR" => "jeskai",
+        "UBG" => "sultai",
+        "WUBR" => "yore-tiller",
+        "UBRG" => "glint-eye",
+        "WBRG" => "dune-brood",
+        "WURG" => "ink-treader",
+        "WUBG" => "witch-maw",
+        _ => "five-color",
+    }
+}
+
+/// The commanders EDHREC lists for a theme (its top commanders, then new
+/// ones; about 30), in one colour identity or across all. Names only.
+pub async fn theme_commanders(theme: &str, colours: Option<&str>) -> Result<Vec<String>, String> {
+    let url = match colours {
+        Some(c) => format!("https://json.edhrec.com/pages/tags/{theme}/{c}.json"),
+        None => format!("https://json.edhrec.com/pages/tags/{theme}.json"),
+    };
+    let Some(page) = net::get_json::<Page>(&url).await? else { return Ok(Vec::new()) };
+    let mut names: Vec<String> = Vec::new();
+    for list in page.container.json_dict.cardlists.iter().filter(|l| l.header.contains("Commanders")) {
+        for cv in &list.cardviews {
+            if !names.contains(&cv.name) {
+                names.push(cv.name.clone());
+            }
+        }
+    }
+    Ok(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::slug;
@@ -127,6 +216,31 @@ mod tests {
         assert_eq!(slug("Kenrith, the Returned King"), "kenrith-the-returned-king");
         assert_eq!(slug("Lim-Dûl the Necromancer"), "lim-dul-the-necromancer");
         assert_eq!(slug("Esika, Chieftain of the Wild // Esika's Chariot"), "esika-chieftain-of-the-wild");
+    }
+
+    #[test]
+    fn colour_slugs() {
+        use super::colour_slug;
+        assert_eq!(colour_slug("BG"), "golgari");
+        assert_eq!(colour_slug("GB"), "golgari", "any order");
+        assert_eq!(colour_slug(""), "colorless");
+        assert_eq!(colour_slug("G"), "mono-green");
+        assert_eq!(colour_slug("WUBG"), "witch-maw");
+        assert_eq!(colour_slug("WUBRG"), "five-color");
+    }
+
+    /// Hits EDHREC: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_themes() {
+        use super::{theme_commanders, themes};
+        let all = crate::scryfall::block(themes()).unwrap();
+        assert!(all.len() > 300, "{}", all.len());
+        assert_eq!(all[0].slug, "tokens");
+        let golgari = crate::scryfall::block(theme_commanders("tokens", Some("golgari"))).unwrap();
+        assert!(golgari.len() >= 10, "{golgari:?}");
+        let any = crate::scryfall::block(theme_commanders("aristocrats", None)).unwrap();
+        assert!(any.len() >= 20, "{any:?}");
     }
 
     /// Hits EDHREC: `cargo test -- --ignored`. Catches its card pages changing.

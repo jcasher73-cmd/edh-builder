@@ -65,6 +65,8 @@ enum Msg {
     ManaLands(Result<Vec<Card>, String>),
     /// MDFCs in one commander's colours.
     Mdfcs { commander_id: String, result: Result<Vec<Card>, String> },
+    /// EDHREC's list of deck themes, for the commander search.
+    Themes(Result<Vec<edhrec::Theme>, String>),
     /// A pasted list or share link, looked up on Scryfall.
     Imported(Result<importer::Resolved, String>),
     /// The most played mana rocks in one commander's colours.
@@ -190,6 +192,13 @@ struct App {
     colourless: bool,
     exact_colours: bool,
     searching: bool,
+    /// A search has been asked for (the list stays empty until then).
+    searched: bool,
+    /// EDHREC's themes, for the Theme field; `None` while loading.
+    themes: Option<Result<Vec<edhrec::Theme>, String>>,
+    /// The chosen theme (name, slug), and the text filtering the list.
+    theme: Option<(String, String)>,
+    theme_filter: String,
     /// Bumped per search, so a slow old reply can't overwrite a newer one.
     search_generation: u64,
     results: Vec<Card>,
@@ -280,6 +289,10 @@ impl App {
             colourless: false,
             exact_colours: true,
             searching: false,
+            searched: false,
+            themes: None,
+            theme: None,
+            theme_filter: String::new(),
             search_generation: 0,
             results: Vec::new(),
             total_results: 0,
@@ -321,7 +334,15 @@ impl App {
         };
         theme::apply(ctx, theme::saved());
         app.choose_price_source(prices::saved_choice(), ctx);
-        app.start_search(ctx); // open on the most popular commanders
+        // The list waits for colours, a theme or a name and Find commanders;
+        // the themes are fetched now so the field is ready.
+        {
+            let (tx, ctx) = (app.tx.clone(), ctx.clone());
+            net::spawn(async move {
+                let _ = tx.send(Msg::Themes(edhrec::themes().await));
+                ctx.request_repaint();
+            });
+        }
         // Opened from a share link: show what it holds.
         if let Some(link) = take_share_link() {
             app.import_text = link;
@@ -500,26 +521,56 @@ impl App {
         q
     }
 
+    /// Whether anything is chosen to search by.
+    fn has_criteria(&self) -> bool {
+        self.colours.iter().any(|c| *c) || self.colourless || self.theme.is_some() || !self.search_text.trim().is_empty()
+    }
+
+    /// The theme, and the EDHREC colour page to read it from: that colour
+    /// identity's own page with "Exactly these", else the theme's overall one
+    /// (Scryfall then narrows it to "Within these").
+    fn theme_search(&self) -> Option<(String, Option<&'static str>)> {
+        let (_, slug) = self.theme.as_ref()?;
+        let letters: String = COLOURS.iter().zip(self.colours).filter(|(_, on)| *on).map(|((l, _), _)| *l).collect();
+        let page = if self.colourless {
+            Some("colorless")
+        } else if self.exact_colours && !letters.is_empty() {
+            Some(edhrec::colour_slug(&letters))
+        } else {
+            None
+        };
+        Some((slug.clone(), page))
+    }
+
     fn start_search(&mut self, ctx: &egui::Context) {
         self.search_generation += 1;
         self.searching = true;
+        self.searched = true;
         self.search_error = None;
-        let (generation, query, tx, ctx) =
-            (self.search_generation, self.commander_query(), self.tx.clone(), ctx.clone());
+        let (generation, query, theme, tx, ctx) =
+            (self.search_generation, self.commander_query(), self.theme_search(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
-            let result = scryfall::search(&query).await;
+            let result = match with_theme(query, theme).await {
+                Ok(Some(q)) => scryfall::search(&q).await,
+                Ok(None) => Ok(scryfall::SearchPage::default()),
+                Err(e) => Err(e),
+            };
             let _ = tx.send(Msg::Commanders { generation, result });
             ctx.request_repaint();
         });
     }
 
-    /// Asks Scryfall for one random commander matching the current search.
+    /// Asks Scryfall for one random commander matching the current choices.
     fn pick_random_commander(&mut self, ctx: &egui::Context) {
         self.picking_random = true;
         self.random_error = None;
-        let (query, tx, ctx) = (self.commander_query(), self.tx.clone(), ctx.clone());
+        let (query, theme, tx, ctx) = (self.commander_query(), self.theme_search(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
-            let result = scryfall::random(&query).await;
+            let result = match with_theme(query, theme).await {
+                Ok(Some(q)) => scryfall::random(&q).await,
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
             let _ = tx.send(Msg::RandomCommander(result));
             ctx.request_repaint();
         });
@@ -737,8 +788,8 @@ impl App {
         if self.commander.as_ref().is_some_and(|c| c.id != self.mana_rocks.0) {
             self.load_rocks(ctx);
         }
-        // Utility lands are EDHREC's: their prices, for Budget.
-        self.request_suggestion_prices(ctx);
+        // Utility lands are EDHREC's: their prices, to show and for Budget.
+        self.request_suggestion_prices(ctx, true);
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
         let rule = self.budget_rule();
         let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
@@ -766,6 +817,7 @@ impl App {
                     &self.mana_rocks.1,
                     utility.as_deref(),
                     budget,
+                    &|id: &str| self.budget_price(id),
                 );
             });
         self.mana_open = open;
@@ -882,9 +934,10 @@ impl App {
     /// With the Budget switch on, looks up the prices of this commander's
     /// suggested cards, once, as soon as the suggestions are there. Only
     /// needed for TCGplayer (Scryfall); the stores' lists already hold them.
-    fn request_suggestion_prices(&mut self, ctx: &egui::Context) {
+    /// `always`: wanted even with Budget off (the Mana base shows prices).
+    fn request_suggestion_prices(&mut self, ctx: &egui::Context, always: bool) {
         let Some(cmd) = &self.commander else { return };
-        if !self.budget.on || self.budget_prices_for.as_ref() == Some(&cmd.id) {
+        if !(self.budget.on || always) || self.budget_prices_for.as_ref() == Some(&cmd.id) {
             return;
         }
         let ids: Vec<String> = match &self.suggestions {
@@ -1099,7 +1152,7 @@ impl App {
             return;
         }
         // The plan cards are the suggestions' cards: their prices, for Budget.
-        self.request_suggestion_prices(ctx);
+        self.request_suggestion_prices(ctx, false);
         if self.commander.as_ref().is_some_and(|c| c.id != self.template_suggest.0) {
             self.load_template_suggestions(ctx);
         }
@@ -1208,6 +1261,7 @@ impl App {
                     }
                 }
                 Msg::Commanders { .. } => {} // stale
+                Msg::Themes(result) => self.themes = Some(result),
                 Msg::SuggestionPrices { commander_id, result } => {
                     let current = self.commander.as_ref().map(|c| &c.id) == Some(&commander_id);
                     match result {
@@ -1353,6 +1407,69 @@ impl App {
         }
     }
 
+    /// The Theme field: EDHREC's themes, most decks first, with a filter.
+    /// A button and a popup rather than a ComboBox: egui 0.29's ComboBox
+    /// closes on any click, so its filter box couldn't be typed in.
+    fn theme_field(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Theme:");
+            let selected = self.theme.as_ref().map_or("Any theme", |(n, _)| n.as_str()).to_string();
+            let popup_id = ui.make_persistent_id("theme-popup");
+            let button = ui
+                .add(egui::Button::new(format!("{selected}  ⏷")).min_size(egui::vec2(200.0, 0.0)))
+                .on_hover_text(
+                    "EDHREC's deck themes. With one chosen, Find commanders lists the commanders \
+                     EDHREC's decks of that theme play most.",
+                );
+            if button.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(popup_id));
+            }
+            let mut chosen: Option<Option<(String, String)>> = None;
+            egui::popup_below_widget(ui, popup_id, &button, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.set_min_width(220.0);
+                match &self.themes {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Loading EDHREC's themes…");
+                        });
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(theme::error(), format!("Couldn't load themes: {e}"));
+                    }
+                    Some(Ok(list)) => {
+                        let filter_box = ui.add(
+                            egui::TextEdit::singleline(&mut self.theme_filter)
+                                .hint_text("type to filter, e.g. tokens")
+                                .desired_width(210.0),
+                        );
+                        // Ready to type as soon as the list opens.
+                        if !filter_box.has_focus() && self.theme_filter.is_empty() {
+                            filter_box.request_focus();
+                        }
+                        if ui.selectable_label(self.theme.is_none(), "Any theme").clicked() {
+                            chosen = Some(None);
+                        }
+                        let filter = self.theme_filter.to_lowercase();
+                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            for t in list.iter().filter(|t| t.name.to_lowercase().contains(&filter)) {
+                                let on = self.theme.as_ref().is_some_and(|(_, s)| *s == t.slug);
+                                if ui.selectable_label(on, &t.name).on_hover_text(format!("{} decks", t.decks)).clicked() {
+                                    chosen = Some(Some((t.name.clone(), t.slug.clone())));
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            if let Some(c) = chosen {
+                self.theme = c;
+                self.theme_filter.clear();
+                ui.memory_mut(|m| m.close_popup());
+            }
+        });
+    }
+
     fn commander_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("1. Find a commander");
         ui.add_space(4.0);
@@ -1362,7 +1479,7 @@ impl App {
                 .hint_text("name, or Scryfall syntax e.g. o:tokens")
                 .desired_width(f32::INFINITY),
         );
-        let mut go = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut go = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.has_criteria();
 
         ui.horizontal(|ui| {
             for (i, (letter, label)) in COLOURS.iter().enumerate() {
@@ -1372,7 +1489,6 @@ impl App {
                 if ui.add(button).on_hover_text(*label).clicked() {
                     self.colours[i] = !on;
                     self.colourless = false;
-                    go = true;
                 }
             }
             if ui.selectable_label(self.colourless, "Colourless").clicked() {
@@ -1380,20 +1496,23 @@ impl App {
                 if self.colourless {
                     self.colours = [false; 5];
                 }
-                go = true;
             }
         });
         ui.horizontal(|ui| {
-            go |= ui.radio_value(&mut self.exact_colours, true, "Exactly these").changed();
-            go |= ui.radio_value(&mut self.exact_colours, false, "Within these").changed();
+            ui.radio_value(&mut self.exact_colours, true, "Exactly these");
+            ui.radio_value(&mut self.exact_colours, false, "Within these");
         });
+        self.theme_field(ui);
         ui.horizontal(|ui| {
-            if ui.button("Search").clicked() {
+            let find = ui
+                .add_enabled(self.has_criteria(), egui::Button::new(RichText::new("Find commanders").strong()))
+                .on_disabled_hover_text("Choose colours, a theme or a name first");
+            if find.clicked() {
                 go = true;
             }
             let random = ui
                 .add_enabled(!self.picking_random, egui::Button::new("Pick a random commander"))
-                .on_hover_text("Any commander matching the search and colours above, not only the ones listed.");
+                .on_hover_text("Any commander matching the colours, theme and name above (or any at all).");
             if random.clicked() {
                 self.pick_random_commander(ui.ctx());
             }
@@ -1409,10 +1528,14 @@ impl App {
         }
 
         ui.separator();
-        if self.searching {
+        if !self.searched {
+            ui.label(
+                RichText::new("Choose colours, a theme or a name above, then Find commanders to see the list.").weak(),
+            );
+        } else if self.searching {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Searching Scryfall…");
+                ui.label("Searching…");
             });
         } else if let Some(e) = &self.search_error {
             ui.colored_label(theme::error(), format!("Search failed: {e}"));
@@ -1454,8 +1577,9 @@ impl App {
         let Some(cmd) = &self.commander else {
             ui.vertical_centered(|ui| {
                 ui.add_space(120.0);
-                ui.heading("Pick a commander on the left");
-                ui.label("Hover a name to see the card. Click it to see what goes well with it.");
+                ui.heading("Find a commander on the left");
+                ui.label("Choose colours, a theme or a name, then Find commanders.");
+                ui.label("Hover a name in the list to see the card; click it to see what goes well with it.");
             });
             return;
         };
@@ -1550,7 +1674,7 @@ impl App {
         if self.budget != before {
             budget::save(&self.budget);
         }
-        self.request_suggestion_prices(ui.ctx());
+        self.request_suggestion_prices(ui.ctx(), false);
         let rule = self.budget_rule();
         let rule_text = rule.map(|r| r.describe(&self.budget)).unwrap_or_default();
 
@@ -2085,6 +2209,18 @@ impl App {
             self.share_open = open;
         }
     }
+}
+
+/// The Scryfall search for commanders, narrowed to a theme's commanders on
+/// EDHREC when one is chosen. `None`: the theme has no commanders there.
+async fn with_theme(query: String, theme: Option<(String, Option<&'static str>)>) -> Result<Option<String>, String> {
+    let Some((slug, colours)) = theme else { return Ok(Some(query)) };
+    let names = edhrec::theme_commanders(&slug, colours).await?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let any: Vec<String> = names.iter().map(|n| format!("!\"{}\"", n.replace('"', ""))).collect();
+    Ok(Some(format!("{query} ({})", any.join(" or "))))
 }
 
 /// Every card across EDHREC's lists, once each, highest synergy first.

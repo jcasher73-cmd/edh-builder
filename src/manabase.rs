@@ -18,7 +18,7 @@
 //! played ones that are under $1, so the lists stay full where they can.
 //!
 //! Each box shows whether that land is in the deck; ticking adds it, unticking
-//! removes it. The fixed lists are looked up on Scryfall in one request the
+//! removes it. Each card's price is beside it. The fixed lists are looked up on Scryfall in one request the
 //! first time the window opens, for their pictures, types and colours.
 //! All 30 names checked against Scryfall on 2026-11-29.
 
@@ -78,6 +78,10 @@ pub enum Lands {
     Loaded(Vec<Card>),
     Failed(String),
 }
+
+/// Each card's price by Scryfall id, as the deck panel would price it
+/// (non-foil, at the chosen store); `None` if it isn't known.
+pub type Price<'a> = &'a dyn Fn(&str) -> Option<f32>;
 
 /// The Budget switch, when it's on: which cards may be shown (by Scryfall
 /// id), and the line saying so.
@@ -220,6 +224,7 @@ pub fn show(
     rocks: &Lands,
     utility: Option<&[CardView]>,
     budget: Option<Budget>,
+    price: Price,
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
     let keep = |id: &str| budget.as_ref().is_none_or(|b| (b.keep)(id));
@@ -254,7 +259,7 @@ pub fn show(
                         over("triome")
                     };
                     let triomes: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                    section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"), &note);
+                    section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"), &note, price);
                 }
                 if can_fit(2, identity) {
                     let fit = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
@@ -264,7 +269,7 @@ pub fn show(
                         over("shock land")
                     };
                     let shocks: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                    section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"), &note);
+                    section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"), &note, price);
                 }
                 let fetch_names: Vec<&str> =
                     FETCHES.iter().filter(|(_, cols)| fetch_fits(cols, identity)).map(|(n, _)| *n).collect();
@@ -275,7 +280,7 @@ pub fn show(
                     over("fetch land")
                 };
                 let fetches: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                section(ui, deck, &mut edits, "Fetch lands", &fetches, Some("Add all fetch lands"), &note);
+                section(ui, deck, &mut edits, "Fetch lands", &fetches, Some("Add all fetch lands"), &note, price);
             }
         }
 
@@ -311,7 +316,7 @@ pub fn show(
                         items.len()
                     ))
                     .id_salt("mdfcs")
-                    .show(ui, |ui| rows(ui, deck, &mut edits, &items));
+                    .show(ui, |ui| rows(ui, deck, &mut edits, &items, price));
                 }
             }
         }
@@ -344,7 +349,7 @@ pub fn show(
                 let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
                 egui::CollapsingHeader::new(format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len()))
                     .id_salt("utility-lands")
-                    .show(ui, |ui| rows(ui, deck, &mut edits, &items));
+                    .show(ui, |ui| rows(ui, deck, &mut edits, &items, price));
             }
         }
         ui.add_space(10.0);
@@ -375,7 +380,7 @@ pub fn show(
                         items.len()
                     ))
                     .id_salt("mana-rocks")
-                    .show(ui, |ui| rows(ui, deck, &mut edits, &items))
+                    .show(ui, |ui| rows(ui, deck, &mut edits, &items, price))
                     .header_response
                     .on_hover_text(
                         "Most played across all Commander decks that can use these colours, not just this commander's.",
@@ -432,6 +437,7 @@ fn section(
     items: &[Item],
     all_label: Option<&str>,
     empty_note: &str,
+    price: Price,
 ) {
     // (`empty_note` explains an empty section: nothing fits, or nothing that
     // fits is under budget.)
@@ -453,11 +459,11 @@ fn section(
             }
         }
     }
-    ui.indent(title, |ui| rows(ui, deck, edits, items));
+    ui.indent(title, |ui| rows(ui, deck, edits, items, price));
     ui.add_space(10.0);
 }
 
-fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[Item]) {
+fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[Item], price: Price) {
     for i in items {
         ui.horizontal(|ui| {
             let mut on = deck.contains(&i.name);
@@ -468,6 +474,10 @@ fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[Item]) {
             if resp.changed() {
                 edits.push(if on { add(i) } else { Edit::Remove(i.name.clone()) });
             }
+            match price(&i.id) {
+                Some(p) => ui.label(format!("${p:.2}")),
+                None => ui.label(RichText::new("?").weak()).on_hover_text("No price known (yet)"),
+            };
             if let Some(d) = &i.detail {
                 ui.label(RichText::new(d).weak());
             }
@@ -583,6 +593,7 @@ mod tests {
             synergy: 0.0,
             num_decks: n,
             potential_decks: 100,
+            url: String::new(),
         };
         let lists = vec![
             CardList { header: "Lands".into(), cardviews: vec![cv("Command Tower", 99)] },
