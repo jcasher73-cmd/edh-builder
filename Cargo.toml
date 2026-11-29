@@ -1,0 +1,17 @@
+[package]
+name = "edh-builder"
+version = "0.1.0"
+# eframe 0.29 is happiest on edition 2021 (same choice as phi-ot's Designer).
+edition = "2021"
+
+[dependencies]
+eframe = "0.29.1"
+# "http" lets egui load card images straight from a URL; "image" decodes them.
+egui_extras = { version = "0.29.1", features = ["http", "image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# ureq is a plain blocking HTTP client: no async runtime to learn. We call it from
+# background threads so the window never freezes while a request is in flight.
+ureq = { version = "2", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2"
