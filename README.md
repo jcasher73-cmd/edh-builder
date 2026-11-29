@@ -43,7 +43,9 @@ the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
 Deck view in that layout); *My inventory* (desktop); the deck's tools
 *Mana base…*, *Template…*, *Stats…* and *Share…* (greyed out until a
 commander is picked; they work from the builder and the deck view); and
-*📥 Import* and *🎨 Colours* at the right. On a phone it wraps onto two or
+*📥 Import* and *🎨 Colours* at the right, then the MTG Jim logo
+(`assets/logo.png`, built into the app; made from the original artwork
+with its white background cleared and margins cropped, 110 x 128 px). On a phone it wraps onto two or
 three lines.
 
 **🎨 Colours** (top right) opens when hovered, or tapped on a phone:

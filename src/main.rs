@@ -2171,11 +2171,19 @@ impl App {
         if narrow && ui.ctx().screen_rect().width() < 400.0 {
             ui.end_row();
         }
+        // The logo goes at the far right: first in the wide bar (which is
+        // laid out right to left), last on a phone (left to right).
+        if !narrow {
+            logo(ui, 30.0);
+        }
         theme::menu(ui);
         let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
         let label = if narrow { "📥" } else { "📥 Import" };
         if ui.button(label).on_hover_text(hint).clicked() {
             self.import_open = true;
+        }
+        if narrow {
+            logo(ui, 24.0);
         }
     }
 
@@ -2209,6 +2217,15 @@ impl App {
             self.share_open = open;
         }
     }
+}
+
+/// The MTG Jim logo, `height` points tall. Built into the app from
+/// `assets/logo.png` (made from the original with its white background
+/// cleared and margins cropped; 110 x 128 px, sharp on high-DPI screens).
+fn logo(ui: &mut egui::Ui, height: f32) {
+    let size = egui::vec2(height * 110.0 / 128.0, height);
+    ui.add(egui::Image::new(egui::include_image!("../assets/logo.png")).fit_to_exact_size(size))
+        .on_hover_text("MTG Jim");
 }
 
 /// The Scryfall search for commanders, narrowed to a theme's commanders on
@@ -2308,7 +2325,12 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("EDH Builder")
-            .with_inner_size([1200.0, 800.0]),
+            .with_inner_size([1200.0, 800.0])
+            // The MTG Jim logo in the title bar and taskbar.
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("assets/icon.png is a valid PNG"),
+            ),
         ..Default::default()
     };
     eframe::run_native(
@@ -2319,4 +2341,18 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(App::new(&cc.egui_ctx)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    /// The window icon is decoded when the desktop app starts: a bad file
+    /// would stop it opening.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn icon_and_logo_decode() {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        let logo = image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap();
+        assert_eq!((logo.width(), logo.height()), (110, 128));
+    }
 }
