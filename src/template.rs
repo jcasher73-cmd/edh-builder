@@ -100,11 +100,16 @@ pub struct Pick {
 /// How this commander's EDHREC decks play a card: share of decks, synergy.
 pub type EdhrecPlay = HashMap<String, (f32, f32)>;
 
+/// Whether a card (by Scryfall id) may be suggested at all: the Budget
+/// switch's under-$1 rule, or always yes.
+pub type Keep<'a> = &'a dyn Fn(&str) -> bool;
+
 /// Up to 10 cards for a category the deck is short on: ones this commander's
 /// EDHREC decks play first (most played first), then generally popular ones.
-/// Never a card already in the deck or the commander.
-pub fn picks(candidates: &[Card], deck: &Deck, edhrec: &EdhrecPlay) -> Vec<Pick> {
-    let fresh = candidates.iter().filter(|c| !deck.contains(&c.name));
+/// Never a card already in the deck or the commander, nor one `keep`
+/// turns down (by id: the Budget switch).
+pub fn picks(candidates: &[Card], deck: &Deck, edhrec: &EdhrecPlay, keep: Keep) -> Vec<Pick> {
+    let fresh = candidates.iter().filter(|c| !deck.contains(&c.name) && keep(&c.id));
     let (mut played, popular): (Vec<&Card>, Vec<&Card>) = fresh.partition(|c| edhrec.contains_key(&c.name));
     played.sort_by(|a, b| edhrec[&b.name].0.total_cmp(&edhrec[&a.name].0));
     played
@@ -126,10 +131,10 @@ pub fn picks(candidates: &[Card], deck: &Deck, edhrec: &EdhrecPlay) -> Vec<Pick>
 /// commander (or, with no EDHREC page, its most-played cards in colour),
 /// already ordered; anything that's a land or in one of the tag searches is
 /// left out, as it would count toward another category.
-pub fn plan_picks(pool: Vec<Pick>, deck: &Deck, tagged: &HashMap<&'static str, Vec<Card>>) -> Vec<Pick> {
+pub fn plan_picks(pool: Vec<Pick>, deck: &Deck, tagged: &HashMap<&'static str, Vec<Card>>, keep: Keep) -> Vec<Pick> {
     let in_tags = |name: &str| tagged.values().flatten().any(|c| c.name == name);
     pool.into_iter()
-        .filter(|p| !deck.contains(&p.name) && !in_tags(&p.name))
+        .filter(|p| !deck.contains(&p.name) && !in_tags(&p.name) && keep(&p.id))
         .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
         .take(10)
         .collect()
@@ -167,6 +172,7 @@ pub fn complete(
     tagged: &HashMap<&'static str, Vec<Card>>,
     edhrec: &EdhrecPlay,
     plan_pool: &[Pick],
+    keep: Keep,
 ) -> Completion {
     struct Cand {
         pick: Pick,
@@ -176,9 +182,13 @@ pub fn complete(
     }
     let mut cands: Vec<Cand> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
+    // Every tagged card, kept or not: one turned down for its price mustn't
+    // come back in as a plan card.
+    let tagged_names: std::collections::HashSet<&str> =
+        tagged.values().flatten().map(|c| c.name.as_str()).collect();
     for cat in [Category::Ramp, Category::Draw, Category::Targeted, Category::Mass] {
         for (pos, c) in tagged.get(cat.label()).map(Vec::as_slice).unwrap_or(&[]).iter().enumerate() {
-            if deck.contains(&c.name) {
+            if deck.contains(&c.name) || !keep(&c.id) {
                 continue;
             }
             if let Some(&i) = index.get(&c.name) {
@@ -203,7 +213,7 @@ pub fn complete(
     }
     let plan: Vec<&Pick> = plan_pool
         .iter()
-        .filter(|p| !deck.contains(&p.name) && !index.contains_key(&p.name))
+        .filter(|p| !deck.contains(&p.name) && !tagged_names.contains(p.name.as_str()) && keep(&p.id))
         .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
         .collect();
     for (pos, p) in plan.into_iter().enumerate() {
@@ -407,6 +417,9 @@ pub struct SuggestInput<'a> {
     pub tagged: &'a Suggestions,
     pub edhrec: &'a EdhrecPlay,
     pub plan_pool: Vec<Pick>,
+    pub keep: Keep<'a>,
+    /// The Budget switch is on: say so above the suggestions.
+    pub budget_note: Option<String>,
 }
 
 pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
@@ -532,8 +545,11 @@ fn suggestions(
             None
         }
     };
+    if let Some(note) = &sugg.budget_note {
+        ui.label(RichText::new(note).color(crate::theme::info()));
+    }
     if let Some(tagged) = tagged {
-        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, edits);
+        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, sugg.keep, edits);
     }
     let mut plan_pool = Some(sugg.plan_pool);
     for &cat in short {
@@ -553,8 +569,8 @@ fn suggestions(
         }
         let Some(tagged) = tagged else { continue };
         let list = match cat {
-            Category::Plan => plan_picks(plan_pool.take().unwrap_or_default(), deck, tagged),
-            _ => picks(tagged.get(cat.label()).map(Vec::as_slice).unwrap_or(&[]), deck, sugg.edhrec),
+            Category::Plan => plan_picks(plan_pool.take().unwrap_or_default(), deck, tagged, sugg.keep),
+            _ => picks(tagged.get(cat.label()).map(Vec::as_slice).unwrap_or(&[]), deck, sugg.edhrec, sugg.keep),
         };
         egui::CollapsingHeader::new(header).id_salt(("suggest", cat.label())).default_open(true).show(ui, |ui| {
             if list.is_empty() {
@@ -587,9 +603,10 @@ fn complete_button(
     tagged: &HashMap<&'static str, Vec<Card>>,
     edhrec: &EdhrecPlay,
     plan_pool: &[Pick],
+    keep: Keep,
     edits: &mut Vec<Edit>,
 ) {
-    let c = complete(deck, f, targets, tagged, edhrec, plan_pool);
+    let c = complete(deck, f, targets, tagged, edhrec, plan_pool, keep);
     let n = c.picks.len() as u32 + c.basics;
     // Nothing to add (already at 100, or no suggestions left): no button.
     if n > 0 || f.unknown > 0 {
@@ -713,7 +730,7 @@ mod tests {
             plan("Craterhoof", None),
             plan("Second Plan", None),
         ];
-        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &pool, &|_| true);
         let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         // The gaps first (two-job card, then the plan card), then the rest
         // to fill toward 100: most played, then most popular.
@@ -734,9 +751,30 @@ mod tests {
         let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 0 };
         let many: Vec<Card> = (0..200).map(|i| scry(&format!("Card {i}"), "Artifact")).collect();
         let tagged: HashMap<&'static str, Vec<Card>> = [(Category::Ramp.label(), many)].into();
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[]);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true);
         assert_eq!(c.basics, 6);
         assert_eq!(d.count() + c.picks.len() as u32 + c.basics, 100);
+    }
+
+    /// With the Budget switch on, nothing it turns down is suggested or
+    /// added, and a tagged card turned down never sneaks back in as a plan
+    /// card through the plan pool.
+    #[test]
+    fn complete_respects_budget() {
+        let mut d = Deck::new("c", "Cmd");
+        d.change_basic("Forest", 36);
+        let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 1 };
+        let tagged: HashMap<&'static str, Vec<Card>> =
+            [(Category::Ramp.label(), vec![scry("Mana Crypt", "Artifact"), scry("Mind Stone", "Artifact")])].into();
+        let pool = vec![plan("Mana Crypt", None), plan("The Great Henge", None), plan("Cheap Plan", None)];
+        let cheap = |id: &str| !matches!(id, "Mana Crypt" | "The Great Henge");
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &pool, &cheap);
+        let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Cheap Plan", "Mind Stone"]);
+        let shown = picks(&tagged[Category::Ramp.label()], &d, &EdhrecPlay::new(), &cheap);
+        assert_eq!(shown.len(), 1);
+        assert!(plan_picks(pool, &d, &tagged, &cheap).iter().all(|p| p.name == "Cheap Plan"));
     }
 
     /// Room is 100 minus the deck minus lands still to come.
@@ -753,7 +791,7 @@ mod tests {
         let targets = Targets { lands: 36, ramp: 3, draw: 0, targeted: 0, mass: 0, plan: 0 };
         let tagged: HashMap<&'static str, Vec<Card>> =
             [(Category::Ramp.label(), vec![scry("A", "Artifact"), scry("B", "Artifact"), scry("C", "Artifact")])].into();
-        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[]);
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &[], &|_| true);
         assert_eq!(c.picks.len(), 1);
         assert!(c.out_of_room);
         assert_eq!(c.still_short, vec![(Category::Ramp, 2)]);
@@ -767,7 +805,7 @@ mod tests {
         let candidates =
             vec![scry("Sol Ring", "Artifact"), scry("Arcane Signet", "Artifact"), scry("Cultivate", "Sorcery"), scry("Cmd", "Creature")];
         let edhrec: EdhrecPlay = [("Cultivate".to_string(), (0.4, 0.1)), ("Arcane Signet".to_string(), (0.9, 0.0))].into();
-        let p = picks(&candidates, &d, &edhrec);
+        let p = picks(&candidates, &d, &edhrec, &|_| true);
         let names: Vec<&str> = p.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["Arcane Signet", "Cultivate"], "in deck and the commander left out; most played first");
         assert!(p[0].note.contains("90%"));
@@ -785,7 +823,7 @@ mod tests {
             note: String::new(),
         };
         let pool = vec![pick("Cultivate", None), pick("Rogue's Passage", Some("Land")), pick("Craterhoof Behemoth", None)];
-        let names: Vec<String> = plan_picks(pool, &d, &tagged).into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = plan_picks(pool, &d, &tagged, &|_| true).into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["Craterhoof Behemoth"]);
     }
 

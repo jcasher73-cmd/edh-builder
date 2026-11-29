@@ -344,6 +344,27 @@ impl Deck {
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         crate::storage::write(&key_for(&self.commander_name), &json)
     }
+
+    /// Kept aside when a share link replaces this deck, so it can be put
+    /// back. One per commander: the latest replaced deck.
+    pub fn save_backup(&self) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::storage::write(&backup_key_for(&self.commander_name), &json)
+    }
+
+    pub fn load_backup(commander_name: &str) -> Option<Deck> {
+        crate::storage::read(&backup_key_for(commander_name)).and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    /// The same cards and basics (printings and foils aside).
+    pub fn same_cards(&self, other: &Deck) -> bool {
+        fn names(d: &Deck) -> Vec<&str> {
+            let mut v: Vec<&str> = d.cards.iter().map(|c| c.name.as_str()).collect();
+            v.sort_unstable();
+            v
+        }
+        names(self) == names(other) && self.basics == other.basics
+    }
 }
 
 /// The basics that may go in a deck with this colour identity.
@@ -385,6 +406,10 @@ pub fn group_for(type_line: &str) -> &'static str {
 /// decks keep loading.
 fn key_for(commander_name: &str) -> String {
     format!("decks/{}.json", crate::edhrec::slug(commander_name))
+}
+
+fn backup_key_for(commander_name: &str) -> String {
+    format!("decks/{}.before-share.json", crate::edhrec::slug(commander_name))
 }
 
 #[cfg(test)]

@@ -151,6 +151,9 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    in the commander's colours. Hover the button to see what it would add; a
    line below says if a target still can't be met.
    It waits until every card in the deck is sorted into categories.
+   With **Budget: Yes** on the Cards page, the Template's suggestions and
+   Complete deck only use cards under $1 too (same price rule; unknown
+   prices left out), and a note above the suggestions says so.
 
    **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's
@@ -175,7 +178,9 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
    - *Share link*: a `https://mtgjim.com/edh/#deck=…` link (about 2,300
      characters for a full deck) holding the commander, every card's
      printing and finish, the basics and the land total. Nothing is
-     uploaded; the deck is in the link. Opening it shows the Import window.
+     uploaded; the deck is in the link. Opening it goes straight into the
+     deck view; if you already had a different deck for that commander,
+     it's kept aside with a **Restore my previous deck** button.
    - *Deck image*: every card's picture in one JPEG, ten across, commander
      first, one of each basic type (about 1.5 MB, 10-15 s to make).
    - *TCGplayer*, *Card Kingdom* (Deck Builder), *Mana Pool* (mass entry):

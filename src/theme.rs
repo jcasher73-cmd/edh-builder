@@ -109,8 +109,7 @@ pub fn error() -> Color32 {
 }
 
 /// Neutral highlight: blue (reddish purple in Red-green mode, where blue
-/// already means good). Only the desktop's inventory tab uses it.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+/// already means good): the inventory tab, the Template's budget note.
 pub fn info() -> Color32 {
     match current() {
         Scheme::Dark => Color32::from_rgb(120, 180, 255),

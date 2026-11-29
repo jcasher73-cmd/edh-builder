@@ -139,6 +139,13 @@ fn fit_window<'a>(ctx: &egui::Context, window: egui::Window<'a>, width: f32) -> 
     }
 }
 
+/// A share link being opened, or just opened.
+enum Shared {
+    None,
+    Opening,
+    Opened { name: String, kept_aside: bool, not_found: Vec<String> },
+}
+
 /// Where the Import window is.
 enum ImportState {
     /// Pasting; with the last error, if any.
@@ -227,6 +234,13 @@ struct App {
     import_open: bool,
     import_text: String,
     import: ImportState,
+    /// The import under way came from a share link: open it straight away
+    /// rather than showing the Import window.
+    import_from_link: bool,
+    /// A share link's deck, looked up and waiting to be opened.
+    pending_shared: Option<importer::Resolved>,
+    /// The strip under the menu bar about a share link.
+    shared: Shared,
     /// How the Deck view tab is showing the deck.
     view: deckview::Settings,
     template_open: bool,
@@ -293,6 +307,9 @@ impl App {
             import_open: false,
             import_text: String::new(),
             import: ImportState::Editing(None),
+            import_from_link: false,
+            pending_shared: None,
+            shared: Shared::None,
             view: deckview::Settings::load(),
             template_open: false,
             template_suggest: (String::new(), template::Suggestions::Loading),
@@ -308,7 +325,6 @@ impl App {
         // Opened from a share link: show what it holds.
         if let Some(link) = take_share_link() {
             app.import_text = link;
-            app.import_open = true;
             app.read_import(ctx);
         }
         app
@@ -316,9 +332,18 @@ impl App {
 
     /// Import's "Read list": parses the text, then looks the cards up.
     fn read_import(&mut self, ctx: &egui::Context) {
+        self.import_from_link = self.import_text.contains("#deck=");
         match importer::parse(&self.import_text) {
-            Err(e) => self.import = ImportState::Editing(Some(e)),
+            Err(e) => {
+                self.import = ImportState::Editing(Some(e));
+                self.import_open = true;
+                self.shared = Shared::None;
+            }
             Ok(wanted) => {
+                if self.import_from_link {
+                    self.shared = Shared::Opening;
+                    self.import_open = false;
+                }
                 self.import = ImportState::Resolving(wanted.cards.len() + usize::from(wanted.commander.is_some()));
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
                 net::spawn(async move {
@@ -1021,6 +1046,8 @@ impl App {
         if !self.template_open {
             return;
         }
+        // The plan cards are the suggestions' cards: their prices, for Budget.
+        self.request_suggestion_prices(ctx);
         if self.commander.as_ref().is_some_and(|c| c.id != self.template_suggest.0) {
             self.load_template_suggestions(ctx);
         }
@@ -1072,7 +1099,22 @@ impl App {
             .open(&mut open)
             .default_height(620.0)
             .show(ctx, |ui| {
-                let sugg = template::SuggestInput { tagged: &self.template_suggest.1, edhrec: &edhrec, plan_pool };
+                let budget_on = self.budget;
+                let keep = |id: &str| !budget_on || budget::under_limit(self.budget_price(id));
+                let budget_note = budget_on.then(|| {
+                    format!(
+                        "Budget: Yes (from the Cards page): only cards under ${:.2} at {} are suggested or added.",
+                        budget::LIMIT,
+                        self.price_source.label()
+                    )
+                });
+                let sugg = template::SuggestInput {
+                    tagged: &self.template_suggest.1,
+                    edhrec: &edhrec,
+                    plan_pool,
+                    keep: &keep,
+                    budget_note,
+                };
                 edits = template::show(ui, deck, sugg);
             });
         self.template_open = open;
@@ -1129,7 +1171,17 @@ impl App {
                         self.budget_prices_loading = false;
                     }
                 }
+                // A share link that resolved: opened next frame (it needs
+                // the context to pick the commander).
+                Msg::Imported(Ok(resolved)) if self.import_from_link && resolved.commander.is_some() => {
+                    self.pending_shared = Some(resolved);
+                }
                 Msg::Imported(result) => {
+                    if self.import_from_link {
+                        // Something's wrong with the link: show it in the window.
+                        self.import_open = true;
+                        self.shared = Shared::None;
+                    }
                     self.import = match result {
                         Err(e) => ImportState::Editing(Some(format!("Couldn't look the cards up: {e}"))),
                         Ok(resolved) => {
@@ -1196,7 +1248,14 @@ impl App {
                 Msg::Prices(list) => self.prices.extend(list),
                 Msg::TemplateSuggestions { commander_id, result } if commander_id == self.template_suggest.0 => {
                     self.template_suggest.1 = match result {
-                        Ok(map) => template::Suggestions::Loaded(map),
+                        Ok(map) => {
+                            // Their prices came with the search: kept for the
+                            // Budget switch, like the suggestions' own.
+                            for c in map.values().flatten() {
+                                self.prices.entry(c.id.clone()).or_insert_with(|| c.prices.clone());
+                            }
+                            template::Suggestions::Loaded(map)
+                        }
                         Err(e) => template::Suggestions::Failed(e),
                     };
                 }
@@ -1708,6 +1767,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages();
         self.apply_random_pick(ctx);
+        self.open_shared(ctx);
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             if is_narrow(ctx) {
                 // A phone: let the bar wrap onto more lines.
@@ -1722,6 +1782,7 @@ impl eframe::App for App {
                 });
             }
         });
+        self.shared_strip(ctx);
         self.import_window(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if self.tab == Tab::Inventory {
@@ -1816,6 +1877,74 @@ impl App {
         if tool(ui, "Share…", "Moxfield, Archidekt, a share link, a deck image, buy lists") {
             self.share_open = true;
             self.share.deck_changed();
+        }
+    }
+
+    /// Opens a share link's deck once it's been looked up: straight into
+    /// the deck view. A different deck already saved for that commander is
+    /// kept aside, with a button to put it back.
+    fn open_shared(&mut self, ctx: &egui::Context) {
+        let Some(resolved) = self.pending_shared.take() else { return };
+        let Some((cmd, _)) = resolved.commander.clone() else { return };
+        let deck = importer::build(&resolved, &cmd);
+        let saved = deck::Deck::load(&cmd.id, &cmd.name);
+        let kept_aside = !saved.cards.is_empty() && !saved.same_cards(&deck) && saved.save_backup().is_ok();
+        if let Err(e) = deck.save() {
+            self.import = ImportState::Editing(Some(format!("Couldn't save the shared deck: {e}")));
+            self.import_open = true;
+            self.shared = Shared::None;
+            return;
+        }
+        self.shared =
+            Shared::Opened { name: cmd.name.clone(), kept_aside, not_found: resolved.not_found.clone() };
+        self.choose_commander(cmd, ctx);
+        self.tab = Tab::DeckView;
+        self.import = ImportState::Editing(None);
+        self.import_text.clear();
+        self.import_from_link = false;
+    }
+
+    /// The strip under the menu bar while a share link opens, and after.
+    fn shared_strip(&mut self, ctx: &egui::Context) {
+        if matches!(self.shared, Shared::None) {
+            return;
+        }
+        let mut close = false;
+        let mut restore = false;
+        egui::TopBottomPanel::top("shared").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| match &self.shared {
+                Shared::None => {}
+                Shared::Opening => {
+                    ui.spinner();
+                    ui.label("Opening the shared deck…");
+                }
+                Shared::Opened { name, kept_aside, not_found } => {
+                    ui.label(RichText::new(format!("Opened a shared deck for {name}.")).strong());
+                    if !not_found.is_empty() {
+                        ui.colored_label(
+                            theme::warn(),
+                            format!("{} card(s) couldn't be found: {}.", not_found.len(), not_found.join(", ")),
+                        );
+                    }
+                    if *kept_aside {
+                        ui.label("Your own deck for this commander was kept aside.");
+                        restore = ui.button("Restore my previous deck").clicked();
+                    }
+                    close = ui.button("Close").clicked();
+                }
+            });
+        });
+        if restore {
+            let cmd = self.commander.clone();
+            if let (Some(cmd), Some(old)) = (cmd, self.commander.as_ref().and_then(|c| deck::Deck::load_backup(&c.name))) {
+                if old.save().is_ok() {
+                    self.choose_commander(cmd, ctx);
+                }
+            }
+            close = true;
+        }
+        if close {
+            self.shared = Shared::None;
         }
     }
 
