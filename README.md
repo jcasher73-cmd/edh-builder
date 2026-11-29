@@ -12,8 +12,17 @@ From this folder:
     cargo run
 
 The browser build compiles with `cargo build --target wasm32-unknown-unknown`
-(after `rustup target add wasm32-unknown-unknown`); serving it as a page comes
-next.
+(after `rustup target add wasm32-unknown-unknown`); `trunk serve` runs it as a
+page locally.
+
+The browser version is live at **https://mtgjim.com/edh/** (HostGator).
+`.\publish-hostgator.ps1` release-builds it with Trunk into a temporary folder
+(so `dist\` and `index.html` are untouched) and hands it to
+`..\hostgator-publish.ps1`, which uploads, swaps it in and checks every live
+file matches. `hostgator.htaccess` serves `.wasm` with the type browsers
+require, compresses it (4.5 MB → 2.1 MB download), and lets browsers keep the
+hash-named files. wasm-opt is still off (see `index.html`); turning it on
+would shrink the download further.
 
 What differs between the two (everything else is shared):
 

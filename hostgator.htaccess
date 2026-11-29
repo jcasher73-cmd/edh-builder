@@ -1,0 +1,25 @@
+# Uploaded as .htaccess into mtgjim.com/edh/ by publish-hostgator.ps1.
+
+# The parent folder inherits the WordPress site's rewrite rules (including the
+# redirect of the bare domain to the Mana Pool shop). None of them belong here.
+RewriteEngine Off
+DirectoryIndex index.html
+
+# Browsers only run WebAssembly streamed with this exact type.
+AddType application/wasm .wasm
+
+<IfModule mod_headers.c>
+  # The page names the current build's files, so always check it for changes.
+  <FilesMatch "\.html$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+  # Trunk puts a content hash in every other file name: a changed file gets a
+  # new name, so these can be kept for a long time.
+  <FilesMatch "\.(js|wasm)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+</IfModule>
+
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html application/javascript text/javascript application/wasm
+</IfModule>
