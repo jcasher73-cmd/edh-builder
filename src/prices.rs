@@ -143,7 +143,7 @@ pub fn save_choice(source: Source) {
     }
 }
 
-fn app_dir() -> PathBuf {
+pub fn app_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("EDH Builder")
 }

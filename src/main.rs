@@ -169,7 +169,7 @@ impl App {
             mana_lands: manabase::Lands::NotLoaded,
             mana_mdfcs: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
-            view: deckview::Settings::default(),
+            view: deckview::Settings::load(),
             template_open: false,
             template_suggest: (String::new(), template::Suggestions::Loading),
             version_card: None,
@@ -560,7 +560,11 @@ impl App {
                 });
             }
         }
+        let before = self.view;
         let edits = deckview::show(ui, &mut self.view, &rows, self.price_source.label());
+        if self.view != before {
+            self.view.save();
+        }
         for edit in edits {
             match edit {
                 deckview::Edit::Remove(name) => self.apply_deck_edit(DeckEdit::Remove(name)),

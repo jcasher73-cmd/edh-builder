@@ -111,7 +111,8 @@ From this folder:
    its first category, like Archidekt's categories) or nothing; **sort by**
    name, mana value or price. Group headings show card count and price.
    Basics show once with a count (×12). Right-click a card to pick its
-   version or remove it.
+   version or remove it. The view, grouping and sort are remembered between
+   runs, in `%APPDATA%\EDH Builder\deck-view.json`.
 
 5. **My inventory** (tab at the top). Your Mana Pool store: search by name or set
    code (as you type a name, a dropdown suggests matching card names from your

@@ -12,8 +12,9 @@
 
 use crate::template::Category;
 use eframe::egui::{self, Color32, RichText};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum View {
     List,
     Table,
@@ -21,7 +22,7 @@ pub enum View {
     Grid,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroupBy {
     Type,
     ManaValue,
@@ -30,13 +31,18 @@ pub enum GroupBy {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortBy {
     Name,
     ManaValue,
     Price,
 }
 
+/// Remembered between runs in `%APPDATA%\EDH Builder\deck-view.json`.
+/// A setting missing from the file (or a file that can't be read) falls back
+/// to the default, so an older or damaged file never stops the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub view: View,
     pub group: GroupBy,
@@ -46,6 +52,27 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings { view: View::List, group: GroupBy::Type, sort: SortBy::Name }
+    }
+}
+
+const SETTINGS_FILE: &str = "deck-view.json";
+
+impl Settings {
+    pub fn load() -> Self {
+        std::fs::read(crate::prices::app_dir().join(SETTINGS_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Best effort: if it can't be written, the choice just isn't remembered.
+    pub fn save(&self) {
+        let dir = crate::prices::app_dir();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(json) = serde_json::to_vec_pretty(self) {
+                let _ = std::fs::write(dir.join(SETTINGS_FILE), json);
+            }
+        }
     }
 }
 
@@ -396,6 +423,16 @@ mod tests {
             salt: None,
             category: None,
         }
+    }
+
+    #[test]
+    fn settings_round_trip_and_fall_back() {
+        let s = Settings { view: View::Stacks, group: GroupBy::Category, sort: SortBy::Price };
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
+        // A file from before a setting existed: the rest still load.
+        let partial: Settings = serde_json::from_str(r#"{"view":"Grid"}"#).unwrap();
+        assert_eq!(partial, Settings { view: View::Grid, ..Settings::default() });
     }
 
     fn titles(groups: &[(String, Vec<&Row>)]) -> Vec<String> {
