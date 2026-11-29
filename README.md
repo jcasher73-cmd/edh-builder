@@ -17,8 +17,24 @@ From this folder:
 2. **Cards that work with it.** Pick a commander and it shows EDHREC's suggestions
    with synergy and play rate, sortable by category. If EDHREC has no page for that
    commander, it falls back to the most-played cards inside its colour identity.
+3. **Your deck** (right-hand panel). Click **+** next to any suggestion to add
+   it; a card already in shows ✓ (one copy of each, Commander's singleton
+   rule). Cards are grouped by type and count toward 100, commander included;
+   the count turns green at exactly 100 and red over it. Basic lands for the
+   commander's colours have − / + buttons. Each commander keeps its own deck,
+   saved after every change to `%APPDATA%\EDH Builder\decks\`, so picking a
+   commander again brings its deck back.
 
-3. **My inventory** (tab at the top). Your Mana Pool store: search by name or set
+   **Mana base…** (top of the deck panel) opens a window of land checkboxes;
+   a ticked box means that land is in the deck:
+   - *Triomes* (Ikoria and Streets of New Capenna) whose three colours all fit
+     the commander, with an "Add all" box.
+   - *Shock lands* whose two colours both fit, with an "Add all" box.
+   - *Fetch lands* that find at least one of the commander's colours, with an
+     "Add all" box.
+   - *Utility lands*: a drop-down of EDHREC's ten most played for this commander.
+
+4. **My inventory** (tab at the top). Your Mana Pool store: search by name or set
    code (as you type a name, a dropdown suggests matching card names from your
    store: ↑/↓ and Enter or Tab to pick, Esc to close, or click one), filter
    singles/sealed, sort by price, quantity or value. Type a new
@@ -44,5 +60,5 @@ Hover any card name to see the card.
 
 ## Still to come
 
-Deck list, legality checks (100 cards, singleton), deck analysis, import/export,
+Legality checks beyond count and singleton (banned cards, colour identity of cards added by hand), deck analysis, import/export,
 cheapest printings. Partner / background pairs aren't handled yet.

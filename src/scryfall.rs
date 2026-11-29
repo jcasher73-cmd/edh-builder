@@ -90,6 +90,11 @@ pub struct SearchPage {
     pub data: Vec<Card>,
 }
 
+/// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
+pub fn card(id: &str) -> Result<Option<Card>, String> {
+    net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id)))
+}
+
 /// One page (up to 175 cards), most-played first.
 pub fn search(query: &str) -> Result<SearchPage, String> {
     let url = format!("{API}/cards/search?q={}&order=edhrec", urlencoding::encode(query));

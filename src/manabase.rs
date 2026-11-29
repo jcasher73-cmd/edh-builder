@@ -1,0 +1,325 @@
+//! The Mana base window: tick lands into the deck by section.
+//!
+//! - Triomes: the ten three-colour lands from Ikoria and Streets of New
+//!   Capenna, offered when all three colours fit the commander.
+//! - Shock lands: offered when both colours fit the commander.
+//! - Fetch lands: offered when either colour they fetch is one of the
+//!   commander's. (A fetch land has no colour identity of its own, so it is
+//!   legal in any deck; this is about being useful, not legal.)
+//! - Utility lands: EDHREC's ten most played for this commander.
+//!
+//! Each box shows whether that land is in the deck; ticking adds it, unticking
+//! removes it. The fixed lists are looked up on Scryfall in one request the
+//! first time the window opens, for their pictures, types and colours.
+//! All 30 names checked against Scryfall on 2026-11-29.
+
+use crate::deck::Deck;
+use crate::edhrec::{CardList, CardView};
+use crate::net;
+use crate::scryfall::{self, Card};
+use eframe::egui::{self, RichText};
+use serde::Deserialize;
+
+pub const TRIOMES: [&str; 10] = [
+    // Ikoria: Lair of Behemoths
+    "Ketria Triome",
+    "Indatha Triome",
+    "Raugrin Triome",
+    "Savai Triome",
+    "Zagoth Triome",
+    // Streets of New Capenna
+    "Spara's Headquarters",
+    "Raffine's Tower",
+    "Xander's Lounge",
+    "Ziatora's Proving Ground",
+    "Jetmir's Garden",
+];
+
+pub const SHOCKS: [&str; 10] = [
+    "Hallowed Fountain",
+    "Watery Grave",
+    "Blood Crypt",
+    "Stomping Ground",
+    "Temple Garden",
+    "Godless Shrine",
+    "Steam Vents",
+    "Overgrown Tomb",
+    "Sacred Foundry",
+    "Breeding Pool",
+];
+
+/// Each fetch land with the two colours of the basic land types it finds.
+pub const FETCHES: [(&str, [&str; 2]); 10] = [
+    ("Flooded Strand", ["W", "U"]),
+    ("Polluted Delta", ["U", "B"]),
+    ("Bloodstained Mire", ["B", "R"]),
+    ("Wooded Foothills", ["R", "G"]),
+    ("Windswept Heath", ["G", "W"]),
+    ("Marsh Flats", ["W", "B"]),
+    ("Scalding Tarn", ["U", "R"]),
+    ("Verdant Catacombs", ["B", "G"]),
+    ("Arid Mesa", ["R", "W"]),
+    ("Misty Rainforest", ["G", "U"]),
+];
+
+const UTILITY_LIST: &str = "Utility Lands";
+const UTILITY_COUNT: usize = 10;
+
+pub enum Lands {
+    NotLoaded,
+    Loading,
+    Loaded(Vec<Card>),
+    Failed(String),
+}
+
+pub enum Edit {
+    Add { id: String, name: String, type_line: Option<String> },
+    Remove(String),
+    /// "Try again" after the Scryfall lookup failed.
+    Reload,
+}
+
+/// All 30 fixed lands in one Scryfall request (its limit is 75 per request).
+pub fn load() -> Result<Vec<Card>, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        data: Vec<Card>,
+    }
+    let identifiers: Vec<serde_json::Value> = TRIOMES
+        .iter()
+        .chain(SHOCKS.iter())
+        .copied()
+        .chain(FETCHES.iter().map(|(name, _)| *name))
+        .map(|name| serde_json::json!({ "name": name }))
+        .collect();
+    let body = serde_json::json!({ "identifiers": identifiers });
+    net::send_json::<Reply>("POST", "https://api.scryfall.com/cards/collection", &[], Some(&body))
+        .map(|r| r.data)
+        .map_err(|e| e.message)
+}
+
+/// Every colour of the card is one of the commander's.
+pub fn fits(card_identity: &[String], commander: &[String]) -> bool {
+    card_identity.iter().all(|c| commander.contains(c))
+}
+
+/// At least one of the fetch land's colours is one of the commander's.
+pub fn fetch_fits(colours: &[&str; 2], commander: &[String]) -> bool {
+    colours.iter().any(|c| commander.iter().any(|x| x == c))
+}
+
+/// EDHREC's utility lands for this commander, most played first.
+pub fn top_utility(lists: &[CardList]) -> Vec<CardView> {
+    let mut lands: Vec<CardView> = lists
+        .iter()
+        .find(|l| l.header == UTILITY_LIST)
+        .map(|l| l.cardviews.clone())
+        .unwrap_or_default();
+    lands.sort_by_key(|c| std::cmp::Reverse(c.num_decks));
+    lands.truncate(UTILITY_COUNT);
+    lands
+}
+
+struct Item {
+    id: String,
+    name: String,
+    type_line: Option<String>,
+    image: String,
+    detail: Option<String>,
+}
+
+impl Item {
+    fn from_card(c: &Card) -> Self {
+        Item { id: c.id.clone(), name: c.name.clone(), type_line: c.type_line.clone(), image: c.image_url(), detail: None }
+    }
+}
+
+/// The cards named in `names`, in that order, that pass `keep`.
+fn pick(cards: &[Card], names: &[&str], keep: impl Fn(&Card) -> bool) -> Vec<Item> {
+    names
+        .iter()
+        .filter_map(|n| cards.iter().find(|c| c.name == *n))
+        .filter(|c| keep(c))
+        .map(Item::from_card)
+        .collect()
+}
+
+/// The window's contents. `utility` is `None` while EDHREC's data isn't
+/// available for this commander (still loading, or no page).
+pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], lands: &Lands, utility: Option<&[CardView]>) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        match lands {
+            Lands::NotLoaded | Lands::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Looking up lands on Scryfall…");
+                });
+            }
+            Lands::Failed(e) => {
+                ui.colored_label(egui::Color32::LIGHT_RED, format!("Couldn't look up lands: {e}"));
+                if ui.button("Try again").clicked() {
+                    edits.push(Edit::Reload);
+                }
+            }
+            Lands::Loaded(cards) => {
+                let triomes = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
+                section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"),
+                    "None fit: a triome needs all three of its colours in your commander's.");
+                let shocks = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
+                section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"),
+                    "None fit: a shock land needs both of its colours in your commander's.");
+                let fetch_names: Vec<&str> =
+                    FETCHES.iter().filter(|(_, cols)| fetch_fits(cols, identity)).map(|(n, _)| *n).collect();
+                let fetches = pick(cards, &fetch_names, |_| true);
+                section(ui, deck, &mut edits, "Fetch lands", &fetches, Some("Add all fetch lands"),
+                    "None fit: a colourless commander has no colour for a fetch land to find.");
+            }
+        }
+
+        ui.strong("Utility lands");
+        match utility {
+            None => {
+                ui.label(RichText::new("EDHREC has no data for this commander, so there's no utility land list.").weak());
+            }
+            Some([]) => {
+                ui.label(RichText::new("EDHREC lists no utility lands for this commander.").weak());
+            }
+            Some(top) => {
+                let items: Vec<Item> = top
+                    .iter()
+                    .map(|cv| Item {
+                        id: cv.id.clone(),
+                        name: cv.name.clone(),
+                        // Some utility lands are also creatures or artifacts:
+                        // let Scryfall say which.
+                        type_line: None,
+                        image: scryfall::image_url_for_id(&cv.id),
+                        detail: Some(format!("in {:.0}% of decks", cv.inclusion() * 100.0)),
+                    })
+                    .collect();
+                let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+                egui::CollapsingHeader::new(format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len()))
+                    .id_salt("utility-lands")
+                    .show(ui, |ui| rows(ui, deck, &mut edits, &items));
+            }
+        }
+    });
+    edits
+}
+
+fn section(
+    ui: &mut egui::Ui,
+    deck: &Deck,
+    edits: &mut Vec<Edit>,
+    title: &str,
+    items: &[Item],
+    all_label: Option<&str>,
+    empty_note: &str,
+) {
+    ui.strong(title);
+    if items.is_empty() {
+        ui.label(RichText::new(empty_note).weak());
+        ui.add_space(10.0);
+        return;
+    }
+    if let Some(label) = all_label {
+        let mut all = items.iter().all(|i| deck.contains(&i.name));
+        if ui.checkbox(&mut all, format!("{label} ({})", items.len())).changed() {
+            for i in items {
+                match (all, deck.contains(&i.name)) {
+                    (true, false) => edits.push(add(i)),
+                    (false, true) => edits.push(Edit::Remove(i.name.clone())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    ui.indent(title, |ui| rows(ui, deck, edits, items));
+    ui.add_space(10.0);
+}
+
+fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[Item]) {
+    for i in items {
+        ui.horizontal(|ui| {
+            let mut on = deck.contains(&i.name);
+            let image = i.image.clone();
+            let resp = ui.checkbox(&mut on, &i.name).on_hover_ui(move |ui| {
+                ui.add(egui::Image::new(image.as_str()).max_width(240.0));
+            });
+            if resp.changed() {
+                edits.push(if on { add(i) } else { Edit::Remove(i.name.clone()) });
+            }
+            if let Some(d) = &i.detail {
+                ui.label(RichText::new(d).weak());
+            }
+        });
+    }
+}
+
+fn add(i: &Item) -> Edit {
+    Edit::Add { id: i.id.clone(), name: i.name.clone(), type_line: i.type_line.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(s: &str) -> Vec<String> {
+        s.chars().map(|c| c.to_string()).collect()
+    }
+
+    /// Hits Scryfall, so it's opt-in: `cargo test -- --ignored`.
+    /// Catches a misspelt name or a change to Scryfall's collection endpoint.
+    #[test]
+    #[ignore]
+    fn live_lands_all_found() {
+        let cards = load().unwrap();
+        assert_eq!(cards.len(), 30, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let atraxa = id("WUBG");
+        let n = |names: &[&str]| pick(&cards, names, |c| fits(&c.color_identity, &atraxa)).len();
+        assert_eq!(n(&TRIOMES), 4, "Atraxa: Indatha, Zagoth, Spara's HQ, Raffine's Tower");
+        assert_eq!(n(&SHOCKS), 6, "Atraxa: every pair of W, U, B, G");
+    }
+
+    #[test]
+    fn colour_fits() {
+        assert!(fits(&id("BGU"), &id("WUBG")), "Zagoth Triome in Atraxa");
+        assert!(!fits(&id("BRW"), &id("WUBG")), "Savai Triome needs red");
+        assert!(fits(&id("UW"), &id("WU")));
+        assert!(!fits(&id("UW"), &id("W")), "a shock land never fits a mono-colour commander");
+    }
+
+    #[test]
+    fn fetches_need_one_shared_colour() {
+        let strand = &FETCHES[0].1; // Flooded Strand, W/U
+        assert!(fetch_fits(strand, &id("W")));
+        assert!(fetch_fits(strand, &id("UR")));
+        assert!(!fetch_fits(strand, &id("BRG")));
+        assert!(!fetch_fits(strand, &[]), "colourless");
+        // Mono-green: the four fetches that find a Forest.
+        let n = FETCHES.iter().filter(|(_, c)| fetch_fits(c, &id("G"))).count();
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn utility_is_most_played_first_and_capped() {
+        let cv = |name: &str, n: u32| CardView {
+            id: String::new(),
+            name: name.into(),
+            synergy: 0.0,
+            num_decks: n,
+            potential_decks: 100,
+        };
+        let lists = vec![
+            CardList { header: "Lands".into(), cardviews: vec![cv("Command Tower", 99)] },
+            CardList { header: UTILITY_LIST.into(), cardviews: (1..=12).map(|n| cv(&format!("L{n}"), n)).collect() },
+        ];
+        let top = top_utility(&lists);
+        assert_eq!(top.len(), 10);
+        assert_eq!(top[0].name, "L12");
+        assert_eq!(top[9].name, "L3");
+        assert!(top_utility(&lists[..1]).is_empty());
+    }
+}
