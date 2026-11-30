@@ -3062,6 +3062,20 @@ fn identity_pips(ui: &mut egui::Ui, identity: &[String]) {
     ui.spacing_mut().item_spacing.x = 8.0;
 }
 
+/// Whether a fresh canvas can get a WebGL context, which egui draws with.
+#[cfg(target_arch = "wasm32")]
+fn webgl_available() -> bool {
+    use eframe::wasm_bindgen::JsCast as _;
+    let Some(canvas) = eframe::web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.create_element("canvas").ok())
+        .and_then(|e| e.dyn_into::<eframe::web_sys::HtmlCanvasElement>().ok())
+    else {
+        return false;
+    };
+    ["webgl2", "webgl"].iter().any(|k| matches!(canvas.get_context(k), Ok(Some(_))))
+}
+
 /// The browser build: draws the app into the page's `<canvas id="the_canvas_id">`.
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -3094,7 +3108,14 @@ fn main() {
             }
             Err(e) => {
                 if let Some(el) = loading {
-                    el.set_text_content(Some("EDH Builder couldn't start in this browser. Try a current Chrome, Edge, Firefox or Safari."));
+                    el.set_text_content(Some(if webgl_available() {
+                        "EDH Builder couldn't start in this browser. Try a current Chrome, Edge, Firefox or Safari."
+                    } else {
+                        // LibreWolf and other privacy browsers ship with WebGL off.
+                        "EDH Builder draws the page with WebGL, which this browser has turned off. \
+                         In LibreWolf: open about:config, set webgl.disabled to false, then reload this page. \
+                         (Other privacy browsers have a similar WebGL setting.)"
+                    }));
                 }
                 eframe::web_sys::console::error_1(&e);
             }
