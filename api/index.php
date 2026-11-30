@@ -342,7 +342,12 @@ function forgot(): void
             . "If it wasn't you, ignore this email; your password hasn't changed.\r\n";
         $from = cfg('mail_from');
         $headers = "From: $from\r\nContent-Type: text/plain; charset=utf-8";
-        mail($email, 'EDH Builder: choose a new password', $body, $headers);
+        // Sent AS that address too (the envelope sender, -f), not as the
+        // hosting account: then mtgjim.com's SPF record and DKIM signature
+        // both match the From line, which Yahoo and Gmail check.
+        preg_match('/<([^>]+)>/', $from, $m);
+        $sender = $m[1] ?? $from;
+        mail($email, 'EDH Builder: choose a new password', $body, $headers, '-f' . $sender);
     }
     reply(['ok' => true]);
 }
