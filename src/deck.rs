@@ -18,7 +18,7 @@ pub const DECK_SIZE: u32 = 100;
 /// The Mana base window's land slider: its range and where a new deck starts.
 pub const LAND_TARGET_MIN: u32 = 25;
 pub const LAND_TARGET_MAX: u32 = 45;
-pub const LAND_TARGET_DEFAULT: u32 = 35;
+pub const LAND_TARGET_DEFAULT: u32 = 38;
 
 /// The basic land for each colour, plus Wastes for colourless commanders.
 pub const BASICS: [(&str, &str); 6] = [
@@ -475,16 +475,16 @@ mod tests {
         let mut d = Deck::new("c", "Cmd");
         assert!(d.auto_basics);
         d.rebalance_basics(&wub);
-        assert_eq!(basics(&d), (12, 12, 11), "35, the odd ones to the first in the list");
-        assert_eq!(d.land_count(), 35);
+        assert_eq!(basics(&d), (13, 13, 12), "38, the odd ones to the first in the list");
+        assert_eq!(d.land_count(), 38);
 
         // Each land picked takes one basic's place.
         d.add("1", "Command Tower", Some("Land".into()));
         d.add("2", "Watery Grave", Some("Land — Island Swamp".into()));
         d.add("3", "Sol Ring", Some("Artifact".into()));
         d.rebalance_basics(&wub);
-        assert_eq!(basics(&d), (11, 11, 11));
-        assert_eq!(d.land_count(), 35);
+        assert_eq!(basics(&d), (12, 12, 12));
+        assert_eq!(d.land_count(), 38);
 
         // Slider down, then a hand-added Forest: both corrected.
         d.set_land_target(29);
@@ -548,7 +548,7 @@ mod tests {
     fn old_saved_decks_get_auto_basics() {
         let d: Deck = serde_json::from_str(r#"{"commander_id":"c","commander_name":"Cmd"}"#).unwrap();
         assert!(d.auto_basics);
-        assert_eq!(d.land_target(), 35);
+        assert_eq!(d.land_target(), 38);
     }
 
     #[test]

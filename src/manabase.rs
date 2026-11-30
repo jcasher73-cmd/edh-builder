@@ -5,6 +5,8 @@
 //!   is left out entirely for a commander with fewer than three colours.
 //! - Shock lands: offered when both colours fit the commander. Left out
 //!   entirely for a mono-colour or colourless commander.
+//! - The other two-colour cycles, by the same rule: Battlebond (bond) lands,
+//!   fast lands, slow lands, check lands, battle (tango) lands and Verges.
 //! - Fetch lands: offered when either colour they fetch is one of the
 //!   commander's, so mono-green gets all four that find a Forest. (A fetch
 //!   land has no colour identity of its own, so it is legal in any deck;
@@ -20,7 +22,8 @@
 //! Each box shows whether that land is in the deck; ticking adds it, unticking
 //! removes it. Each card's price is beside it. The fixed lists are looked up on Scryfall in one request the
 //! first time the window opens, for their pictures, types and colours.
-//! All 30 names checked against Scryfall on 2026-11-29.
+//! All 90 names checked against Scryfall on 2026-11-29 (the cycles with
+//! Scryfall's `is:bondland`, `is:fastland`, ... and the Verges by name).
 
 use crate::deck::{self, Deck};
 use crate::edhrec::{CardList, CardView};
@@ -53,6 +56,113 @@ pub const SHOCKS: [&str; 10] = [
     "Overgrown Tomb",
     "Sacred Foundry",
     "Breeding Pool",
+];
+
+/// The other two-colour land cycles, each shown like the shock lands: (section
+/// title, what one is called, when it enters untapped, the ten lands).
+pub const DUALS: [(&str, &str, &str, [&str; 10]); 6] = [
+    (
+        "Battlebond lands",
+        "Battlebond land",
+        "Enter untapped if you have two or more opponents: always, in Commander.",
+        [
+            "Sea of Clouds",
+            "Morphic Pool",
+            "Luxury Suite",
+            "Spire Garden",
+            "Bountiful Promenade",
+            "Vault of Champions",
+            "Training Center",
+            "Undergrowth Stadium",
+            "Spectator Seating",
+            "Rejuvenating Springs",
+        ],
+    ),
+    (
+        "Fast lands",
+        "fast land",
+        "Enter untapped if you control two or fewer other lands: best early.",
+        [
+            "Seachrome Coast",
+            "Darkslick Shores",
+            "Blackcleave Cliffs",
+            "Copperline Gorge",
+            "Razorverge Thicket",
+            "Concealed Courtyard",
+            "Spirebluff Canal",
+            "Blooming Marsh",
+            "Inspiring Vantage",
+            "Botanical Sanctum",
+        ],
+    ),
+    (
+        "Slow lands",
+        "slow land",
+        "Enter untapped if you control two or more other lands: tapped early on.",
+        [
+            "Deserted Beach",
+            "Shipwreck Marsh",
+            "Haunted Ridge",
+            "Rockfall Vale",
+            "Overgrown Farmland",
+            "Shattered Sanctum",
+            "Stormcarved Coast",
+            "Deathcap Glade",
+            "Sundown Pass",
+            "Dreamroot Cascade",
+        ],
+    ),
+    (
+        "Check lands",
+        "check land",
+        "Enter untapped if you control a land of either of their basic types.",
+        [
+            "Glacial Fortress",
+            "Drowned Catacomb",
+            "Dragonskull Summit",
+            "Rootbound Crag",
+            "Sunpetal Grove",
+            "Isolated Chapel",
+            "Sulfur Falls",
+            "Woodland Cemetery",
+            "Clifftop Retreat",
+            "Hinterland Harbor",
+        ],
+    ),
+    (
+        "Battle lands (tango lands)",
+        "battle land",
+        "Two basic land types; enter untapped if you control two or more basic lands.",
+        [
+            "Prairie Stream",
+            "Sunken Hollow",
+            "Smoldering Marsh",
+            "Cinder Glade",
+            "Canopy Vista",
+            "Eclipsed Steppe",
+            "Scorched Geyser",
+            "Vernal Fen",
+            "Radiant Summit",
+            "Sodden Verdure",
+        ],
+    ),
+    (
+        "Verge lands",
+        "Verge",
+        "Always untapped; the second colour only if you control one of two basic types.",
+        [
+            "Floodfarm Verge",
+            "Gloomlake Verge",
+            "Blazemire Verge",
+            "Thornspire Verge",
+            "Hushwood Verge",
+            "Bleachbone Verge",
+            "Riverpyre Verge",
+            "Wastewood Verge",
+            "Sunbillow Verge",
+            "Willowrush Verge",
+        ],
+    ),
 ];
 
 /// Each fetch land with the two colours of the basic land types it finds.
@@ -107,16 +217,21 @@ pub enum Edit {
     AutoBasics(bool),
 }
 
-/// All 30 fixed lands in one Scryfall request (its limit is 75 per request).
+/// All 90 fixed lands from Scryfall, 75 per request (its limit): two requests.
 pub async fn load() -> Result<Vec<Card>, String> {
     let identifiers: Vec<serde_json::Value> = TRIOMES
         .iter()
         .chain(SHOCKS.iter())
+        .chain(DUALS.iter().flat_map(|d| d.3.iter()))
         .copied()
         .chain(FETCHES.iter().map(|(name, _)| *name))
         .map(|name| serde_json::json!({ "name": name }))
         .collect();
-    scryfall::collection(identifiers).await
+    let mut cards = Vec::new();
+    for chunk in identifiers.chunks(75) {
+        cards.extend(scryfall::collection(chunk.to_vec()).await?);
+    }
+    Ok(cards)
 }
 
 /// Modal double-faced cards with a land side (spell // land, and the
@@ -259,7 +374,7 @@ pub fn show(
                         over("triome")
                     };
                     let triomes: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                    section(ui, deck, &mut edits, "Triomes", &triomes, Some("Add all triomes"), &note, price);
+                    section(ui, deck, &mut edits, "Triomes", "", &triomes, Some("Add all triomes"), &note, price);
                 }
                 if can_fit(2, identity) {
                     let fit = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
@@ -269,7 +384,19 @@ pub fn show(
                         over("shock land")
                     };
                     let shocks: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                    section(ui, deck, &mut edits, "Shock lands", &shocks, Some("Add all shock lands"), &note, price);
+                    let about = "Enter untapped if you pay 2 life.";
+                    section(ui, deck, &mut edits, "Shock lands", about, &shocks, Some("Add all shock lands"), &note, price);
+                    for (title, noun, about, names) in &DUALS {
+                        let fit = pick(cards, names, |c| fits(&c.color_identity, identity));
+                        let note = if fit.is_empty() {
+                            format!("None fit: a {noun} needs both of its colours in your commander's.")
+                        } else {
+                            over(noun)
+                        };
+                        let items: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
+                        let all = format!("Add all {}", title.split(" (").next().unwrap_or(title).to_lowercase());
+                        section(ui, deck, &mut edits, title, about, &items, Some(&all), &note, price);
+                    }
                 }
                 let fetch_names: Vec<&str> =
                     FETCHES.iter().filter(|(_, cols)| fetch_fits(cols, identity)).map(|(n, _)| *n).collect();
@@ -280,7 +407,7 @@ pub fn show(
                     over("fetch land")
                 };
                 let fetches: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                section(ui, deck, &mut edits, "Fetch lands", &fetches, Some("Add all fetch lands"), &note, price);
+                section(ui, deck, &mut edits, "Fetch lands", "", &fetches, Some("Add all fetch lands"), &note, price);
             }
         }
 
@@ -434,6 +561,7 @@ fn section(
     deck: &Deck,
     edits: &mut Vec<Edit>,
     title: &str,
+    about: &str,
     items: &[Item],
     all_label: Option<&str>,
     empty_note: &str,
@@ -442,6 +570,9 @@ fn section(
     // (`empty_note` explains an empty section: nothing fits, or nothing that
     // fits is under budget.)
     ui.strong(title);
+    if !about.is_empty() {
+        ui.label(RichText::new(about).weak());
+    }
     if items.is_empty() {
         ui.label(RichText::new(empty_note).weak());
         ui.add_space(10.0);
@@ -503,11 +634,14 @@ mod tests {
     #[ignore]
     fn live_lands_all_found() {
         let cards = scryfall::block(load()).unwrap();
-        assert_eq!(cards.len(), 30, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
+        assert_eq!(cards.len(), 90, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
         let atraxa = id("WUBG");
         let n = |names: &[&str]| pick(&cards, names, |c| fits(&c.color_identity, &atraxa)).len();
         assert_eq!(n(&TRIOMES), 4, "Atraxa: Indatha, Zagoth, Spara's HQ, Raffine's Tower");
         assert_eq!(n(&SHOCKS), 6, "Atraxa: every pair of W, U, B, G");
+        for (title, _, _, names) in &DUALS {
+            assert_eq!(n(names), 6, "{title}: one per pair of W, U, B, G");
+        }
     }
 
     #[test]

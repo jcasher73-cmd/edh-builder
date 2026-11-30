@@ -937,6 +937,7 @@ mod tests {
     fn complete_prefers_two_job_cards() {
         let mut d = Deck::new("c", "Cmd");
         d.auto_basics = false;
+        d.set_land_target(35);
         d.change_basic("Forest", 35); // land target met
         card(&mut d, "Sol Ring", "Artifact", &["ramp"]);
         let targets = Targets { lands: 35, ramp: 2, draw: 1, targeted: 0, mass: 0, plan: 1 };
@@ -1060,6 +1061,7 @@ mod tests {
     #[test]
     fn looked_up_roles_reclassify_plan_candidates() {
         let mut d = Deck::new("c", "Cmd");
+        d.set_land_target(36);
         d.change_basic("Forest", 36);
         let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 0, mass: 0, plan: 1 };
         let tagged: HashMap<&'static str, Vec<Card>> = HashMap::new();
@@ -1089,6 +1091,7 @@ mod tests {
     #[test]
     fn filling_past_targets_avoids_overfull_categories() {
         let mut d = Deck::new("c", "Cmd");
+        d.set_land_target(36);
         d.change_basic("Forest", 36);
         card(&mut d, "Ramp 1", "Artifact", &["ramp"]);
         for i in 0..61 {

@@ -97,7 +97,7 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
 
    **Mana base…** (menu bar) opens a window of land checkboxes;
    a ticked box means that land is in the deck:
-   - *Total lands* slider (25-45, starts at 35). With "Fill the rest with
+   - *Total lands* slider (25-45, starts at 38). With "Fill the rest with
      basics automatically" ticked (the default), basics are kept at the total
      minus your other lands, split evenly across the commander's colours, and
      the deck panel's basic − / + buttons are greyed out; untick it to set
@@ -108,6 +108,9 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
      fewer than three colours.
    - *Shock lands* whose two colours both fit, with an "Add all" box. Not
      shown for a mono-colour or colourless commander.
+   - The same, each with a line on when it enters untapped, for *Battlebond
+     lands*, *Fast lands*, *Slow lands*, *Check lands*, *Battle lands (tango
+     lands)* and *Verge lands*.
    - *Fetch lands* that find at least one of the commander's colours, with an
      "Add all" box: mono-green gets all four that find a Forest.
    - *MDFCs*: every modal double-faced card with a land side (spell // land,
