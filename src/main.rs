@@ -5,6 +5,7 @@
 //! own short-lived background thread and posts its result back through a
 //! channel (`Msg`); `update` drains the channel at the start of every frame.
 
+mod account;
 mod budget;
 mod deck;
 mod deckimage;
@@ -24,6 +25,7 @@ mod storage;
 mod stats;
 mod template;
 mod theme;
+mod touch_keyboard;
 mod versions;
 
 use eframe::egui::{self, Color32, RichText};
@@ -75,6 +77,20 @@ enum Msg {
     Rocks { commander_id: String, result: Result<Vec<Card>, String> },
     /// Every printing of one card, for the Version window.
     Printings { name: String, result: Result<Vec<Card>, String> },
+    /// From the app's own server: accounts and saved decks.
+    Account(account::Msg),
+}
+
+/// Runs an account request in the background and posts its `account::Msg`.
+macro_rules! account_task {
+    ($app:expr, $ctx:expr, $task:expr) => {{
+        let (tx, ctx) = ($app.tx.clone(), $ctx.clone());
+        net::spawn(async move {
+            let msg = $task.await;
+            let _ = tx.send(Msg::Account(msg));
+            ctx.request_repaint();
+        });
+    }};
 }
 
 /// A click in the deck panel, applied once drawing is done.
@@ -147,7 +163,8 @@ fn fit_window<'a>(ctx: &egui::Context, window: egui::Window<'a>, width: f32) -> 
 enum Shared {
     None,
     Opening,
-    Opened { name: String, kept_aside: bool, not_found: Vec<String> },
+    /// `owner`: a public deck's owner (`None` for a share link).
+    Opened { name: String, kept_aside: bool, not_found: Vec<String>, owner: Option<String> },
 }
 
 /// Where the Import window is.
@@ -159,13 +176,16 @@ enum ImportState {
     Ready { resolved: importer::Resolved, choices: Vec<Card>, pick: usize },
 }
 
-/// A share link the page was opened with (`…/edh/#deck=…`), taken out of
-/// the address bar so a reload doesn't offer it again.
+/// What the page was opened with after `#`: a share link (`#deck=…`), a
+/// public deck (`#pub=…`), a password-reset link (`#reset=…`) or the result
+/// of a Discord or Google sign-in (`#signed-in`, `#signin-error=…`). Taken
+/// out of the address bar so a reload doesn't act on it again.
 #[cfg(target_arch = "wasm32")]
 fn take_share_link() -> Option<String> {
     let window = eframe::web_sys::window()?;
     let hash = window.location().hash().ok()?;
-    if !hash.starts_with("#deck=") {
+    let ours = ["#deck=", "#pub=", "#reset=", "#signed-in", "#signin-error="];
+    if !ours.iter().any(|p| hash.starts_with(p)) {
         return None;
     }
     let path = window.location().pathname().ok()?;
@@ -271,6 +291,11 @@ struct App {
     /// Which store the deck is priced at, and the store lists loaded so far.
     price_source: prices::Source,
     store_lists: std::collections::HashMap<prices::Source, StoreList>,
+
+    /// Signing in, and decks kept in the account.
+    account: account::State,
+    /// Account replies, handled where the egui context is to hand.
+    account_inbox: Vec<account::Msg>,
 }
 
 enum StoreList {
@@ -337,8 +362,11 @@ impl App {
             prices: std::collections::HashMap::new(),
             price_source: prices::Source::Tcgplayer,
             store_lists: std::collections::HashMap::new(),
+            account: account::State::new(),
+            account_inbox: Vec::new(),
         };
         theme::apply(ctx, theme::saved());
+        touch_keyboard::install();
         app.choose_price_source(prices::saved_choice(), ctx);
         // The list waits for colours, a theme or a name and Find commanders;
         // the themes are fetched now so the field is ready.
@@ -349,10 +377,29 @@ impl App {
                 ctx.request_repaint();
             });
         }
-        // Opened from a share link: show what it holds.
-        if let Some(link) = take_share_link() {
-            app.import_text = link;
-            app.read_import(ctx);
+        // Who's signed in (in a browser, the cookie says).
+        account_task!(app, ctx, async { account::Msg::Me(account::me().await) });
+        match take_share_link() {
+            // A share link: show what it holds.
+            Some(link) if link.starts_with("#deck=") => {
+                app.import_text = link;
+                app.read_import(ctx);
+            }
+            Some(link) if link.starts_with("#pub=") => {
+                let id = link["#pub=".len()..].to_string();
+                app.shared = Shared::Opening;
+                account_task!(app, ctx, async move { account::Msg::PublicDeck(account::public_deck(id).await) });
+            }
+            Some(link) if link.starts_with("#reset=") => {
+                app.account.mode = account::Mode::Reset(link["#reset=".len()..].to_string());
+                app.account.sign_in_open = true;
+            }
+            Some(link) if link.starts_with("#signin-error=") => {
+                let text = urlencoding::decode(&link["#signin-error=".len()..]).map(|t| t.into_owned());
+                app.account.message = Some((false, text.unwrap_or_else(|_| "Sign-in didn't work.".into())));
+                app.account.sign_in_open = true;
+            }
+            _ => {}
         }
         app
     }
@@ -400,12 +447,12 @@ impl App {
                     .weak(),
                 );
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    ui.add(
+                    touch_keyboard::note(ui.add(
                         egui::TextEdit::multiline(&mut self.import_text)
                             .hint_text("1 Atraxa, Praetors' Voice\n1 Sol Ring\n…")
                             .desired_rows(12)
                             .desired_width(f32::INFINITY),
-                    );
+                    ));
                 });
                 if let Some(e) = error {
                     ui.colored_label(theme::error(), e.as_str());
@@ -487,7 +534,7 @@ impl App {
         if back {
             self.import = ImportState::Editing(None);
         }
-        if let Some((cmd, deck)) = chosen {
+        if let Some((cmd, mut deck)) = chosen {
             match deck.save() {
                 Ok(()) => {
                     self.choose_commander(cmd, ctx);
@@ -639,6 +686,7 @@ impl App {
         }
         self.commander = Some(card);
         self.commander_art_big = ART_BIG_BY_DEFAULT;
+        self.check_account_copy(&ctx);
         // On a phone, picking a commander moves on to its cards.
         self.pane = Pane::Cards;
         net::spawn(async move {
@@ -1310,6 +1358,7 @@ impl App {
                 }
                 Msg::Commanders { .. } => {} // stale
                 Msg::Themes(result) => self.themes = Some(result),
+                Msg::Account(m) => self.account_inbox.push(m),
                 Msg::PlanRoles { commander_id, result } if commander_id == self.plan_roles.0 => {
                     self.plan_roles.2 = Some(result);
                 }
@@ -1490,11 +1539,11 @@ impl App {
                         ui.colored_label(theme::error(), format!("Couldn't load themes: {e}"));
                     }
                     Some(Ok(list)) => {
-                        let filter_box = ui.add(
+                        let filter_box = touch_keyboard::note(ui.add(
                             egui::TextEdit::singleline(&mut self.theme_filter)
                                 .hint_text("type to filter, e.g. tokens")
                                 .desired_width(210.0),
-                        );
+                        ));
                         // Ready to type as soon as the list opens.
                         if !filter_box.has_focus() && self.theme_filter.is_empty() {
                             filter_box.request_focus();
@@ -1526,11 +1575,11 @@ impl App {
         ui.heading("1. Find a commander");
         ui.add_space(4.0);
 
-        let resp = ui.add(
+        let resp = touch_keyboard::note(ui.add(
             egui::TextEdit::singleline(&mut self.search_text)
                 .hint_text("name, or Scryfall syntax e.g. o:tokens")
                 .desired_width(f32::INFINITY),
-        );
+        ));
         let mut go = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.has_criteria();
 
         ui.horizontal(|ui| {
@@ -1695,7 +1744,9 @@ impl App {
                     budget::Constraint::CardValue => (&mut self.budget.card_limit, 0.25, 1000.0),
                     budget::Constraint::DeckValue => (&mut self.budget.deck_limit, 5.0, 100_000.0),
                 };
-                ui.add(egui::DragValue::new(amount).prefix("$").speed(step).range(0.05..=max).fixed_decimals(2));
+                touch_keyboard::note(ui.add(
+                    egui::DragValue::new(amount).prefix("$").speed(step).range(0.05..=max).fixed_decimals(2),
+                ));
                 if self.budget.constraint == budget::Constraint::DeckValue {
                     if let Some(budget::Rule::Left(left)) = self.budget_rule() {
                         let used = (self.budget.deck_limit - left).max(0.0);
@@ -2033,7 +2084,9 @@ fn add_button(ui: &mut egui::Ui, deck: Option<&deck::Deck>, name: &str) -> bool 
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        touch_keyboard::new_frame(ctx);
         self.drain_messages();
+        self.account_update(ctx);
         self.apply_random_pick(ctx);
         self.open_shared(ctx);
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
@@ -2055,6 +2108,7 @@ impl eframe::App for App {
         });
         self.shared_strip(ctx);
         self.import_window(ctx);
+        self.account_windows(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if self.tab == Tab::Inventory {
             self.inventory.show(ctx);
@@ -2157,7 +2211,7 @@ impl App {
     fn open_shared(&mut self, ctx: &egui::Context) {
         let Some(resolved) = self.pending_shared.take() else { return };
         let Some((cmd, _)) = resolved.commander.clone() else { return };
-        let deck = importer::build(&resolved, &cmd);
+        let mut deck = importer::build(&resolved, &cmd);
         let saved = deck::Deck::load(&cmd.id, &cmd.name);
         let kept_aside = !saved.cards.is_empty() && !saved.same_cards(&deck) && saved.save_backup().is_ok();
         if let Err(e) = deck.save() {
@@ -2167,7 +2221,7 @@ impl App {
             return;
         }
         self.shared =
-            Shared::Opened { name: cmd.name.clone(), kept_aside, not_found: resolved.not_found.clone() };
+            Shared::Opened { name: cmd.name.clone(), kept_aside, not_found: resolved.not_found.clone(), owner: None };
         self.choose_commander(cmd, ctx);
         self.tab = Tab::DeckView;
         self.import = ImportState::Editing(None);
@@ -2189,8 +2243,12 @@ impl App {
                     ui.spinner();
                     ui.label("Opening the shared deck…");
                 }
-                Shared::Opened { name, kept_aside, not_found } => {
-                    ui.label(RichText::new(format!("Opened a shared deck for {name}.")).strong());
+                Shared::Opened { name, kept_aside, not_found, owner } => {
+                    let text = match owner {
+                        Some(o) => format!("Opened {o}'s public deck for {name}: a copy of it as it is now."),
+                        None => format!("Opened a shared deck for {name}."),
+                    };
+                    ui.label(RichText::new(text).strong());
                     if !not_found.is_empty() {
                         ui.colored_label(
                             theme::warn(),
@@ -2207,7 +2265,7 @@ impl App {
         });
         if restore {
             let cmd = self.commander.clone();
-            if let (Some(cmd), Some(old)) = (cmd, self.commander.as_ref().and_then(|c| deck::Deck::load_backup(&c.name))) {
+            if let (Some(cmd), Some(mut old)) = (cmd, self.commander.as_ref().and_then(|c| deck::Deck::load_backup(&c.name))) {
                 if old.save().is_ok() {
                     self.choose_commander(cmd, ctx);
                 }
@@ -2237,6 +2295,7 @@ impl App {
         if ui.button(label).on_hover_text(hint).clicked() {
             self.import_open = true;
         }
+        self.account_buttons(ui);
         if narrow {
             logo(ui, 36.0);
         }
@@ -2271,6 +2330,354 @@ impl App {
                 .show(ctx, |ui| share::show(ui, &mut self.share, deck, cmd));
             self.share_open = open;
         }
+    }
+}
+
+impl App {
+    /// Sign in (or the signed-in name, with My decks and Sign out) and My
+    /// decks, in the menu bar. The wide bar runs right to left, so Sign in
+    /// comes first to sit to the right of My decks.
+    fn account_buttons(&mut self, ui: &mut egui::Ui) {
+        let user = self.account.user().map(|u| (u.name.clone(), u.describe()));
+        match user {
+            Some((name, about)) => {
+                ui.menu_button(format!("{name} \u{25be}"), |ui| {
+                    ui.label(RichText::new(format!("Signed in: {about}")).weak());
+                    if let Some(e) = &self.account.upload_error {
+                        ui.colored_label(theme::warn(), format!("Last save to your account failed: {e}"));
+                    }
+                    if ui.button("My decks").clicked() {
+                        self.open_my_decks(ui.ctx());
+                        ui.close_menu();
+                    }
+                    if ui.button("Sign out").clicked() {
+                        account_task!(self, ui.ctx(), async {
+                            let _ = account::sign_out().await;
+                            account::Msg::SignedOut
+                        });
+                        ui.close_menu();
+                    }
+                })
+                .response
+                .on_hover_text("Your account");
+            }
+            None => {
+                let ready = self.account.me.is_some();
+                if ui.add_enabled(ready, egui::Button::new("Sign in")).clicked() {
+                    self.account.mode = account::Mode::SignIn;
+                    self.account.message = None;
+                    self.account.sign_in_open = true;
+                }
+                if ui.button("My decks").on_hover_text("The decks saved in this browser").clicked() {
+                    self.open_my_decks(ui.ctx());
+                }
+            }
+        }
+    }
+
+    fn open_my_decks(&mut self, ctx: &egui::Context) {
+        self.account.decks_open = true;
+        self.account.list_note = None;
+        if self.account.signed_in() {
+            self.refresh_my_decks(ctx);
+        }
+    }
+
+    fn refresh_my_decks(&mut self, ctx: &egui::Context) {
+        self.account.list = None;
+        account_task!(self, ctx, async { account::Msg::List(account::decks().await) });
+    }
+
+    /// Asks the account for its copy of the open deck: a newer one (saved
+    /// on another device) replaces this browser's; until it answers, the
+    /// deck isn't uploaded.
+    fn check_account_copy(&mut self, ctx: &egui::Context) {
+        let Some(deck) = &self.deck else { return };
+        if !self.account.signed_in() {
+            return;
+        }
+        let slug = deck.slug();
+        account_task!(self, ctx, async move {
+            let result = account::get_deck(&slug).await;
+            account::Msg::Checked { slug, result }
+        });
+    }
+
+    fn account_windows(&mut self, ctx: &egui::Context) {
+        if self.account.sign_in_open {
+            let title = match self.account.mode {
+                account::Mode::Reset(_) => "Choose a new password",
+                account::Mode::SignUp => "Create an account",
+                account::Mode::SignIn => "Sign in",
+            };
+            let window = fit_window(ctx, egui::Window::new(title).id(egui::Id::new("sign-in")).collapsible(false), 320.0);
+            if let Some(a) = account::sign_in_window(ctx, &mut self.account, window) {
+                self.account_action(a, ctx);
+            }
+        }
+        if self.account.decks_open {
+            let window = fit_window(ctx, egui::Window::new("My decks"), 460.0);
+            if let Some(a) = account::decks_window(ctx, &mut self.account, window) {
+                self.account_action(a, ctx);
+            }
+        }
+    }
+
+    fn account_action(&mut self, action: account::Action, ctx: &egui::Context) {
+        let st = &mut self.account;
+        let (email, password, name) = (st.email.trim().to_string(), st.password.clone(), st.name.trim().to_string());
+        match action {
+            account::Action::SignIn => {
+                st.busy = true;
+                st.message = None;
+                account_task!(self, ctx, async move { account::Msg::Signed(account::sign_in(email, password).await) });
+            }
+            account::Action::SignUp => {
+                st.busy = true;
+                st.message = None;
+                account_task!(self, ctx, async move {
+                    account::Msg::Signed(account::sign_up(email, password, name).await)
+                });
+            }
+            account::Action::Forgot => {
+                st.busy = true;
+                st.message = None;
+                account_task!(self, ctx, async move { account::Msg::ForgotSent(account::forgot(email).await) });
+            }
+            account::Action::Reset(token) => {
+                st.busy = true;
+                st.message = None;
+                account_task!(self, ctx, async move { account::Msg::Signed(account::reset(token, password).await) });
+            }
+            account::Action::Provider(p) => {
+                // Off to Discord or Google; they send the browser back to
+                // the app, signed in.
+                #[cfg(target_arch = "wasm32")]
+                if let Some(w) = eframe::web_sys::window() {
+                    let _ = w.location().set_href(&format!("api/?a=oauth_start&p={p}"));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = p;
+            }
+            account::Action::Refresh => self.refresh_my_decks(ctx),
+            account::Action::Open { slug, local } => {
+                st.list_note = Some("Opening…".into());
+                account_task!(self, ctx, async move {
+                    let result = async {
+                        let deck = match local {
+                            Some(d) => d,
+                            None => account::get_deck(&slug).await?.ok_or("that deck isn't in your account any more")?,
+                        };
+                        let card = scryfall::card(&deck.commander_id)
+                            .await?
+                            .ok_or("its commander couldn't be found on Scryfall")?;
+                        Ok((deck, card))
+                    };
+                    account::Msg::Opened(result.await)
+                });
+            }
+            account::Action::Delete { slug, commander_name } => {
+                deck::Deck::delete_saved(&commander_name);
+                st.in_account.remove(&slug);
+                if st.signed_in() {
+                    account_task!(self, ctx, async move {
+                        account::Msg::Deleted(account::delete_deck(slug).await)
+                    });
+                } else {
+                    st.list_note = Some(format!("Deleted the deck for {commander_name}."));
+                }
+            }
+            account::Action::Public { slug, on } => {
+                account_task!(self, ctx, async move {
+                    let result = account::set_public(slug.clone(), on).await;
+                    account::Msg::PublicSet { slug, result }
+                });
+            }
+        }
+    }
+
+    /// Copies the browser's decks in, then lists the account's and checks
+    /// the open deck against it.
+    fn after_sign_in(&mut self, ctx: &egui::Context) {
+        let local = deck::Deck::all_saved();
+        account_task!(self, ctx, async move { account::Msg::Copied(account::copy_browser_decks(local).await) });
+    }
+
+    /// Handles the server's replies, and uploads the open deck a moment
+    /// after each save (so a burst of clicks is one upload).
+    fn account_update(&mut self, ctx: &egui::Context) {
+        for msg in std::mem::take(&mut self.account_inbox) {
+            self.account_reply(msg, ctx);
+        }
+        let Some(deck) = &self.deck else { return };
+        if !self.account.signed_in() || self.account.uploading {
+            return;
+        }
+        let slug = deck.slug();
+        let Some(&have) = self.account.in_account.get(&slug) else { return };
+        if deck.saved_at <= have {
+            return;
+        }
+        let now = deck::now_ms();
+        let due = (deck.saved_at + 1500).max(self.account.retry_at);
+        if now < due {
+            ctx.request_repaint_after(std::time::Duration::from_millis(due - now));
+            return;
+        }
+        self.account.uploading = true;
+        let (deck, saved_at) = (deck.clone(), deck.saved_at);
+        account_task!(self, ctx, async move {
+            let result = account::put_deck(&deck).await;
+            account::Msg::Uploaded { slug, saved_at, result }
+        });
+    }
+
+    fn account_reply(&mut self, msg: account::Msg, ctx: &egui::Context) {
+        let st = &mut self.account;
+        match msg {
+            account::Msg::Me(result) => {
+                let signed_in = result.as_ref().is_ok_and(|m| m.user.is_some());
+                st.me = Some(result);
+                if signed_in {
+                    self.after_sign_in(ctx);
+                }
+            }
+            account::Msg::Signed(Ok(user)) => {
+                st.busy = false;
+                st.password.clear();
+                st.password2.clear();
+                st.message = None;
+                st.mode = account::Mode::SignIn;
+                st.sign_in_open = false;
+                st.set_user(Some(user));
+                self.after_sign_in(ctx);
+            }
+            account::Msg::Signed(Err(e)) => {
+                st.busy = false;
+                st.message = Some((false, e));
+            }
+            account::Msg::SignedOut => {
+                st.set_user(None);
+                st.list_note = None;
+            }
+            account::Msg::ForgotSent(result) => {
+                st.busy = false;
+                st.message = Some(match result {
+                    Ok(()) => (
+                        true,
+                        "If there's an account for that email, a link to choose a new password is on its way \
+                         (it can take a few minutes; check the spam folder too)."
+                            .into(),
+                    ),
+                    Err(e) => (false, e),
+                });
+            }
+            account::Msg::List(result) => st.list = Some(result),
+            account::Msg::Copied(result) => {
+                match result {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        st.list_note =
+                            Some(format!("Copied {n} deck{} from this browser into your account.", if n == 1 { "" } else { "s" }))
+                    }
+                    Err(e) => st.list_note = Some(format!("Couldn't copy this browser's decks into your account: {e}")),
+                }
+                self.refresh_my_decks(ctx);
+                self.check_account_copy(ctx);
+            }
+            account::Msg::Uploaded { slug, saved_at, result } => {
+                st.uploading = false;
+                match result {
+                    Ok(true) => {
+                        st.in_account.insert(slug, saved_at);
+                        st.upload_error = None;
+                        if st.decks_open {
+                            self.refresh_my_decks(ctx);
+                        }
+                    }
+                    // The account had a newer copy: fetch it.
+                    Ok(false) => self.check_account_copy(ctx),
+                    Err(e) => {
+                        st.upload_error = Some(e);
+                        st.retry_at = deck::now_ms() + 30_000;
+                    }
+                }
+            }
+            account::Msg::Checked { slug, result } => match result {
+                Ok(server) => {
+                    let server_at = server.as_ref().map_or(0, |d| d.saved_at);
+                    st.in_account.insert(slug.clone(), server_at);
+                    let open = self.deck.as_ref().filter(|d| d.slug() == slug).map(|d| d.saved_at);
+                    if let (Some(server), Some(local_at)) = (server, open) {
+                        if server.saved_at > local_at && server.save_as_is().is_ok() {
+                            if let Some(cmd) = self.commander.clone() {
+                                self.choose_commander(cmd, ctx);
+                            }
+                        }
+                    }
+                }
+                Err(e) => st.upload_error = Some(e),
+            },
+            account::Msg::Opened(Ok((deck, card))) => {
+                let here = deck::Deck::load(&card.id, &card.name);
+                if deck.saved_at > here.saved_at {
+                    let _ = deck.save_as_is();
+                }
+                st.list_note = None;
+                if is_narrow(ctx) {
+                    st.decks_open = false;
+                }
+                self.choose_commander(card, ctx);
+                self.tab = Tab::Builder;
+            }
+            account::Msg::Opened(Err(e)) => st.list_note = Some(format!("Couldn't open it: {e}")),
+            account::Msg::PublicSet { slug, result } => match result {
+                Ok(id) => {
+                    if let Some(Ok(list)) = &mut st.list {
+                        if let Some(d) = list.iter_mut().find(|d| d.slug == slug) {
+                            d.public_id = id.clone();
+                        }
+                    }
+                    st.list_note = Some(match id {
+                        Some(id) => {
+                            ctx.copy_text(account::public_link(&id));
+                            "Public link made and copied: anyone with it sees this deck as you change it.".into()
+                        }
+                        None => "That deck is private again: its old link no longer works.".into(),
+                    });
+                }
+                Err(e) => st.list_note = Some(format!("Couldn't change the public link: {e}")),
+            },
+            account::Msg::Deleted(result) => {
+                st.list_note = Some(match result {
+                    Ok(()) => "Deleted.".into(),
+                    Err(e) => format!("Couldn't delete it from your account: {e}"),
+                });
+                self.refresh_my_decks(ctx);
+            }
+            account::Msg::PublicDeck(Ok((deck, owner, card))) => self.open_public(deck, owner, card, ctx),
+            account::Msg::PublicDeck(Err(e)) => {
+                self.shared = Shared::None;
+                self.import = ImportState::Editing(Some(format!("Couldn't open the public deck: {e}")));
+                self.import_open = true;
+            }
+        }
+    }
+
+    /// Opens a public deck as a copy of your own, like a share link: a
+    /// different deck you had for that commander is kept aside.
+    fn open_public(&mut self, mut deck: deck::Deck, owner: String, card: Card, ctx: &egui::Context) {
+        let saved = deck::Deck::load(&card.id, &card.name);
+        let kept_aside = !saved.cards.is_empty() && !saved.same_cards(&deck) && saved.save_backup().is_ok();
+        if let Err(e) = deck.save() {
+            self.shared = Shared::None;
+            self.import = ImportState::Editing(Some(format!("Couldn't save the public deck: {e}")));
+            self.import_open = true;
+            return;
+        }
+        self.shared = Shared::Opened { name: card.name.clone(), kept_aside, not_found: Vec::new(), owner: Some(owner) };
+        self.choose_commander(card, ctx);
+        self.tab = Tab::DeckView;
     }
 }
 

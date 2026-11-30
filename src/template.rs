@@ -637,7 +637,7 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
             for cat in Category::ALL {
                 let have = f.count(cat);
                 ui.label(cat.label()).on_hover_text(cat.explain());
-                ui.add(egui::DragValue::new(cat.target_mut(&mut targets)).range(0..=99));
+                crate::touch_keyboard::note(ui.add(egui::DragValue::new(cat.target_mut(&mut targets)).range(0..=99)));
                 let want = cat.target(&targets);
                 ui.label(format!("{have} / {want}"));
                 ui.horizontal(|ui| {

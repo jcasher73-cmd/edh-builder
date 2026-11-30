@@ -1,9 +1,13 @@
 # EDH Builder
 
-A deck-building tool for Magic: The Gathering Commander, in Rust + egui. It
-builds two ways from the same code: a desktop app, and a web app for the
-browser (on its way: being made for a Discord server and friends, with share
-links and phone support).
+A deck-building tool for Magic: The Gathering Commander, in Rust + egui, for
+the browser: **https://mtgjim.com/edh/**, made for a Discord server and
+friends, with accounts, share links and phone support.
+
+**Only the web app is developed now** (decided 2026-11-29). The code still
+builds as a desktop app, which `cargo test` needs, but desktop-only features
+(My inventory, the store price lists) are no longer worked on, and new
+features are built and checked in the browser only.
 
 ## Run it
 
@@ -35,6 +39,61 @@ What differs between the two (everything else is shared):
 - *Desktop only*: the **My inventory** tab (it uses your Mana Pool seller
   login, which must never be in a web page) and downloading the 68 MB store
   price lists (the web version will get boiled-down copies from its server).
+
+## Accounts and saved decks
+
+The **Sign in** button (top right) offers Discord, Google, or an email and
+password (with *Create an account* and *Forgot password?*, which emails a
+link to choose a new one). Signed out, decks stay in the browser as before.
+
+- Signing in copies the browser's decks into the account (unless the account
+  has a newer copy), and from then on each save goes to the browser at once
+  and to the account a moment later. Opening a deck picks up a newer copy
+  saved on another device; between two copies the later save wins.
+- **My decks** lists the account's decks (or, signed out, this browser's):
+  Open, Delete (click twice), and **Public link**: anyone with the link
+  (`…/edh/#pub=…`) opens the deck as it is now, so it follows your changes.
+  Opening one gives the viewer their own copy, like a share link; their own
+  deck for that commander is kept aside. Unticking makes the old link stop
+  working.
+
+### The server
+
+`api/index.php` (PHP 8.2, MySQL), published with the app into
+`mtgjim.com/edh/api/` by `.\publish-hostgator.ps1`, which then checks it
+answers. Its settings are in `~/edh-config.php` on HostGator: outside the
+website, readable only by the account, never uploaded or in git. It holds the
+database login (database and user `coppepub_edh`, made 2026-11-29 with a
+generated password nobody has seen) and the Discord and Google app keys.
+Tables are created on first use.
+
+- Passwords are stored as bcrypt hashes; sessions as an HttpOnly cookie for
+  the app's folder (only its SHA-256 is stored), 90 days.
+- Anything that changes data must be a POST with the header `X-EDH: 1`, which
+  another site's form can't send.
+- Limits: 10 sign-ins per email per 15 minutes, 10 new accounts per address
+  per hour, 3 reset emails per email per hour, 500 decks per account.
+- A Discord or Google sign-in whose verified email already has an account
+  joins that account.
+
+### Turning on Discord and Google sign-in
+
+Each needs an app registered once, by the site's owner. Until its two keys
+are in `~/edh-config.php`, its button just doesn't show.
+
+- **Discord**: discord.com/developers/applications -> New Application ->
+  OAuth2. Add the redirect `https://mtgjim.com/edh/api/?a=oauth_done&p=discord`.
+  Copy the *Client ID* and *Client Secret* (Reset Secret shows it once).
+- **Google**: console.cloud.google.com -> a new project -> APIs & Services ->
+  OAuth consent screen (External; app name EDH Builder; scopes email,
+  profile, openid; then Publish app) -> Credentials -> Create credentials ->
+  OAuth client ID -> Web application. Authorized redirect URI
+  `https://mtgjim.com/edh/api/?a=oauth_done&p=google`. Copy the client ID and
+  secret.
+
+Put them in `discord_id`, `discord_secret`, `google_id` and `google_secret`
+in `~/edh-config.php` (cPanel's File Manager can edit it; show hidden files
+isn't needed, it's in the home folder).
 
 ## What it does so far
 

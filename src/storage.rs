@@ -15,6 +15,17 @@ pub fn write(key: &str, data: &[u8]) -> Result<(), String> {
     imp::write(key, data)
 }
 
+pub fn remove(key: &str) {
+    imp::remove(key)
+}
+
+/// The keys directly inside a folder-like prefix ("decks/"), sorted.
+pub fn keys(prefix: &str) -> Vec<String> {
+    let mut k = imp::keys(prefix);
+    k.sort();
+    k
+}
+
 /// Where the desktop app keeps its files (`%APPDATA%\EDH Builder`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn app_dir() -> std::path::PathBuf {
@@ -43,6 +54,15 @@ mod imp {
         std::fs::write(&tmp, data).map_err(|e| format!("couldn't save {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("couldn't save {}: {e}", path.display()))
     }
+
+    pub fn remove(key: &str) {
+        let _ = std::fs::remove_file(path(key));
+    }
+
+    pub fn keys(prefix: &str) -> Vec<String> {
+        let Ok(dir) = std::fs::read_dir(path(prefix.trim_end_matches('/'))) else { return Vec::new() };
+        dir.filter_map(|e| e.ok()?.file_name().into_string().ok()).map(|n| format!("{prefix}{n}")).collect()
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -67,6 +87,22 @@ mod imp {
             .set_item(&full_key(key), text)
             .map_err(|_| "the browser's storage for this site is full or switched off".to_string())
     }
+
+    pub fn remove(key: &str) {
+        if let Some(s) = local_storage() {
+            let _ = s.remove_item(&full_key(key));
+        }
+    }
+
+    pub fn keys(prefix: &str) -> Vec<String> {
+        let Some(s) = local_storage() else { return Vec::new() };
+        let full = full_key(prefix);
+        let n = s.length().unwrap_or(0);
+        (0..n)
+            .filter_map(|i| s.key(i).ok()?)
+            .filter_map(|k| k.strip_prefix(&full).filter(|rest| !rest.contains('/')).map(|rest| format!("{prefix}{rest}")))
+            .collect()
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -85,6 +121,9 @@ mod tests {
         let key = "selftest-storage/round-trip.json";
         super::write(key, br#"{"ok":true}"#).unwrap();
         assert_eq!(super::read(key).as_deref(), Some(&br#"{"ok":true}"#[..]));
+        assert_eq!(super::keys("selftest-storage/"), ["selftest-storage/round-trip.json"]);
+        super::remove(key);
+        assert!(super::read(key).is_none());
         let dir = super::app_dir().join("selftest-storage");
         assert!(!dir.join("round-trip.tmp").exists(), "temporary file renamed away");
         std::fs::remove_dir_all(dir).unwrap();

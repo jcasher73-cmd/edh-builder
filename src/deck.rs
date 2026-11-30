@@ -155,6 +155,22 @@ pub struct Deck {
     /// This deck's template targets. `None` = the Command Zone's numbers.
     #[serde(default)]
     pub template: Option<crate::template::Targets>,
+    /// When it was last saved (ms since 1970), so between this browser and
+    /// the account the newer copy wins. 0: saved before this existed.
+    #[serde(default)]
+    pub saved_at: u64,
+}
+
+/// Now, in ms since 1970.
+pub fn now_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
 }
 
 fn yes() -> bool {
@@ -340,9 +356,36 @@ impl Deck {
             .unwrap_or_else(|| Deck::new(commander_id, commander_name))
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    /// Saves it in this browser, stamped with the time.
+    pub fn save(&mut self) -> Result<(), String> {
+        self.saved_at = now_ms();
+        self.save_as_is()
+    }
+
+    /// Saves it without changing `saved_at`: a copy from the account,
+    /// which keeps the time it was really saved.
+    pub fn save_as_is(&self) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         crate::storage::write(&key_for(&self.commander_name), &json)
+    }
+
+    /// Its name in the account and in this browser: the commander's slug.
+    pub fn slug(&self) -> String {
+        crate::edhrec::slug(&self.commander_name)
+    }
+
+    /// Every deck saved in this browser (share-link backups aside).
+    pub fn all_saved() -> Vec<Deck> {
+        crate::storage::keys("decks/")
+            .iter()
+            .filter(|k| k.ends_with(".json") && !k.ends_with(".before-share.json"))
+            .filter_map(|k| serde_json::from_slice::<Deck>(&crate::storage::read(k)?).ok())
+            .collect()
+    }
+
+    /// Removes this commander's deck from this browser.
+    pub fn delete_saved(commander_name: &str) {
+        crate::storage::remove(&key_for(commander_name));
     }
 
     /// Kept aside when a share link replaces this deck, so it can be put

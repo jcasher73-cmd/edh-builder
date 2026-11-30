@@ -159,6 +159,58 @@ pub async fn post_json<T: DeserializeOwned>(url: &str, body: &serde_json::Value)
     }
 }
 
+/// A request to EDH Builder's own server (`api/`, beside the app). In the
+/// browser it goes to the same site, so the sign-in cookie goes with it.
+/// `body`: POST it as JSON (with the `X-EDH` header the server requires on
+/// anything that changes something); `None`: GET. A non-2xx reply is an
+/// error carrying the server's own explanation.
+pub async fn api(query: &str, body: Option<&serde_json::Value>) -> Result<serde_json::Value, String> {
+    #[cfg(target_arch = "wasm32")]
+    let url = format!("api/?{query}");
+    #[cfg(not(target_arch = "wasm32"))]
+    let url = format!("https://mtgjim.com/edh/api/?{query}");
+    let (status, bytes) = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let req = agent().request(if body.is_some() { "POST" } else { "GET" }, &url).set("Accept", "application/json");
+            let result = match body {
+                Some(b) => req.set("X-EDH", "1").send_json(b),
+                None => req.call(),
+            };
+            let resp = match result {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => return Err(e.to_string()),
+            };
+            let status = resp.status();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes).map_err(|e| e.to_string())?;
+            (status, bytes)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut req = match body {
+                Some(b) => {
+                    let mut r = ehttp::Request::post(&url, serde_json::to_vec(b).map_err(|e| e.to_string())?);
+                    r.headers.insert("Content-Type", "application/json");
+                    r.headers.insert("X-EDH", "1");
+                    r
+                }
+                None => ehttp::Request::get(&url),
+            };
+            req.headers.insert("Accept", "application/json");
+            let resp = ehttp::fetch_async(req).await.map_err(|e| format!("couldn't reach the server: {e}"))?;
+            (resp.status, resp.bytes)
+        }
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| format!("the server gave an unexpected reply (HTTP {status})"))?;
+    if !(200..300).contains(&status) {
+        let msg = value.get("error").and_then(|e| e.as_str()).unwrap_or("the server refused");
+        return Err(msg.to_string());
+    }
+    Ok(value)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::*;
 

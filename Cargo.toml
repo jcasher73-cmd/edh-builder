@@ -33,4 +33,4 @@ wasm-bindgen-futures = "0.4"
 gloo-timers = { version = "0.3", features = ["futures"] }
 # Share window's "Save file": hands the browser a file to download.
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "Url", "Document", "Element", "History", "HtmlAnchorElement", "HtmlElement", "Location", "Window"] }
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "Url", "Document", "Element", "History", "HtmlAnchorElement", "HtmlElement", "Location", "Window", "AddEventListenerOptions", "DomRect", "EventTarget", "Touch", "TouchEvent", "TouchList"] }

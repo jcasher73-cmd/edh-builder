@@ -1,0 +1,8 @@
+# EDH Builder's server (api/index.php). Never cached: every reply is about
+# the signed-in user or a deck as it is now.
+DirectoryIndex index.php
+Options -Indexes
+<IfModule mod_headers.c>
+  Header set Cache-Control "no-store"
+  Header set X-Content-Type-Options "nosniff"
+</IfModule>
