@@ -181,7 +181,8 @@ The choice is remembered. All meaningful colours live in `theme.rs`.
      fewer than three colours.
    - *Shock lands* whose two colours both fit, with an "Add all" box. Not
      shown for a mono-colour or colourless commander.
-   - The same, each with a line on when it enters untapped, for *Battlebond
+   - The same, each with a line on when it enters untapped, for *Original
+     dual lands* (their Revised printings, the cheapest on paper), *Battlebond
      lands*, *Fast lands*, *Slow lands*, *Check lands*, *Battle lands (tango
      lands)* and *Verge lands*.
    - *Fetch lands* that find at least one of the commander's colours, with an

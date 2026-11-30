@@ -5,8 +5,9 @@
 //!   is left out entirely for a commander with fewer than three colours.
 //! - Shock lands: offered when both colours fit the commander. Left out
 //!   entirely for a mono-colour or colourless commander.
-//! - The other two-colour cycles, by the same rule: Battlebond (bond) lands,
-//!   fast lands, slow lands, check lands, battle (tango) lands and Verges.
+//! - The other two-colour cycles, by the same rule: the original dual lands
+//!   (as their Revised printings), Battlebond (bond) lands, fast lands, slow
+//!   lands, check lands, battle (tango) lands and Verges.
 //! - Fetch lands: offered when either colour they fetch is one of the
 //!   commander's, so mono-green gets all four that find a Forest. (A fetch
 //!   land has no colour identity of its own, so it is legal in any deck;
@@ -22,8 +23,9 @@
 //! Each box shows whether that land is in the deck; ticking adds it, unticking
 //! removes it. Each card's price is beside it. The fixed lists are looked up on Scryfall in one request the
 //! first time the window opens, for their pictures, types and colours.
-//! All 90 names checked against Scryfall on 2026-11-29 (the cycles with
-//! Scryfall's `is:bondland`, `is:fastland`, ... and the Verges by name).
+//! All 100 names checked against Scryfall on 2026-11-29 (the cycles with
+//! Scryfall's `is:dual`, `is:bondland`, `is:fastland`, ... and the Verges by
+//! name).
 
 use crate::deck::{self, Deck};
 use crate::edhrec::{CardList, CardView};
@@ -60,7 +62,13 @@ pub const SHOCKS: [&str; 10] = [
 
 /// The other two-colour land cycles, each shown like the shock lands: (section
 /// title, what one is called, when it enters untapped, the ten lands).
-pub const DUALS: [(&str, &str, &str, [&str; 10]); 6] = [
+pub const DUALS: [(&str, &str, &str, [&str; 10]); 7] = [
+    (
+        "Original dual lands",
+        "original dual land",
+        "Two basic land types, always untapped, no drawback (Revised prices shown).",
+        ORIGINAL_DUALS,
+    ),
     (
         "Battlebond lands",
         "Battlebond land",
@@ -165,6 +173,23 @@ pub const DUALS: [(&str, &str, &str, [&str; 10]); 6] = [
     ),
 ];
 
+/// Alpha's ten, never reprinted on paper since Revised. Looked up as the
+/// Revised printing: by name alone Scryfall gives the MTGO-only Vintage
+/// Masters one, which has no paper price (Revised is also the cheapest
+/// paper printing: Tundra $719 against Unlimited's $1,201 on 2026-11-29).
+pub const ORIGINAL_DUALS: [&str; 10] = [
+    "Tundra",
+    "Underground Sea",
+    "Badlands",
+    "Taiga",
+    "Savannah",
+    "Scrubland",
+    "Volcanic Island",
+    "Bayou",
+    "Plateau",
+    "Tropical Island",
+];
+
 /// Each fetch land with the two colours of the basic land types it finds.
 pub const FETCHES: [(&str, [&str; 2]); 10] = [
     ("Flooded Strand", ["W", "U"]),
@@ -217,7 +242,7 @@ pub enum Edit {
     AutoBasics(bool),
 }
 
-/// All 90 fixed lands from Scryfall, 75 per request (its limit): two requests.
+/// All 100 fixed lands from Scryfall, 75 per request (its limit): two requests.
 pub async fn load() -> Result<Vec<Card>, String> {
     let identifiers: Vec<serde_json::Value> = TRIOMES
         .iter()
@@ -225,7 +250,13 @@ pub async fn load() -> Result<Vec<Card>, String> {
         .chain(DUALS.iter().flat_map(|d| d.3.iter()))
         .copied()
         .chain(FETCHES.iter().map(|(name, _)| *name))
-        .map(|name| serde_json::json!({ "name": name }))
+        .map(|name| {
+            if ORIGINAL_DUALS.contains(&name) {
+                serde_json::json!({ "name": name, "set": "3ed" })
+            } else {
+                serde_json::json!({ "name": name })
+            }
+        })
         .collect();
     let mut cards = Vec::new();
     for chunk in identifiers.chunks(75) {
@@ -634,13 +665,19 @@ mod tests {
     #[ignore]
     fn live_lands_all_found() {
         let cards = scryfall::block(load()).unwrap();
-        assert_eq!(cards.len(), 90, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
+        assert_eq!(cards.len(), 100, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
         let atraxa = id("WUBG");
         let n = |names: &[&str]| pick(&cards, names, |c| fits(&c.color_identity, &atraxa)).len();
         assert_eq!(n(&TRIOMES), 4, "Atraxa: Indatha, Zagoth, Spara's HQ, Raffine's Tower");
         assert_eq!(n(&SHOCKS), 6, "Atraxa: every pair of W, U, B, G");
         for (title, _, _, names) in &DUALS {
             assert_eq!(n(names), 6, "{title}: one per pair of W, U, B, G");
+        }
+        // The duals are the paper Revised printings, priced.
+        for name in ORIGINAL_DUALS {
+            let c = cards.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(c.set, "3ed", "{name}");
+            assert!(c.prices.for_finish("nonfoil").is_some(), "{name} has no price");
         }
     }
 
