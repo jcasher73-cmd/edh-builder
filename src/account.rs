@@ -76,6 +76,17 @@ fn field<T: DeserializeOwned>(mut v: serde_json::Value, name: &str) -> Result<T,
     serde_json::from_value(v[name].take()).map_err(|e| format!("the server's reply didn't make sense: {e}"))
 }
 
+/// The site's totals: registered users and decks saved in accounts.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Counts {
+    pub users: u64,
+    pub decks: u64,
+}
+
+pub async fn counts() -> Result<Counts, String> {
+    serde_json::from_value(net::api("a=stats", None).await?).map_err(|e| e.to_string())
+}
+
 pub async fn me() -> Result<Me, String> {
     serde_json::from_value(net::api("a=me", None).await?).map_err(|e| e.to_string())
 }
@@ -202,6 +213,7 @@ pub enum Msg {
     Inbox(Result<Vec<FeedbackItem>, String>),
     /// An inbox item was marked or deleted (then the list is reloaded).
     InboxChanged(Result<(), String>),
+    Counts(Result<Counts, String>),
 }
 
 #[derive(PartialEq)]
@@ -252,6 +264,12 @@ pub struct State {
     pub inbox_show_done: bool,
     /// Open the inbox once signed in (the page was opened with #feedback).
     pub inbox_wanted: bool,
+
+    /// The site's totals for the menu bar; `None` until the first reply.
+    pub counts: Option<Counts>,
+    /// Ask again for the totals at this time (ms since 1970); 0 = now.
+    pub counts_due: u64,
+    pub counts_busy: bool,
 }
 
 impl State {
@@ -284,6 +302,9 @@ impl State {
             inbox: None,
             inbox_show_done: false,
             inbox_wanted: false,
+            counts: None,
+            counts_due: 0,
+            counts_busy: false,
         }
     }
 

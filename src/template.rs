@@ -582,6 +582,8 @@ pub enum Edit {
     AddMany(Vec<Pick>, u32),
     OpenManaBase,
     RetrySuggestions,
+    /// The guide's "Complete automatically" scrolled to Complete deck.
+    ShownComplete,
 }
 
 /// What the window needs for suggestions: the tag searches, how this
@@ -597,6 +599,10 @@ pub struct SuggestInput<'a> {
     pub money: Option<Money<'a>>,
     /// What the plan candidates really do: `Loading` until looked up.
     pub roles: RolesState<'a>,
+    /// The guide asked for Complete deck: scroll to it (once).
+    pub show_complete: bool,
+    /// The guide is on its last step: make Complete deck stand out.
+    pub highlight_complete: bool,
 }
 
 pub enum RolesState<'a> {
@@ -757,7 +763,8 @@ fn suggestions(
     };
     if let (Some(tagged), Some(roles)) = (tagged, roles) {
         let budget_on = sugg.budget_note.is_some();
-        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, roles, sugg.keep, sugg.money, budget_on, edits);
+        let guide = (sugg.show_complete, sugg.highlight_complete);
+        complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, roles, sugg.keep, sugg.money, budget_on, guide, edits);
     }
     let roles = roles.unwrap_or(&no_roles);
     let mut plan_pool = Some(sugg.plan_pool);
@@ -816,6 +823,7 @@ fn complete_button(
     keep: Keep,
     money: Option<Money>,
     budget_on: bool,
+    (scroll, highlight): (bool, bool),
     edits: &mut Vec<Edit>,
 ) {
     let budgeted = money.as_ref().map(|m| m.left);
@@ -826,7 +834,15 @@ fn complete_button(
         ui.horizontal(|ui| {
             // Until every card's categories are known, it would double up.
             let ready = f.unknown == 0 && n > 0;
-            let button = ui.add_enabled(ready, egui::Button::new(format!("Complete deck (adds {n})")));
+            let mut text = RichText::new(format!("Complete deck (adds {n})"));
+            if highlight {
+                text = text.strong().color(crate::theme::good());
+            }
+            let button = ui.add_enabled(ready, egui::Button::new(text));
+            if scroll && ready {
+                button.scroll_to_me(Some(egui::Align::Center));
+                edits.push(Edit::ShownComplete);
+            }
             let button = if f.unknown > 0 {
                 button.on_disabled_hover_text("Wait until every card is sorted into categories.")
             } else {

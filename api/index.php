@@ -765,6 +765,15 @@ function feedback_count(): int
     return (int)db()->query('SELECT COUNT(*) FROM feedback WHERE done = 0')->fetchColumn();
 }
 
+/// The site's totals, for the counters in the menu bar: registered users
+/// and decks saved in accounts. Anyone may ask.
+function stats(): never
+{
+    $users = (int)db()->query('SELECT COUNT(*) FROM users')->fetchColumn();
+    $decks = (int)db()->query('SELECT COUNT(*) FROM decks')->fetchColumn();
+    reply(['users' => $users, 'decks' => $decks]);
+}
+
 // ---------------------------------------------------------------- routing
 
 $action = (string)($_GET['a'] ?? '');
@@ -816,6 +825,8 @@ try {
             feedback_list();
         case 'feedback_set':
             feedback_set();
+        case 'stats':
+            stats();
         default:
             fail('Unknown action.', 404);
     }

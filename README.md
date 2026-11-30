@@ -126,7 +126,23 @@ three lines.
 orange for problems instead of green and red, and colour-blind-safe pips).
 The choice is remembered. All meaningful colours live in `theme.rs`.
 
-1. **Find a commander.** Nothing is listed until you choose: colour identity
+Next to the logo, the site's totals: **registered users** and **decks saved
+in accounts** (the public `api/?a=stats`; asked at start, after a sign-up,
+save or delete, and every 2 minutes).
+
+**The guided view** (`guide.rs`, added 2026-11-29): under the menu bar in
+the Deck builder, four steps, *1 Pick a commander › 2 Fix the mana base ›
+3 Template suggestions › 4 Complete the deck*, and a line saying what to do
+on the current one, with a button that does it. Clicking a step opens what
+it's about (the commander panel, Mana base, the Template; step 4 *Complete
+automatically* opens the Template scrolled to a highlighted **Complete
+deck**, and adding cards by hand is the **+** under *Cards that work with
+it*). Picking a commander moves to step 2 (step 4 if its deck is already
+full); closing the Mana base window on step 2, or the Template on step 3,
+moves on. Done steps get a ✓. The steps guide rather than gate: the menu
+bar's tools still work at any time.
+
+1. **Pick a commander.** Nothing is listed until you choose: colour identity
    (exactly, or within), a **Theme**, and/or a name or any Scryfall search
    syntax (e.g. `o:tokens`, `t:dragon`), then press **Find commanders**
    (or Enter in the text box). It lists cards that may legally lead a

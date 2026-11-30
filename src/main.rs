@@ -11,6 +11,7 @@ mod deck;
 mod deckimage;
 mod deckview;
 mod edhrec;
+mod guide;
 mod importer;
 #[cfg(not(target_arch = "wasm32"))]
 mod inventory_ui;
@@ -296,6 +297,8 @@ struct App {
     account: account::State,
     /// Account replies, handled where the egui context is to hand.
     account_inbox: Vec<account::Msg>,
+    /// The guided view's step bar.
+    guide: guide::Guide,
 }
 
 enum StoreList {
@@ -364,6 +367,7 @@ impl App {
             store_lists: std::collections::HashMap::new(),
             account: account::State::new(),
             account_inbox: Vec::new(),
+            guide: guide::Guide::new(),
         };
         theme::apply(ctx, theme::saved());
         touch_keyboard::install();
@@ -678,6 +682,10 @@ impl App {
             self.look_up_details(&card.id, card_id, card_name, &ctx);
         }
         self.look_up_roles(&card.id, no_roles, &ctx);
+        // The same commander again (its account copy came in): the guide stays put.
+        if self.commander.as_ref().map(|c| &c.id) != Some(&card.id) {
+            self.guide_new_commander();
+        }
         if need_commander_salt {
             let (commander_id, n, tx, ctx) = (card.id.clone(), card.name.clone(), self.tx.clone(), ctx.clone());
             net::spawn(async move {
@@ -1314,6 +1322,8 @@ impl App {
                     budget_note,
                     money,
                     roles,
+                    show_complete: self.guide.show_complete,
+                    highlight_complete: self.guide.step == guide::Step::Complete,
                 };
                 edits = template::show(ui, deck, sugg);
             });
@@ -1331,6 +1341,7 @@ impl App {
                 template::Edit::AddMany(picks, basics) => self.add_many_to_deck(picks, basics, ctx),
                 template::Edit::OpenManaBase => self.open_mana_base(ctx),
                 template::Edit::RetrySuggestions => self.load_template_suggestions(ctx),
+                template::Edit::ShownComplete => self.guide.show_complete = false,
             }
         }
     }
@@ -1574,7 +1585,7 @@ impl App {
     }
 
     fn commander_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("1. Find a commander");
+        ui.heading("1. Pick a commander");
         ui.add_space(4.0);
 
         let resp = touch_keyboard::note(ui.add(
@@ -1722,7 +1733,8 @@ impl App {
         }
 
         ui.separator();
-        ui.heading("2. Cards that work with it");
+        ui.heading("Cards that work with it");
+        ui.label(RichText::new("Step 4 by hand: click + to add a card to the deck.").weak());
 
         let before = self.budget;
         ui.horizontal_wrapped(|ui| {
@@ -1925,7 +1937,7 @@ impl App {
         } else {
             ui.visuals().text_color()
         };
-        ui.heading("3. Your deck");
+        ui.heading("Your deck");
         ui.colored_label(colour, RichText::new(format!("{count} / {} cards", deck::DECK_SIZE)).strong());
         if count > deck::DECK_SIZE {
             ui.colored_label(theme::error(), format!("{} too many", count - deck::DECK_SIZE));
@@ -2121,6 +2133,7 @@ impl eframe::App for App {
             self.deck_windows(ctx);
             return;
         }
+        self.guide_bar(ctx);
         if is_narrow(ctx) {
             self.narrow_builder(ctx);
         } else {
@@ -2137,6 +2150,7 @@ impl eframe::App for App {
             egui::CentralPanel::default().show(ctx, |ui| self.main_panel(ui));
         }
         self.deck_windows(ctx);
+        self.guide_after_windows();
     }
 }
 
@@ -2290,6 +2304,7 @@ impl App {
         // laid out right to left), last on a phone (left to right).
         if !narrow {
             logo(ui, LOGO_HEIGHT);
+            self.site_counts(ui);
         }
         theme::menu(ui);
         let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
@@ -2309,8 +2324,25 @@ impl App {
             }
         }
         if narrow {
+            self.site_counts(ui);
             logo(ui, 36.0);
         }
+    }
+
+    /// Registered users and decks saved in accounts, beside the logo.
+    fn site_counts(&self, ui: &mut egui::Ui) {
+        let Some(c) = self.account.counts else { return };
+        let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let text = if is_narrow(ui.ctx()) {
+            format!("\u{1f464} {}  \u{1f5c2} {}", c.users, c.decks)
+        } else {
+            format!("\u{1f464} {}  \u{1f5c2} {}", plural(c.users, "user", "users"), plural(c.decks, "deck", "decks"))
+        };
+        ui.label(RichText::new(text).weak()).on_hover_text(format!(
+            "{} registered, {} saved in accounts",
+            plural(c.users, "user", "users"),
+            plural(c.decks, "deck", "decks")
+        ));
     }
 
     /// The deck's windows (Mana base, Version, Stats, Template, Share): on
@@ -2581,6 +2613,16 @@ impl App {
         for msg in std::mem::take(&mut self.account_inbox) {
             self.account_reply(msg, ctx);
         }
+        // The menu bar's totals: at start, after a change, else every 2 minutes.
+        let now = deck::now_ms();
+        if !self.account.counts_busy {
+            if now >= self.account.counts_due {
+                self.account.counts_busy = true;
+                account_task!(self, ctx, async { account::Msg::Counts(account::counts().await) });
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(self.account.counts_due - now));
+            }
+        }
         let Some(deck) = &self.deck else { return };
         if !self.account.signed_in() || self.account.uploading {
             return;
@@ -2623,6 +2665,7 @@ impl App {
                 st.mode = account::Mode::SignIn;
                 st.sign_in_open = false;
                 st.set_user(Some(user));
+                st.counts_due = 0;
                 self.after_sign_in(ctx);
                 self.open_wanted_inbox(ctx);
             }
@@ -2648,6 +2691,7 @@ impl App {
             }
             account::Msg::List(result) => st.list = Some(result),
             account::Msg::Copied(result) => {
+                st.counts_due = 0;
                 match result {
                     Ok(0) => {}
                     Ok(n) => {
@@ -2665,6 +2709,7 @@ impl App {
                     Ok(true) => {
                         st.in_account.insert(slug, saved_at);
                         st.upload_error = None;
+                        st.counts_due = 0;
                         if st.decks_open {
                             self.refresh_my_decks(ctx);
                         }
@@ -2722,7 +2767,15 @@ impl App {
                 }
                 Err(e) => st.list_note = Some(format!("Couldn't change the public link: {e}")),
             },
+            account::Msg::Counts(result) => {
+                st.counts_busy = false;
+                if let Ok(c) = result {
+                    st.counts = Some(c);
+                }
+                st.counts_due = deck::now_ms() + 120_000;
+            }
             account::Msg::Deleted(result) => {
+                st.counts_due = 0;
                 st.list_note = Some(match result {
                     Ok(()) => "Deleted.".into(),
                     Err(e) => format!("Couldn't delete it from your account: {e}"),
