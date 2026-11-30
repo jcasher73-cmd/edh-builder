@@ -11,6 +11,11 @@
 // change anything must carry the header "X-EDH: 1", which a form or link on
 // another site can't add, so another site can't act as a signed-in user.
 //
+// Suggestions and issue reports are saved in the database first, then
+// emailed to the site's owner (`admin_email` in the settings), so a lost
+// email loses nothing. The owner, signed in with that email, reads them all
+// in the app's Feedback inbox.
+//
 // Decks are stored as the app's own JSON, one per commander per user (the
 // same as the browser keeps them), with the time the app saved it, so the
 // newer copy wins. A deck can get a public id: anyone with the link sees its
@@ -95,6 +100,18 @@ function make_tables(PDO $db): void
         token_hash CHAR(64) PRIMARY KEY,
         user_id INT NOT NULL,
         expires_at DATETIME NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $db->exec("CREATE TABLE IF NOT EXISTS feedback (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        kind VARCHAR(16) NOT NULL,
+        message TEXT NOT NULL,
+        contact VARCHAR(190) NULL,
+        user_id INT NULL,
+        user_name VARCHAR(64) NULL,
+        context VARCHAR(500) NULL,
+        created_at DATETIME NOT NULL,
+        done TINYINT NOT NULL DEFAULT 0,
+        emailed TINYINT NOT NULL DEFAULT 0
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     $db->exec("CREATE TABLE IF NOT EXISTS attempts (
         kind VARCHAR(16) NOT NULL,
@@ -228,7 +245,7 @@ function user_reply(array $u): array
     if ($u['password_hash'] !== null) {
         $via[] = 'email';
     }
-    return ['name' => $u['name'], 'email' => $u['email'], 'via' => $via];
+    return ['name' => $u['name'], 'email' => $u['email'], 'via' => $via, 'admin' => is_admin($u)];
 }
 
 function providers(): array
@@ -322,6 +339,22 @@ function logout(): void
     reply(['ok' => true]);
 }
 
+/// Sends a plain-text email from `mail_from`. Sent AS that address too (the
+/// envelope sender, -f), not as the hosting account: then mtgjim.com's SPF
+/// record and DKIM signature both match the From line, which Yahoo and
+/// Gmail check. Whether the mail system took it.
+function send_mail(string $to, string $subject, string $body, string $reply_to = ''): bool
+{
+    $from = cfg('mail_from');
+    $headers = "From: $from\r\nContent-Type: text/plain; charset=utf-8";
+    if ($reply_to !== '' && valid_email($reply_to)) {
+        $headers .= "\r\nReply-To: $reply_to";
+    }
+    preg_match('/<([^>]+)>/', $from, $m);
+    $sender = $m[1] ?? $from;
+    return mail($to, $subject, $body, $headers, '-f' . $sender);
+}
+
 /// Emails a link to choose a new password. Says the same whether or not
 /// the address has an account, so it can't be used to find out who does.
 function forgot(): void
@@ -340,14 +373,7 @@ function forgot(): void
         $body = "Someone (hopefully you) asked to set a new password for EDH Builder.\r\n\r\n"
             . "Choose a new password here (the link works for one hour):\r\n$link\r\n\r\n"
             . "If it wasn't you, ignore this email; your password hasn't changed.\r\n";
-        $from = cfg('mail_from');
-        $headers = "From: $from\r\nContent-Type: text/plain; charset=utf-8";
-        // Sent AS that address too (the envelope sender, -f), not as the
-        // hosting account: then mtgjim.com's SPF record and DKIM signature
-        // both match the From line, which Yahoo and Gmail check.
-        preg_match('/<([^>]+)>/', $from, $m);
-        $sender = $m[1] ?? $from;
-        mail($email, 'EDH Builder: choose a new password', $body, $headers, '-f' . $sender);
+        send_mail($email, 'EDH Builder: choose a new password', $body);
     }
     reply(['ok' => true]);
 }
@@ -641,10 +667,108 @@ function public_deck(): void
     reply(['deck' => json_decode($d['data']), 'saved_at' => (int)$d['saved_at'], 'owner' => $d['name']]);
 }
 
+// ---------------------------------------------------------------- feedback
+
+/// The site's owner: the account with `admin_email`. Email accounts can't
+/// be made for an address that already has one, and Discord/Google only
+/// join an account by a verified email, so this can't be borrowed.
+function is_admin(array $u): bool
+{
+    $admin = strtolower(cfg('admin_email'));
+    return $admin !== '' && strtolower((string)$u['email']) === $admin;
+}
+
+function require_admin(): array
+{
+    $u = require_user();
+    if (!is_admin($u)) {
+        fail('Only the site\'s owner can see this.', 403);
+    }
+    return $u;
+}
+
+/// A suggestion or issue: saved, then emailed to the owner.
+function feedback_send(): void
+{
+    $in = input();
+    $kind = str_in($in, 'kind') === 'issue' ? 'issue' : 'suggestion';
+    $message = str_in($in, 'message');
+    $contact = strtolower(str_in($in, 'contact'));
+    $context = mb_substr(str_in($in, 'context'), 0, 500);
+    limit('feedback', client_ip(), 10, 60);
+    if (mb_strlen($message) < 3) {
+        fail('Write a little more first.');
+    }
+    if (mb_strlen($message) > 5000) {
+        fail('That\'s over 5,000 characters; please shorten it.');
+    }
+    if ($contact !== '' && !valid_email($contact)) {
+        fail('That email address doesn\'t look right (or leave it empty).');
+    }
+    $u = current_user();
+    if ($contact === '' && $u && $u['email']) {
+        $contact = (string)$u['email'];
+    }
+    $db = db();
+    $db->prepare('INSERT INTO feedback (kind, message, contact, user_id, user_name, context, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        ->execute([$kind, $message, $contact !== '' ? $contact : null, $u ? $u['id'] : null, $u ? $u['name'] : null, $context, now()]);
+    $id = (int)$db->lastInsertId();
+    $admin = cfg('admin_email');
+    if ($admin !== '') {
+        $who = ($u ? $u['name'] . ' (signed in)' : 'someone not signed in') . ($contact !== '' ? ", reply to $contact" : ', no reply address');
+        $title = ($kind === 'issue' ? 'Issue' : 'Suggestion') . ' #' . $id;
+        $first = mb_substr(preg_replace('/\s+/', ' ', $message), 0, 60);
+        $body = "$title from $who\r\n" . ($context !== '' ? "While: $context\r\n" : '') . "\r\n$message\r\n\r\n"
+            . "All feedback: " . cfg('site') . "#feedback (sign in as $admin)\r\n";
+        if (send_mail($admin, "EDH Builder $title: $first", $body, $contact)) {
+            $db->prepare('UPDATE feedback SET emailed = 1 WHERE id = ?')->execute([$id]);
+        }
+    }
+    reply(['ok' => true, 'id' => $id]);
+}
+
+function feedback_list(): void
+{
+    require_admin();
+    $rows = db()->query('SELECT * FROM feedback ORDER BY done, id DESC LIMIT 500')->fetchAll();
+    $items = array_map(fn($f) => [
+        'id' => (int)$f['id'],
+        'kind' => $f['kind'],
+        'message' => $f['message'],
+        'contact' => $f['contact'],
+        'user_name' => $f['user_name'],
+        'context' => $f['context'],
+        'created_at' => $f['created_at'] . ' UTC',
+        'done' => (bool)$f['done'],
+        'emailed' => (bool)$f['emailed'],
+    ], $rows);
+    reply(['items' => $items]);
+}
+
+/// Marks one done or not done, or deletes it.
+function feedback_set(): void
+{
+    require_admin();
+    $in = input();
+    $id = isset($in['id']) && is_int($in['id']) ? $in['id'] : 0;
+    if (!empty($in['delete'])) {
+        db()->prepare('DELETE FROM feedback WHERE id = ?')->execute([$id]);
+    } else {
+        db()->prepare('UPDATE feedback SET done = ? WHERE id = ?')->execute([empty($in['done']) ? 0 : 1, $id]);
+    }
+    reply(['ok' => true]);
+}
+
+/// How many are waiting, for the owner's menu.
+function feedback_count(): int
+{
+    return (int)db()->query('SELECT COUNT(*) FROM feedback WHERE done = 0')->fetchColumn();
+}
+
 // ---------------------------------------------------------------- routing
 
 $action = (string)($_GET['a'] ?? '');
-$changes = ['signup', 'login', 'logout', 'forgot', 'reset', 'deck_put', 'deck_delete', 'deck_public'];
+$changes = ['signup', 'login', 'logout', 'forgot', 'reset', 'deck_put', 'deck_delete', 'deck_public', 'feedback', 'feedback_set'];
 if (in_array($action, $changes, true)) {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST' || ($_SERVER['HTTP_X_EDH'] ?? '') !== '1') {
         fail('Bad request.', 400);
@@ -655,7 +779,11 @@ try {
     switch ($action) {
         case 'me':
             $u = current_user();
-            reply(['user' => $u ? user_reply($u) : null, 'providers' => providers()]);
+            $me = ['user' => $u ? user_reply($u) : null, 'providers' => providers()];
+            if ($u && is_admin($u)) {
+                $me['feedback_waiting'] = feedback_count();
+            }
+            reply($me);
         case 'signup':
             signup();
         case 'login':
@@ -682,6 +810,12 @@ try {
             deck_public();
         case 'public':
             public_deck();
+        case 'feedback':
+            feedback_send();
+        case 'feedback_list':
+            feedback_list();
+        case 'feedback_set':
+            feedback_set();
         default:
             fail('Unknown action.', 404);
     }

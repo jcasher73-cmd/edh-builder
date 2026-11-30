@@ -57,6 +57,20 @@ link to choose a new one). Signed out, decks stay in the browser as before.
   deck for that commander is kept aside. Unticking makes the old link stop
   working.
 
+### Suggestions / issues
+
+A **Suggestions / issues** button in the menu bar (*Feedback* on phones)
+lets anyone, signed in or not, send a suggestion or report a problem, with
+an optional reply address (a signed-in user's is filled in). The app adds
+where they were (tab, commander, card count). Each one is saved in the
+database first, then emailed to `admin_email` from the server's settings,
+with Reply-To set to the sender's address. Limit: 10 per hour per address.
+
+Signed in as `admin_email`, your account menu shows **Feedback inbox (N
+new)**: everything sent, newest first, with *Mark done*, *Reopen*, *Copy
+email* and *Delete*, and a note on any whose email didn't go out. The
+emails link to `…/edh/#feedback`, which opens the inbox (after signing in).
+
 ### The server
 
 `api/index.php` (PHP 8.2, MySQL), published with the app into

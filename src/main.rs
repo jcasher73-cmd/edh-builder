@@ -184,7 +184,7 @@ enum ImportState {
 fn take_share_link() -> Option<String> {
     let window = eframe::web_sys::window()?;
     let hash = window.location().hash().ok()?;
-    let ours = ["#deck=", "#pub=", "#reset=", "#signed-in", "#signin-error="];
+    let ours = ["#deck=", "#pub=", "#reset=", "#signed-in", "#signin-error=", "#feedback"];
     if !ours.iter().any(|p| hash.starts_with(p)) {
         return None;
     }
@@ -394,6 +394,8 @@ impl App {
                 app.account.mode = account::Mode::Reset(link["#reset=".len()..].to_string());
                 app.account.sign_in_open = true;
             }
+            // The owner's link from a feedback email: the inbox, once signed in.
+            Some(link) if link == "#feedback" => app.account.inbox_wanted = true,
             Some(link) if link.starts_with("#signin-error=") => {
                 let text = urlencoding::decode(&link["#signin-error=".len()..]).map(|t| t.into_owned());
                 app.account.message = Some((false, text.unwrap_or_else(|_| "Sign-in didn't work.".into())));
@@ -2296,6 +2298,16 @@ impl App {
             self.import_open = true;
         }
         self.account_buttons(ui);
+        let label = if narrow { "Feedback" } else { "Suggestions / issues" };
+        if ui.button(label).on_hover_text("Send MTG Jim an idea or report a problem").clicked() {
+            self.account.feedback_open = true;
+            self.account.feedback_note = None;
+            if self.account.feedback_contact.is_empty() {
+                if let Some(e) = self.account.user().and_then(|u| u.email.clone()) {
+                    self.account.feedback_contact = e;
+                }
+            }
+        }
         if narrow {
             logo(ui, 36.0);
         }
@@ -2341,8 +2353,17 @@ impl App {
         let user = self.account.user().map(|u| (u.name.clone(), u.describe()));
         match user {
             Some((name, about)) => {
-                ui.menu_button(format!("{name} \u{25be}"), |ui| {
+                let waiting = if self.account.is_admin() { self.account.feedback_waiting() } else { 0 };
+                let label = if waiting > 0 { format!("{name} ({waiting}) \u{25be}") } else { format!("{name} \u{25be}") };
+                ui.menu_button(label, |ui| {
                     ui.label(RichText::new(format!("Signed in: {about}")).weak());
+                    if self.account.is_admin() {
+                        let text = if waiting > 0 { format!("Feedback inbox ({waiting} new)") } else { "Feedback inbox".into() };
+                        if ui.button(text).clicked() {
+                            self.open_inbox(ui.ctx());
+                            ui.close_menu();
+                        }
+                    }
                     if let Some(e) = &self.account.upload_error {
                         ui.colored_label(theme::warn(), format!("Last save to your account failed: {e}"));
                     }
@@ -2372,6 +2393,30 @@ impl App {
                     self.open_my_decks(ui.ctx());
                 }
             }
+        }
+    }
+
+    fn open_inbox(&mut self, ctx: &egui::Context) {
+        self.account.inbox_open = true;
+        self.refresh_inbox(ctx);
+    }
+
+    fn refresh_inbox(&mut self, ctx: &egui::Context) {
+        self.account.inbox = None;
+        account_task!(self, ctx, async { account::Msg::Inbox(account::feedback_list().await) });
+    }
+
+    /// What the user was doing, sent with feedback: the tab and the deck.
+    fn feedback_context(&self) -> String {
+        let place = match self.tab {
+            Tab::Builder => "Deck builder",
+            Tab::DeckView => "Deck view",
+            #[cfg(not(target_arch = "wasm32"))]
+            Tab::Inventory => "My inventory",
+        };
+        match (&self.commander, &self.deck) {
+            (Some(c), Some(d)) => format!("{place}, deck for {} ({} cards)", c.name, d.count()),
+            _ => place.to_string(),
         }
     }
 
@@ -2421,9 +2466,22 @@ impl App {
                 self.account_action(a, ctx);
             }
         }
+        if self.account.feedback_open {
+            let window = fit_window(ctx, egui::Window::new("Suggestions / issues"), 420.0);
+            if let Some(a) = account::feedback_window(ctx, &mut self.account, window) {
+                self.account_action(a, ctx);
+            }
+        }
+        if self.account.inbox_open {
+            let window = fit_window(ctx, egui::Window::new("Feedback inbox"), 560.0);
+            if let Some(a) = account::inbox_window(ctx, &mut self.account, window) {
+                self.account_action(a, ctx);
+            }
+        }
     }
 
     fn account_action(&mut self, action: account::Action, ctx: &egui::Context) {
+        let context = self.feedback_context();
         let st = &mut self.account;
         let (email, password, name) = (st.email.trim().to_string(), st.password.clone(), st.name.trim().to_string());
         match action {
@@ -2487,6 +2545,20 @@ impl App {
                     st.list_note = Some(format!("Deleted the deck for {commander_name}."));
                 }
             }
+            account::Action::SendFeedback => {
+                st.feedback_busy = true;
+                st.feedback_note = None;
+                let (issue, text, contact) = (st.feedback_issue, st.feedback_text.trim().to_string(), st.feedback_contact.trim().to_string());
+                account_task!(self, ctx, async move {
+                    account::Msg::FeedbackSent(account::send_feedback(issue, text, contact, context).await)
+                });
+            }
+            account::Action::RefreshInbox => self.refresh_inbox(ctx),
+            account::Action::SetFeedback { id, done, delete } => {
+                account_task!(self, ctx, async move {
+                    account::Msg::InboxChanged(account::feedback_set(id, done, delete).await)
+                });
+            }
             account::Action::Public { slug, on } => {
                 account_task!(self, ctx, async move {
                     let result = account::set_public(slug.clone(), on).await;
@@ -2541,6 +2613,7 @@ impl App {
                 if signed_in {
                     self.after_sign_in(ctx);
                 }
+                self.open_wanted_inbox(ctx);
             }
             account::Msg::Signed(Ok(user)) => {
                 st.busy = false;
@@ -2551,6 +2624,7 @@ impl App {
                 st.sign_in_open = false;
                 st.set_user(Some(user));
                 self.after_sign_in(ctx);
+                self.open_wanted_inbox(ctx);
             }
             account::Msg::Signed(Err(e)) => {
                 st.busy = false;
@@ -2656,11 +2730,41 @@ impl App {
                 self.refresh_my_decks(ctx);
             }
             account::Msg::PublicDeck(Ok((deck, owner, card))) => self.open_public(deck, owner, card, ctx),
+            account::Msg::FeedbackSent(result) => {
+                st.feedback_busy = false;
+                match result {
+                    Ok(n) => {
+                        st.feedback_text.clear();
+                        st.feedback_note = Some((true, format!("Thanks! Sent as #{n}.")));
+                    }
+                    Err(e) => st.feedback_note = Some((false, format!("Couldn't send it: {e}"))),
+                }
+            }
+            account::Msg::Inbox(result) => st.inbox = Some(result),
+            account::Msg::InboxChanged(result) => match result {
+                Ok(()) => self.refresh_inbox(ctx),
+                Err(e) => st.inbox = Some(Err(e)),
+            },
             account::Msg::PublicDeck(Err(e)) => {
                 self.shared = Shared::None;
                 self.import = ImportState::Editing(Some(format!("Couldn't open the public deck: {e}")));
                 self.import_open = true;
             }
+        }
+    }
+
+    /// After `#feedback`: the inbox if the owner is signed in, else Sign in.
+    fn open_wanted_inbox(&mut self, ctx: &egui::Context) {
+        if !self.account.inbox_wanted {
+            return;
+        }
+        if self.account.is_admin() {
+            self.account.inbox_wanted = false;
+            self.open_inbox(ctx);
+        } else if !self.account.signed_in() {
+            self.account.sign_in_open = true;
+        } else {
+            self.account.inbox_wanted = false;
         }
     }
 

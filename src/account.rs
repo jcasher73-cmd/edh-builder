@@ -8,6 +8,10 @@
 //! and from then on every save goes to both: the browser at once, the
 //! account a moment later. Opening a deck checks the account for a newer
 //! copy saved from another device. Between two copies the later save wins.
+//!
+//! Also here: the Suggestions / issues window, for anyone, and the site
+//! owner's Feedback inbox (the server only shows it to the `admin_email`
+//! account).
 
 use crate::deck::{self, Deck};
 use crate::net;
@@ -29,6 +33,9 @@ pub struct User {
     /// How this account can sign in: "email", "discord", "google".
     #[serde(default)]
     pub via: Vec<String>,
+    /// The site's owner, who sees the Feedback inbox.
+    #[serde(default)]
+    pub admin: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +44,23 @@ pub struct Me {
     /// The sign-in ways the server has set up.
     #[serde(default)]
     pub providers: Vec<String>,
+    /// For the owner: suggestions and issues not yet marked done.
+    #[serde(default)]
+    pub feedback_waiting: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FeedbackItem {
+    pub id: u32,
+    /// "suggestion" or "issue"
+    pub kind: String,
+    pub message: String,
+    pub contact: Option<String>,
+    pub user_name: Option<String>,
+    pub context: Option<String>,
+    pub created_at: String,
+    pub done: bool,
+    pub emailed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,6 +156,25 @@ pub async fn copy_browser_decks(local: Vec<Deck>) -> Result<usize, String> {
     Ok(copied)
 }
 
+/// Sends a suggestion or issue; its number.
+pub async fn send_feedback(issue: bool, message: String, contact: String, context: String) -> Result<u32, String> {
+    let body = json!({
+        "kind": if issue { "issue" } else { "suggestion" },
+        "message": message,
+        "contact": contact,
+        "context": context,
+    });
+    field(net::api("a=feedback", Some(&body)).await?, "id")
+}
+
+pub async fn feedback_list() -> Result<Vec<FeedbackItem>, String> {
+    field(net::api("a=feedback_list", None).await?, "items")
+}
+
+pub async fn feedback_set(id: u32, done: bool, delete: bool) -> Result<(), String> {
+    net::api("a=feedback_set", Some(&json!({ "id": id, "done": done, "delete": delete }))).await.map(|_| ())
+}
+
 pub fn public_link(id: &str) -> String {
     format!("{SITE}#pub={id}")
 }
@@ -155,6 +198,10 @@ pub enum Msg {
     Deleted(Result<(), String>),
     /// A public link's deck, its owner, its commander.
     PublicDeck(Result<(Deck, String, Card), String>),
+    FeedbackSent(Result<u32, String>),
+    Inbox(Result<Vec<FeedbackItem>, String>),
+    /// An inbox item was marked or deleted (then the list is reloaded).
+    InboxChanged(Result<(), String>),
 }
 
 #[derive(PartialEq)]
@@ -191,6 +238,20 @@ pub struct State {
     pub upload_error: Option<String>,
     /// After a failed upload, not before this (ms since 1970).
     pub retry_at: u64,
+
+    /// The Suggestions / issues window.
+    pub feedback_open: bool,
+    pub feedback_issue: bool,
+    pub feedback_text: String,
+    pub feedback_contact: String,
+    pub feedback_busy: bool,
+    pub feedback_note: Option<(bool, String)>,
+    /// The owner's Feedback inbox; `None` while loading.
+    pub inbox_open: bool,
+    pub inbox: Option<Result<Vec<FeedbackItem>, String>>,
+    pub inbox_show_done: bool,
+    /// Open the inbox once signed in (the page was opened with #feedback).
+    pub inbox_wanted: bool,
 }
 
 impl State {
@@ -213,6 +274,16 @@ impl State {
             uploading: false,
             upload_error: None,
             retry_at: 0,
+            feedback_open: false,
+            feedback_issue: false,
+            feedback_text: String::new(),
+            feedback_contact: String::new(),
+            feedback_busy: false,
+            feedback_note: None,
+            inbox_open: false,
+            inbox: None,
+            inbox_show_done: false,
+            inbox_wanted: false,
         }
     }
 
@@ -224,13 +295,25 @@ impl State {
         self.user().is_some()
     }
 
+    pub fn is_admin(&self) -> bool {
+        self.user().is_some_and(|u| u.admin)
+    }
+
+    /// Suggestions and issues not yet marked done (owner only).
+    pub fn feedback_waiting(&self) -> u32 {
+        match &self.inbox {
+            Some(Ok(items)) => items.iter().filter(|f| !f.done).count() as u32,
+            _ => self.me.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.feedback_waiting).unwrap_or(0),
+        }
+    }
+
     fn providers(&self) -> &[String] {
         self.me.as_ref().and_then(|m| m.as_ref().ok()).map(|m| m.providers.as_slice()).unwrap_or(&[])
     }
 
     pub fn set_user(&mut self, user: Option<User>) {
         let providers = self.providers().to_vec();
-        self.me = Some(Ok(Me { user, providers }));
+        self.me = Some(Ok(Me { user, providers, feedback_waiting: None }));
         self.in_account.clear();
         self.list = None;
     }
@@ -249,6 +332,10 @@ pub enum Action {
     Open { slug: String, local: Option<Deck> },
     Delete { slug: String, commander_name: String },
     Public { slug: String, on: bool },
+    SendFeedback,
+    RefreshInbox,
+    /// Mark an inbox item done (true) or not, or delete it.
+    SetFeedback { id: u32, done: bool, delete: bool },
 }
 
 impl User {
@@ -455,6 +542,128 @@ pub fn decks_window(ctx: &egui::Context, st: &mut State, window: egui::Window) -
         });
     });
     st.decks_open = open;
+    action
+}
+
+/// Suggestions / issues: anyone can send one.
+pub fn feedback_window(ctx: &egui::Context, st: &mut State, window: egui::Window) -> Option<Action> {
+    let mut action = None;
+    let mut open = st.feedback_open;
+    window.open(&mut open).show(ctx, |ui| {
+        ui.label("Ideas for the deck builder, or something that isn't working? It goes straight to MTG Jim.");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut st.feedback_issue, false, "Suggestion");
+            ui.radio_value(&mut st.feedback_issue, true, "Something's wrong");
+        });
+        let hint = if st.feedback_issue {
+            "What happened, and what did you expect? (Which phone or browser helps too.)"
+        } else {
+            "Your idea"
+        };
+        note(ui.add(
+            egui::TextEdit::multiline(&mut st.feedback_text).hint_text(hint).desired_rows(6).desired_width(f32::INFINITY),
+        ));
+        note(ui.add(
+            egui::TextEdit::singleline(&mut st.feedback_contact)
+                .hint_text("Your email, if you'd like a reply (optional)")
+                .desired_width(f32::INFINITY),
+        ));
+        let ready = !st.feedback_busy && st.feedback_text.trim().chars().count() >= 3;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(ready, egui::Button::new("Send")).clicked() {
+                action = Some(Action::SendFeedback);
+            }
+            if st.feedback_busy {
+                ui.spinner();
+            }
+        });
+        if let Some((good, text)) = &st.feedback_note {
+            let colour = if *good { crate::theme::good() } else { crate::theme::error() };
+            ui.colored_label(colour, text);
+        }
+    });
+    st.feedback_open = open;
+    action
+}
+
+/// The owner's Feedback inbox: every suggestion and issue, newest first,
+/// waiting ones before done ones.
+pub fn inbox_window(ctx: &egui::Context, st: &mut State, window: egui::Window) -> Option<Action> {
+    let mut action = None;
+    let mut open = st.inbox_open;
+    window.open(&mut open).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(format!("{} waiting", st.feedback_waiting()));
+            ui.checkbox(&mut st.inbox_show_done, "Show done");
+            if ui.small_button("Refresh").clicked() {
+                action = Some(Action::RefreshInbox);
+            }
+        });
+        ui.separator();
+        let items = match &st.inbox {
+            None => {
+                ui.spinner();
+                return;
+            }
+            Some(Err(e)) => {
+                ui.colored_label(crate::theme::error(), format!("Couldn't load the inbox: {e}"));
+                return;
+            }
+            Some(Ok(items)) => items.clone(),
+        };
+        let shown: Vec<&FeedbackItem> = items.iter().filter(|f| st.inbox_show_done || !f.done).collect();
+        if shown.is_empty() {
+            ui.label(RichText::new("Nothing waiting.").weak());
+            return;
+        }
+        egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+            for f in shown {
+                ui.horizontal_wrapped(|ui| {
+                    let (label, colour) = if f.kind == "issue" {
+                        ("Issue", crate::theme::warn())
+                    } else {
+                        ("Suggestion", crate::theme::info())
+                    };
+                    ui.label(RichText::new(format!("#{} {label}", f.id)).strong().color(colour));
+                    ui.label(RichText::new(&f.created_at).weak());
+                    if f.done {
+                        ui.label(RichText::new("done").weak());
+                    }
+                    if !f.emailed {
+                        ui.label(RichText::new("(email not sent)").weak())
+                            .on_hover_text("The mail system didn't take it; it's only here");
+                    }
+                });
+                let from = match (&f.user_name, &f.contact) {
+                    (Some(n), Some(c)) => format!("From {n} <{c}>"),
+                    (Some(n), None) => format!("From {n}"),
+                    (None, Some(c)) => format!("From {c}"),
+                    (None, None) => "Anonymous".to_string(),
+                };
+                ui.label(RichText::new(from).weak());
+                if let Some(c) = f.context.as_deref().filter(|c| !c.is_empty()) {
+                    ui.label(RichText::new(format!("While: {c}")).weak());
+                }
+                ui.label(&f.message);
+                ui.horizontal(|ui| {
+                    let toggle = if f.done { "Reopen" } else { "Mark done" };
+                    if ui.button(toggle).clicked() {
+                        action = Some(Action::SetFeedback { id: f.id, done: !f.done, delete: false });
+                    }
+                    if let Some(c) = &f.contact {
+                        if ui.button("Copy email").clicked() {
+                            ui.ctx().copy_text(c.clone());
+                        }
+                    }
+                    if ui.button(RichText::new("Delete").color(crate::theme::error())).clicked() {
+                        action = Some(Action::SetFeedback { id: f.id, done: f.done, delete: true });
+                    }
+                });
+                ui.separator();
+            }
+        });
+    });
+    st.inbox_open = open;
     action
 }
 
