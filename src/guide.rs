@@ -130,37 +130,72 @@ impl App {
             self.guide.step = Step::Commander;
         }
         let mut go = None;
-        egui::TopBottomPanel::top("steps").show(ctx, |ui| {
-            ui.add_space(2.0);
+        // The bar takes on the current step's colour, and a strip along its
+        // bottom fills as the steps get done.
+        let done_count = Step::ALL.into_iter().filter(|s| self.step_done(*s)).count();
+        let all_done = done_count == Step::ALL.len();
+        let colour = theme::step(self.guide.step.number());
+        let base = ctx.style().visuals.panel_fill;
+        let frame = egui::Frame::side_top_panel(&ctx.style())
+            .fill(theme::mix(base, colour, if all_done { 0.32 } else { 0.2 }));
+        let resp = egui::TopBottomPanel::top("steps").frame(frame).show(ctx, |ui| {
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
                 for (i, step) in Step::ALL.into_iter().enumerate() {
                     if i > 0 {
-                        ui.label(RichText::new("›").weak());
+                        ui.label(RichText::new("›").size(18.0).weak());
                     }
-                    let current = self.guide.step == step;
-                    let done = self.step_done(step);
-                    let mark = if done && !current { "✓ " } else { "" };
-                    let mut text = RichText::new(format!("{mark}{} {}", step.number(), step.label(narrow)));
-                    if current {
-                        text = text.strong();
-                    } else if done {
-                        text = text.color(theme::good());
-                    }
-                    let enabled = step == Step::Commander || has_commander;
-                    let chip = ui
-                        .add_enabled(enabled, egui::SelectableLabel::new(current, text))
-                        .on_disabled_hover_text("Pick a commander first");
-                    if chip.clicked() {
+                    if self.step_button(ui, step, narrow, has_commander) {
                         go = Some(step);
                     }
                 }
             });
-            ui.horizontal_wrapped(|ui| self.step_line(ui, narrow, &mut go));
             ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| self.step_line(ui, narrow, &mut go));
+            ui.add_space(5.0);
         });
+        // The progress strip: as wide as the share of steps done.
+        let rect = resp.response.rect;
+        let strip = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.bottom() - 3.0),
+            egui::vec2(rect.width() * done_count as f32 / Step::ALL.len() as f32, 3.0),
+        );
+        let strip_colour = if all_done { theme::good() } else { colour };
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("step-progress")))
+            .rect_filled(strip, 0.0, strip_colour);
         if let Some(step) = go {
             self.go_to_step(step, ctx);
         }
+    }
+
+    /// One step's button: filled with its colour when it's the current step,
+    /// outlined with a ✔ when done, plain otherwise. True when clicked.
+    fn step_button(&self, ui: &mut egui::Ui, step: Step, narrow: bool, has_commander: bool) -> bool {
+        let current = self.guide.step == step;
+        let done = self.step_done(step);
+        let colour = theme::step(step.number());
+        let size = if narrow { 14.0 } else { 16.0 };
+        let mark = if done { "✔ " } else { "" };
+        let mut text = RichText::new(format!("{mark}{}  {}", step.number(), step.label(narrow))).size(size);
+        let mut button = if current {
+            text = text.strong().color(egui::Color32::WHITE);
+            egui::Button::new(text).fill(colour).stroke(egui::Stroke::new(2.0_f32, theme::mix(colour, egui::Color32::WHITE, 0.45)))
+        } else if done {
+            text = text.color(theme::good());
+            egui::Button::new(text).stroke(egui::Stroke::new(1.5_f32, theme::good()))
+        } else {
+            egui::Button::new(text).stroke(egui::Stroke::new(1.0_f32, theme::mix(ui.visuals().weak_text_color(), colour, 0.5)))
+        };
+        button = button.rounding(6.0);
+        let enabled = step == Step::Commander || has_commander;
+        let hint = match step {
+            Step::Commander => "Search for a commander, or pick a random one",
+            Step::ManaBase => "Opens Mana base: land total, dual lands, fetches, rocks",
+            Step::Template => "Opens Building the Deck: the Template and Cards by type",
+            Step::Complete => "Fill the deck to 100, by hand or with Complete deck",
+        };
+        ui.add_enabled(enabled, button).on_hover_text(hint).on_disabled_hover_text("Pick a commander first").clicked()
     }
 
     /// What to do on this step, and its buttons.
@@ -169,7 +204,7 @@ impl App {
         let next_button = |ui: &mut egui::Ui, go: &mut Option<Step>| {
             if let Some(next) = step.next() {
                 let label = format!("Next: {} ›", next.label(narrow));
-                if ui.button(label).clicked() {
+                if action(ui, &label, theme::step(next.number())).clicked() {
                     *go = Some(next);
                 }
             }
@@ -195,7 +230,7 @@ impl App {
                 if let Some((have, want)) = lands {
                     ui.label(RichText::new(format!("Lands {have} / {want}")).weak());
                 }
-                if ui.button(RichText::new("Open Mana base").strong()).clicked() {
+                if action(ui, "Open Mana base", theme::step(2)).clicked() {
                     *go = Some(Step::ManaBase);
                 }
                 next_button(ui, go);
@@ -205,7 +240,7 @@ impl App {
                     "The Command Zone's template suggests cards for whatever is short (ramp, card draw, removal, \
                      wipes, your plan); Cards by type lists every suggestion with its synergy and price.",
                 );
-                if ui.button(RichText::new("Open Building the Deck").strong()).clicked() {
+                if action(ui, "Open Building the Deck", theme::step(3)).clicked() {
                     *go = Some(Step::Template);
                 }
                 next_button(ui, go);
@@ -213,9 +248,9 @@ impl App {
             Step::Complete => {
                 let count = self.deck.as_ref().map_or(0, |d| d.count());
                 if count == deck::DECK_SIZE {
-                    ui.colored_label(theme::good(), format!("✓ {count} / {} cards. Done!", deck::DECK_SIZE));
+                    ui.colored_label(theme::good(), format!("✔ {count} / {} cards. Done!", deck::DECK_SIZE));
                     ui.label("Look it over in Deck view, check Stats, or Share it.");
-                    if ui.button("Share…").clicked() {
+                    if action(ui, "Share…", theme::step(4)).clicked() {
                         self.share_open = true;
                         self.share.deck_changed();
                     }
@@ -234,7 +269,7 @@ impl App {
                         self.pane = Pane::Cards;
                     }
                     let auto = ui
-                        .button(RichText::new("Complete automatically").strong())
+                        .add(action_button("Complete automatically", theme::step(4)))
                         .on_hover_text("Opens Building the Deck at the Template's Complete deck button, which fills the deck to 100");
                     if auto.clicked() {
                         self.template_open = true;
@@ -245,4 +280,13 @@ impl App {
             }
         }
     }
+}
+
+/// A filled button for the guide's line: what to do now.
+fn action_button(text: &str, colour: egui::Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).strong().color(egui::Color32::WHITE)).fill(colour).rounding(6.0)
+}
+
+fn action(ui: &mut egui::Ui, text: &str, colour: egui::Color32) -> egui::Response {
+    ui.add(action_button(text, colour))
 }

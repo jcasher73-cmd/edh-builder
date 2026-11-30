@@ -139,7 +139,11 @@ automatically* opens the Template scrolled to a highlighted **Complete
 deck**, and adding cards by hand is the **+** under *Cards that work with
 it*). Picking a commander moves to step 2 (step 4 if its deck is already
 full); closing the Mana base window on step 2, or the Template on step 3,
-moves on. Done steps get a ✓. The steps guide rather than gate: the menu
+moves on. Each step has its own colour, blue moving to green (blue to
+bluish green in Red-green mode): the current step's button is filled with
+it, the bar is tinted with it, and a strip along the bar's bottom fills as
+steps get done. Done steps are outlined with a ✔ (not ✓, which egui's
+fonts lack and draw as an empty box). The steps guide rather than gate: the menu
 bar's tools still work at any time.
 
 1. **Pick a commander.** Nothing is listed until you choose: colour identity
@@ -245,6 +249,8 @@ bar's tools still work at any time.
    cards only in its mixed lists, like Top Cards, go under Other), best
    synergy first, each with its synergy, share of decks, price and a **+**.
    Budget hides what it doesn't allow, and says how many are hidden.
+   The same pane sits beside the **deck view** too (a panel on the right; a
+   window on a phone), switched with **+ Cards by type** in the menu bar.
 
    The **Template** compares the deck with The Command Zone's deckbuilding
    template (episode 658, "Commander Deckbuilding Template for the New Era",

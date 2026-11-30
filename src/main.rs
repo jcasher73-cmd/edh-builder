@@ -280,6 +280,8 @@ struct App {
     template_open: bool,
     /// On a phone, that window shows one pane at a time: Cards by type?
     build_cards_pane: bool,
+    /// The deck view shows Cards by type beside the deck.
+    view_cards: bool,
     /// The plan candidates' roles: whose, how many asked about, and the
     /// result (`None` while looking).
     plan_roles: (String, usize, Option<Result<template::PlanRoles, String>>),
@@ -363,6 +365,7 @@ impl App {
             view: deckview::Settings::load(),
             template_open: false,
             build_cards_pane: false,
+            view_cards: !is_narrow(ctx),
             plan_roles: (String::new(), 0, None),
             template_suggest: (String::new(), template::Suggestions::Loading),
             version_card: None,
@@ -1181,6 +1184,71 @@ impl App {
         }
     }
 
+    /// The Cards by type pane (Building the Deck, and beside the deck view):
+    /// returns the card whose + was clicked.
+    fn cards_by_type(&self, ui: &mut egui::Ui) -> Option<bytype::Row> {
+        let deck = self.deck.as_ref()?;
+        let groups = match &self.suggestions {
+            SuggestState::Edhrec { lists, .. } => bytype::from_edhrec(lists),
+            SuggestState::Popular(cards) => bytype::from_popular(cards),
+            SuggestState::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Asking EDHREC what this commander's decks play…");
+                });
+                return None;
+            }
+            SuggestState::Failed(e) => {
+                ui.colored_label(theme::error(), format!("Couldn't load suggestions: {e}"));
+                return None;
+            }
+            SuggestState::Idle => Vec::new(),
+        };
+        let rule = self.budget_rule();
+        let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
+        let price = |id: &str| self.budget_price(id);
+        let input = bytype::Input {
+            price: &price,
+            keep: rule.map(|_| &keep as &dyn Fn(&str) -> bool),
+            budget_rule: rule.map(|r| r.describe(&self.budget)).unwrap_or_default(),
+            prices_loading: self.budget_prices_loading,
+        };
+        bytype::show(ui, &groups, deck, input)
+    }
+
+    /// The deck view's Cards by type: a panel on the right, or a window on
+    /// a phone. Adding a card shows up in the view straight away.
+    fn view_cards_by_type(&mut self, ctx: &egui::Context) {
+        if !self.view_cards || self.deck.is_none() {
+            return;
+        }
+        self.request_suggestion_prices(ctx, true);
+        let mut added = None;
+        if is_narrow(ctx) {
+            let mut open = true;
+            fit_window(ctx, egui::Window::new("Cards by type"), 420.0)
+                .open(&mut open)
+                .default_height(560.0)
+                .show(ctx, |ui| added = self.cards_by_type(ui));
+            self.view_cards = open;
+        } else {
+            egui::SidePanel::right("view-cards-by-type").default_width(440.0).resizable(true).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Cards by type");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Hide (Cards by type in the menu bar brings it back)").clicked() {
+                            self.view_cards = false;
+                        }
+                    });
+                });
+                added = self.cards_by_type(ui);
+            });
+        }
+        if let Some(r) = added {
+            self.add_to_deck(r.id, r.name, r.type_line, ctx);
+        }
+    }
+
     /// The deck's price at the chosen store, and what to say about it.
     fn deck_price(&self, deck: &deck::Deck) -> (stats::Price, String, Option<String>, Option<String>) {
         use stats::Lookup;
@@ -1304,11 +1372,6 @@ impl App {
         }
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
 
-        let by_type = match &self.suggestions {
-            SuggestState::Edhrec { lists, .. } => bytype::from_edhrec(lists),
-            SuggestState::Popular(cards) => bytype::from_popular(cards),
-            _ => Vec::new(),
-        };
         let narrow = is_narrow(ctx);
         let mut open = true;
         let mut edits = Vec::new();
@@ -1338,14 +1401,6 @@ impl App {
                     show_complete: self.guide.show_complete,
                     highlight_complete: self.guide.step == guide::Step::Complete,
                 };
-                let rule_text = rule.map(|r| r.describe(&self.budget)).unwrap_or_default();
-                let keep_ref: &dyn Fn(&str) -> bool = &keep;
-                let cards_input = || bytype::Input {
-                    price: &price,
-                    keep: rule.map(|_| keep_ref),
-                    budget_rule: rule_text.clone(),
-                    prices_loading: self.budget_prices_loading,
-                };
                 let mut added = None;
                 if narrow {
                     // A phone: one pane at a time.
@@ -1355,7 +1410,7 @@ impl App {
                     });
                     ui.separator();
                     if cards_pane {
-                        added = bytype::show(ui, &by_type, deck, cards_input());
+                        added = self.cards_by_type(ui);
                     } else {
                         edits = template::show(ui, deck, sugg);
                     }
@@ -1364,7 +1419,7 @@ impl App {
                         cols[0].heading("Template");
                         edits = template::show(&mut cols[0], deck, sugg);
                         cols[1].heading("Cards by type");
-                        added = bytype::show(&mut cols[1], &by_type, deck, cards_input());
+                        added = self.cards_by_type(&mut cols[1]);
                     });
                 }
                 if let Some(r) = added {
@@ -2139,11 +2194,11 @@ fn price_cell(ui: &mut egui::Ui, price: Option<f32>) {
     };
 }
 
-/// The + in front of a suggestion; a ✓ instead if the card is already in.
+/// The + in front of a suggestion; a ✔ instead if the card is already in.
 fn add_button(ui: &mut egui::Ui, deck: Option<&deck::Deck>, name: &str) -> bool {
     match deck {
         Some(d) if d.contains(name) => {
-            ui.add_enabled(false, egui::Button::new("✓").small()).on_disabled_hover_text("Already in your deck");
+            ui.add_enabled(false, egui::Button::new("✔").small()).on_disabled_hover_text("Already in your deck");
             false
         }
         Some(_) => ui.small_button("+").on_hover_text("Add to deck").clicked(),
@@ -2187,6 +2242,7 @@ impl eframe::App for App {
             return;
         }
         if self.tab == Tab::DeckView {
+            self.view_cards_by_type(ctx);
             egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
             self.deck_windows(ctx);
             return;
@@ -2237,6 +2293,10 @@ impl App {
                     self.view.save();
                 }
             }
+        }
+        if self.tab == Tab::DeckView && self.deck.is_some() {
+            ui.toggle_value(&mut self.view_cards, tab("+ Cards by type"))
+                .on_hover_text("Every suggested card by type, with synergy and price, beside the deck");
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

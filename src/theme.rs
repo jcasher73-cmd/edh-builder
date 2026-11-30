@@ -137,6 +137,24 @@ pub fn pip(letter: &str) -> Color32 {
     Color32::from_rgb(r_, g_, b_)
 }
 
+/// The guided view's step colours, 1 to 4: blue moving to green as the
+/// deck comes together (blue to bluish green in Red-green mode, which stays
+/// distinct without red-green vision). Dark enough for white text on top.
+pub fn step(n: usize) -> Color32 {
+    let colours = match current() {
+        Scheme::Dark | Scheme::Light => [(52, 101, 164), (30, 124, 140), (30, 128, 96), (40, 136, 56)],
+        Scheme::RedGreen => [(0, 72, 140), (0, 105, 170), (0, 120, 140), (0, 130, 100)],
+    };
+    let (r, g, b) = colours[n.clamp(1, 4) - 1];
+    Color32::from_rgb(r, g, b)
+}
+
+/// `a` moved `t` (0 to 1) of the way towards `b`.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
 /// Text drawn on top of a pip-coloured fill.
 pub fn on_pip() -> Color32 {
     if current() == Scheme::Light { Color32::WHITE } else { Color32::BLACK }

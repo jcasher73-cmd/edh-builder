@@ -649,7 +649,7 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
                 ui.horizontal(|ui| {
                     progress(ui, have, want);
                     let (text, colour) = if have >= want {
-                        ("✓".to_string(), crate::theme::good())
+                        ("✔".to_string(), crate::theme::good())
                     } else {
                         (format!("need {}", want - have), crate::theme::warn())
                     };
