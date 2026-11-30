@@ -7,6 +7,7 @@
 
 mod account;
 mod budget;
+mod bytype;
 mod deck;
 mod deckimage;
 mod deckview;
@@ -275,7 +276,10 @@ struct App {
     shared: Shared,
     /// How the Deck view tab is showing the deck.
     view: deckview::Settings,
+    /// The Building the Deck window (the Template and Cards by type).
     template_open: bool,
+    /// On a phone, that window shows one pane at a time: Cards by type?
+    build_cards_pane: bool,
     /// The plan candidates' roles: whose, how many asked about, and the
     /// result (`None` while looking).
     plan_roles: (String, usize, Option<Result<template::PlanRoles, String>>),
@@ -358,6 +362,7 @@ impl App {
             shared: Shared::None,
             view: deckview::Settings::load(),
             template_open: false,
+            build_cards_pane: false,
             plan_roles: (String::new(), 0, None),
             template_suggest: (String::new(), template::Suggestions::Loading),
             version_card: None,
@@ -1215,8 +1220,9 @@ impl App {
         if !self.template_open {
             return;
         }
-        // The plan cards are the suggestions' cards: their prices, for Budget.
-        self.request_suggestion_prices(ctx, false);
+        // The suggestions' prices: Cards by type shows them, and Budget
+        // judges the plan cards by them.
+        self.request_suggestion_prices(ctx, true);
         if self.commander.as_ref().is_some_and(|c| c.id != self.template_suggest.0) {
             self.load_template_suggestions(ctx);
         }
@@ -1298,11 +1304,18 @@ impl App {
         }
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
 
+        let by_type = match &self.suggestions {
+            SuggestState::Edhrec { lists, .. } => bytype::from_edhrec(lists),
+            SuggestState::Popular(cards) => bytype::from_popular(cards),
+            _ => Vec::new(),
+        };
+        let narrow = is_narrow(ctx);
         let mut open = true;
         let mut edits = Vec::new();
-        fit_window(ctx, egui::Window::new(format!("Template: {}", cmd.name)), 480.0)
+        let mut cards_pane = self.build_cards_pane;
+        fit_window(ctx, egui::Window::new(format!("Building the Deck: {}", cmd.name)), 960.0)
             .open(&mut open)
-            .default_height(620.0)
+            .default_height(640.0)
             .show(ctx, |ui| {
                 let rule = self.budget_rule();
                 let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
@@ -1325,9 +1338,41 @@ impl App {
                     show_complete: self.guide.show_complete,
                     highlight_complete: self.guide.step == guide::Step::Complete,
                 };
-                edits = template::show(ui, deck, sugg);
+                let rule_text = rule.map(|r| r.describe(&self.budget)).unwrap_or_default();
+                let keep_ref: &dyn Fn(&str) -> bool = &keep;
+                let cards_input = || bytype::Input {
+                    price: &price,
+                    keep: rule.map(|_| keep_ref),
+                    budget_rule: rule_text.clone(),
+                    prices_loading: self.budget_prices_loading,
+                };
+                let mut added = None;
+                if narrow {
+                    // A phone: one pane at a time.
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut cards_pane, false, "Template");
+                        ui.selectable_value(&mut cards_pane, true, "Cards by type");
+                    });
+                    ui.separator();
+                    if cards_pane {
+                        added = bytype::show(ui, &by_type, deck, cards_input());
+                    } else {
+                        edits = template::show(ui, deck, sugg);
+                    }
+                } else {
+                    ui.columns(2, |cols| {
+                        cols[0].heading("Template");
+                        edits = template::show(&mut cols[0], deck, sugg);
+                        cols[1].heading("Cards by type");
+                        added = bytype::show(&mut cols[1], &by_type, deck, cards_input());
+                    });
+                }
+                if let Some(r) = added {
+                    edits.push(template::Edit::Add { id: r.id, name: r.name, type_line: r.type_line });
+                }
             });
         self.template_open = open;
+        self.build_cards_pane = cards_pane;
         for edit in edits {
             match edit {
                 template::Edit::Targets(t) => {
@@ -1762,7 +1807,20 @@ impl App {
                     egui::DragValue::new(amount).prefix("$").speed(step).range(0.05..=max).fixed_decimals(2),
                 ));
                 if self.budget.constraint == budget::Constraint::DeckValue {
-                    if let Some(budget::Rule::Left(left)) = self.budget_rule() {
+                    ui.checkbox(&mut self.budget.deck_card_cap, "Card limit").on_hover_text(
+                        "Optional: also keep every card under this price, so one card can't take most of the budget",
+                    );
+                    if self.budget.deck_card_cap {
+                        touch_keyboard::note(ui.add(
+                            egui::DragValue::new(&mut self.budget.deck_card_limit)
+                                .prefix("$")
+                                .speed(0.25)
+                                .range(0.05..=1000.0)
+                                .fixed_decimals(2),
+                        ))
+                        .on_hover_text("Each card under this price");
+                    }
+                    if let Some(budget::Rule::Left { left, .. }) = self.budget_rule() {
                         let used = (self.budget.deck_limit - left).max(0.0);
                         let text = format!("deck ${used:.2} so far, ${left:.2} left");
                         let colour = if left > 0.0 { theme::good() } else { theme::warn() };
@@ -2209,7 +2267,7 @@ impl App {
         if tool(ui, "Mana base…", "Land total, triomes, shock, fetch, MDFC and utility lands, mana rocks") {
             self.open_mana_base(ui.ctx());
         }
-        if tool(ui, "Template…", "Compare the deck with the Command Zone's deckbuilding template") {
+        if tool(ui, "Building the Deck…", "The Command Zone's deckbuilding template, and every suggested card by type") {
             self.template_open = true;
         }
         if tool(ui, "Stats…", "Mana curve, average mana value, colours, Game Changers, salt") {

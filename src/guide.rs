@@ -3,7 +3,7 @@
 //!
 //! 1. Pick a commander (the panel on the left).
 //! 2. Fix the mana base (the Mana base window).
-//! 3. Template suggestions (the Template window).
+//! 3. Building the Deck (the Template, and every suggested card by type).
 //! 4. Complete the deck: by hand from "Cards that work with it", or
 //!    automatically with the Template's Complete deck.
 //!
@@ -33,11 +33,11 @@ impl Step {
         match (self, narrow) {
             (Step::Commander, false) => "Pick a commander",
             (Step::ManaBase, false) => "Fix the mana base",
-            (Step::Template, false) => "Template suggestions",
+            (Step::Template, false) => "Building the Deck",
             (Step::Complete, false) => "Complete the deck",
             (Step::Commander, true) => "Commander",
             (Step::ManaBase, true) => "Mana",
-            (Step::Template, true) => "Template",
+            (Step::Template, true) => "Build",
             (Step::Complete, true) => "Finish",
         }
     }
@@ -202,10 +202,10 @@ impl App {
             }
             Step::Template => {
                 ui.label(
-                    "Compare the deck with the Command Zone's template; it suggests cards for whatever is short \
-                     (ramp, card draw, removal, wipes, your plan).",
+                    "The Command Zone's template suggests cards for whatever is short (ramp, card draw, removal, \
+                     wipes, your plan); Cards by type lists every suggestion with its synergy and price.",
                 );
-                if ui.button(RichText::new("Open Template").strong()).clicked() {
+                if ui.button(RichText::new("Open Building the Deck").strong()).clicked() {
                     *go = Some(Step::Template);
                 }
                 next_button(ui, go);
@@ -226,8 +226,8 @@ impl App {
                     );
                 } else {
                     ui.label(format!(
-                        "{count} / {} cards. Add cards by hand with + under Cards that work with it, \
-                         or let Complete deck fill the rest.",
+                        "{count} / {} cards. Add cards by hand with + (under Cards that work with it, \
+                         or Cards by type), or let Complete deck fill the rest.",
                         deck::DECK_SIZE
                     ));
                     if narrow && ui.button("Add by hand").clicked() {
@@ -235,9 +235,10 @@ impl App {
                     }
                     let auto = ui
                         .button(RichText::new("Complete automatically").strong())
-                        .on_hover_text("Opens the Template at its Complete deck button, which fills the deck to 100");
+                        .on_hover_text("Opens Building the Deck at the Template's Complete deck button, which fills the deck to 100");
                     if auto.clicked() {
                         self.template_open = true;
+                        self.build_cards_pane = false;
                         self.guide.show_complete = true;
                     }
                 }

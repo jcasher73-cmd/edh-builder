@@ -114,7 +114,7 @@ isn't needed, it's in the home folder).
 The **menu bar** across the top holds the major options: *Deck builder*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
 Deck view in that layout); *My inventory* (desktop); the deck's tools
-*Mana base…*, *Template…*, *Stats…* and *Share…* (greyed out until a
+*Mana base…*, *Building the Deck…*, *Stats…* and *Share…* (greyed out until a
 commander is picked; they work from the builder and the deck view); and
 *📥 Import* and *🎨 Colours* at the right, then the MTG Jim logo
 (`assets/logo.png`, built into the app; made from the original artwork
@@ -132,7 +132,7 @@ save or delete, and every 2 minutes).
 
 **The guided view** (`guide.rs`, added 2026-11-29): under the menu bar in
 the Deck builder, four steps, *1 Pick a commander › 2 Fix the mana base ›
-3 Template suggestions › 4 Complete the deck*, and a line saying what to do
+3 Building the Deck › 4 Complete the deck*, and a line saying what to do
 on the current one, with a button that does it. Clicking a step opens what
 it's about (the commander panel, Mana base, the Template; step 4 *Complete
 automatically* opens the Template scrolled to a highlighted **Complete
@@ -165,7 +165,9 @@ bar's tools still work at any time.
    - *Deck value* (default $100): the whole deck (commander included,
      basics not, as the deck panel totals it) costs no more than the amount.
      The list shows cards that fit in what's left, and the bar shows what the
-     deck costs so far.
+     deck costs so far. An optional **Card limit** (tick it; default $5)
+     also keeps every card under that price, so one card can't take most of
+     the budget; Complete deck honours both.
    The price is the printing **+** would add, non-foil (else its cheapest
    finish), at the chosen price source; cards with no known price are
    hidden. The budget also applies to the Template's suggestions, Complete
@@ -235,7 +237,16 @@ bar's tools still work at any time.
    instead each card's Version window has a **Look up on Star City Games**
    link that opens its search in your browser.
 
-   **Template…** compares the deck with The Command Zone's deckbuilding
+   **Building the Deck…** (step 3 of the guide; it was *Template…*) is one
+   window with two panes, side by side (one at a time, by tabs, on a phone):
+   the **Template** (below), and **Cards by type** (`bytype.rs`): every card
+   EDHREC suggests for the commander under Creatures, Instants, Sorceries,
+   Artifacts, Enchantments, Planeswalkers, Lands (EDHREC's own type lists;
+   cards only in its mixed lists, like Top Cards, go under Other), best
+   synergy first, each with its synergy, share of decks, price and a **+**.
+   Budget hides what it doesn't allow, and says how many are hidden.
+
+   The **Template** compares the deck with The Command Zone's deckbuilding
    template (episode 658, "Commander Deckbuilding Template for the New Era",
    2025): 38 lands, 10 ramp, 12 card advantage, 12 targeted disruption, 6 mass
    disruption, about 30 plan cards. Each row shows target, count, a progress
