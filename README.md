@@ -142,7 +142,10 @@ full); closing the Mana base window on step 2, or the Template on step 3,
 moves on. Each step has its own colour, blue moving to green (blue to
 bluish green in Red-green mode): the current step's button is filled with
 it, the bar is tinted with it, and a strip along the bar's bottom fills as
-steps get done. Done steps are outlined with a ✔ (not ✓, which egui's
+steps get done. Going to step 2 closes step 3's window and the other way round, so only
+the step you're on is open. After the steps, **📤 Share** and **💳 Buy** open
+the Share window at its sharing formats or its *Buy it* row (TCGplayer,
+Card Kingdom, Mana Pool). Done steps are outlined with a ✔ (not ✓, which egui's
 fonts lack and draw as an empty box). The steps guide rather than gate: the menu
 bar's tools still work at any time.
 

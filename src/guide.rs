@@ -116,8 +116,15 @@ impl App {
         self.guide.step = step;
         match step {
             Step::Commander => self.pane = Pane::Commanders,
-            Step::ManaBase => self.open_mana_base(ctx),
-            Step::Template => self.template_open = true,
+            // Steps 2 and 3 each have a window: going to one closes the other.
+            Step::ManaBase => {
+                self.template_open = false;
+                self.open_mana_base(ctx);
+            }
+            Step::Template => {
+                self.mana_open = false;
+                self.template_open = true;
+            }
             Step::Complete => self.pane = Pane::Cards,
         }
     }
@@ -150,6 +157,8 @@ impl App {
                         go = Some(step);
                     }
                 }
+                ui.separator();
+                self.share_buy_buttons(ui, has_commander);
             });
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| self.step_line(ui, narrow, &mut go));
@@ -196,6 +205,42 @@ impl App {
             Step::Complete => "Fill the deck to 100, by hand or with Complete deck",
         };
         ui.add_enabled(enabled, button).on_hover_text(hint).on_disabled_hover_text("Pick a commander first").clicked()
+    }
+
+    /// Share and Buy, after the steps: both open the Share window, at its
+    /// sharing formats or its "Buy it" row.
+    fn share_buy_buttons(&mut self, ui: &mut egui::Ui, has_commander: bool) {
+        use crate::share::Format;
+        let colour = theme::step(4);
+        let size = if ui.ctx().screen_rect().width() < crate::NARROW { 14.0 } else { 16.0 };
+        let button = |text: &str| {
+            egui::Button::new(RichText::new(text).size(size).strong().color(egui::Color32::WHITE))
+                .fill(colour)
+                .rounding(6.0)
+        };
+        let buying = |f: Format| matches!(f, Format::TcgPlayer | Format::CardKingdom | Format::ManaPool);
+        let share = ui
+            .add_enabled(has_commander, button("📤 Share"))
+            .on_hover_text("Moxfield, Archidekt, a plain list, a share link or a deck image")
+            .on_disabled_hover_text("Pick a commander first");
+        if share.clicked() {
+            if buying(self.share.format) {
+                self.share.format = Format::Link;
+            }
+            self.share_open = true;
+            self.share.deck_changed();
+        }
+        let buy = ui
+            .add_enabled(has_commander, button("💳 Buy"))
+            .on_hover_text("A list for TCGplayer, Card Kingdom or Mana Pool's mass entry")
+            .on_disabled_hover_text("Pick a commander first");
+        if buy.clicked() {
+            if !buying(self.share.format) {
+                self.share.format = Format::TcgPlayer;
+            }
+            self.share_open = true;
+            self.share.deck_changed();
+        }
     }
 
     /// What to do on this step, and its buttons.
