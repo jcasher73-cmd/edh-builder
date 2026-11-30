@@ -264,6 +264,13 @@ pub struct State {
     pub inbox_show_done: bool,
     /// Open the inbox once signed in (the page was opened with #feedback).
     pub inbox_wanted: bool,
+    /// Offer sign-in (or guest) once the server says nobody is signed in:
+    /// set when the page was opened plainly (not from a link).
+    pub welcome_wanted: bool,
+    /// The sign-in window is the page-load welcome, with Continue as guest.
+    pub welcome: bool,
+    /// The welcome's "Don't ask again on this browser" box.
+    pub welcome_skip: bool,
 
     /// The site's totals for the menu bar; `None` until the first reply.
     pub counts: Option<Counts>,
@@ -302,6 +309,9 @@ impl State {
             inbox: None,
             inbox_show_done: false,
             inbox_wanted: false,
+            welcome_wanted: false,
+            welcome: false,
+            welcome_skip: false,
             counts: None,
             counts_due: 0,
             counts_busy: false,
@@ -381,10 +391,29 @@ fn provider_label(p: &str) -> &str {
 }
 
 /// The Sign in window (also: create an account, choose a new password).
+/// Where the welcome's "Don't ask again" is remembered.
+const GUEST_KEY: &str = "guest-ok.json";
+
+/// The page-load welcome is wanted: nobody's signed in and this browser
+/// hasn't said "Don't ask again".
+pub fn welcome_allowed() -> bool {
+    crate::storage::read(GUEST_KEY).is_none()
+}
+
 pub fn sign_in_window(ctx: &egui::Context, st: &mut State, window: egui::Window) -> Option<Action> {
     let mut action = None;
     let mut open = st.sign_in_open;
+    let mut guest = false;
     window.open(&mut open).show(ctx, |ui| {
+        let welcome = st.welcome && !matches!(st.mode, Mode::Reset(_));
+        if welcome {
+            ui.heading("Welcome to the EDH Builder");
+            ui.label(
+                "Sign in to keep your decks in your account, open them on any device and share them. \
+                 Or carry on as a guest: your decks stay in this browser.",
+            );
+            ui.add_space(6.0);
+        }
         if let Mode::Reset(token) = &st.mode {
             let token = token.clone();
             ui.label("Choose a new password (at least 8 characters).");
@@ -455,8 +484,26 @@ pub fn sign_in_window(ctx: &egui::Context, st: &mut State, window: egui::Window)
             let colour = if *good { crate::theme::info() } else { crate::theme::error() };
             ui.colored_label(colour, text);
         }
+        if welcome {
+            ui.separator();
+            let button = egui::Button::new(RichText::new("Continue as guest").size(16.0));
+            if ui.add_sized([ui.available_width(), 32.0], button).clicked() {
+                guest = true;
+            }
+            ui.checkbox(&mut st.welcome_skip, "Don't ask again on this browser")
+                .on_hover_text("Sign in any time with the Sign in button at the top right.");
+        }
     });
+    if guest {
+        if st.welcome_skip {
+            let _ = crate::storage::write(GUEST_KEY, b"true");
+        }
+        open = false;
+    }
     st.sign_in_open = open && st.sign_in_open;
+    if !st.sign_in_open {
+        st.welcome = false;
+    }
     action
 }
 

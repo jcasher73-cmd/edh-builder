@@ -147,19 +147,46 @@ impl App {
             .fill(theme::mix(base, colour, if all_done { 0.32 } else { 0.2 }));
         let resp = egui::TopBottomPanel::top("steps").frame(frame).show(ctx, |ui| {
             ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
-                for (i, step) in Step::ALL.into_iter().enumerate() {
-                    if i > 0 {
-                        ui.label(RichText::new("›").size(18.0).weak());
-                    }
-                    if self.step_button(ui, step, narrow, has_commander) {
-                        go = Some(step);
-                    }
+            if narrow {
+                // A phone: a grid of equal buttons rather than a wrapping
+                // row (which left arrows dangling and a step on its own
+                // line): the four steps across (two by two when very
+                // narrow), then Share and Buy splitting a row.
+                let gap = 4.0;
+                let width = ui.available_width();
+                let per_row = if width >= 330.0 { 4 } else { 2 };
+                let w = (width - gap * (per_row - 1) as f32) / per_row as f32;
+                for row in Step::ALL.chunks(per_row) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.spacing_mut().button_padding = egui::vec2(4.0, 6.0);
+                        for &step in row {
+                            if self.step_button(ui, step, narrow, has_commander, Some(w)) {
+                                go = Some(step);
+                            }
+                        }
+                    });
                 }
-                ui.separator();
-                self.share_buy_buttons(ui, has_commander);
-            });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.spacing_mut().button_padding = egui::vec2(4.0, 6.0);
+                    self.share_buy_buttons(ui, has_commander, Some((width - gap) / 2.0));
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+                    for (i, step) in Step::ALL.into_iter().enumerate() {
+                        if i > 0 {
+                            ui.label(RichText::new("›").size(18.0).weak());
+                        }
+                        if self.step_button(ui, step, narrow, has_commander, None) {
+                            go = Some(step);
+                        }
+                    }
+                    ui.separator();
+                    self.share_buy_buttons(ui, has_commander, None);
+                });
+            }
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| self.step_line(ui, narrow, &mut go));
             ui.add_space(5.0);
@@ -180,13 +207,19 @@ impl App {
 
     /// One step's button: filled with its colour when it's the current step,
     /// outlined with a ✔ when done, plain otherwise. True when clicked.
-    fn step_button(&self, ui: &mut egui::Ui, step: Step, narrow: bool, has_commander: bool) -> bool {
+    /// `width`: a fixed width (the phone's grid).
+    fn step_button(&self, ui: &mut egui::Ui, step: Step, narrow: bool, has_commander: bool, width: Option<f32>) -> bool {
         let current = self.guide.step == step;
         let done = self.step_done(step);
         let colour = theme::step(step.number());
-        let size = if narrow { 14.0 } else { 16.0 };
-        let mark = if done { "✔ " } else { "" };
-        let mut text = RichText::new(format!("{mark}{}  {}", step.number(), step.label(narrow))).size(size);
+        let size = if narrow { 13.0 } else { 16.0 };
+        // On a phone the ✔ stands in for the number, to fit the grid.
+        let label = match (done, narrow) {
+            (true, true) => format!("✔ {}", step.label(narrow)),
+            (true, false) => format!("✔ {}  {}", step.number(), step.label(narrow)),
+            (false, _) => format!("{}  {}", step.number(), step.label(narrow)),
+        };
+        let mut text = RichText::new(label).size(size);
         let mut button = if current {
             text = text.strong().color(egui::Color32::WHITE);
             egui::Button::new(text).fill(colour).stroke(egui::Stroke::new(2.0_f32, theme::mix(colour, egui::Color32::WHITE, 0.45)))
@@ -197,6 +230,9 @@ impl App {
             egui::Button::new(text).stroke(egui::Stroke::new(1.0_f32, theme::mix(ui.visuals().weak_text_color(), colour, 0.5)))
         };
         button = button.rounding(6.0);
+        if let Some(w) = width {
+            button = button.min_size(egui::vec2(w, 0.0));
+        }
         let enabled = step == Step::Commander || has_commander;
         let hint = match step {
             Step::Commander => "Search for a commander, or pick a random one",
@@ -209,14 +245,19 @@ impl App {
 
     /// Share and Buy, after the steps: both open the Share window, at its
     /// sharing formats or its "Buy it" row.
-    fn share_buy_buttons(&mut self, ui: &mut egui::Ui, has_commander: bool) {
+    /// `width`: each button's fixed width (the phone's grid).
+    fn share_buy_buttons(&mut self, ui: &mut egui::Ui, has_commander: bool, width: Option<f32>) {
         use crate::share::Format;
         let colour = theme::step(4);
         let size = if ui.ctx().screen_rect().width() < crate::NARROW { 14.0 } else { 16.0 };
         let button = |text: &str| {
-            egui::Button::new(RichText::new(text).size(size).strong().color(egui::Color32::WHITE))
+            let b = egui::Button::new(RichText::new(text).size(size).strong().color(egui::Color32::WHITE))
                 .fill(colour)
-                .rounding(6.0)
+                .rounding(6.0);
+            match width {
+                Some(w) => b.min_size(egui::vec2(w, 0.0)),
+                None => b,
+            }
         };
         let buying = |f: Format| matches!(f, Format::TcgPlayer | Format::CardKingdom | Format::ManaPool);
         let share = ui
@@ -294,7 +335,10 @@ impl App {
                 let count = self.deck.as_ref().map_or(0, |d| d.count());
                 if count == deck::DECK_SIZE {
                     ui.colored_label(theme::good(), format!("✔ {count} / {} cards. Done!", deck::DECK_SIZE));
-                    ui.label("Look it over in Deck view, check Stats, or Share it.");
+                    ui.label("Look it over in Deck view, check its Stats, or Share it.");
+                    if action(ui, "📊 Stats", theme::step(4)).clicked() {
+                        self.stats_open = true;
+                    }
                     if action(ui, "Share…", theme::step(4)).clicked() {
                         self.share_open = true;
                         self.share.deck_changed();

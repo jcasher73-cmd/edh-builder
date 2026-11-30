@@ -1,5 +1,10 @@
 //! The Mana base window: tick lands into the deck by section.
 //!
+//! - Any-colour lands: Command Tower, Exotic Orchard, City of Brass and the
+//!   like (offered to commanders of two or more colours, where "any colour"
+//!   means something), and the creature-type lands Three Tree City, Cavern of
+//!   Souls, Path of Ancestry... (offered to every commander). Each with a
+//!   short note on what it does.
 //! - Triomes: the ten three-colour lands from Ikoria and Streets of New
 //!   Capenna, offered when all three colours fit the commander. The section
 //!   is left out entirely for a commander with fewer than three colours.
@@ -23,7 +28,7 @@
 //! Each box shows whether that land is in the deck; ticking adds it, unticking
 //! removes it. Each card's price is beside it. The fixed lists are looked up on Scryfall in one request the
 //! first time the window opens, for their pictures, types and colours.
-//! All 100 names checked against Scryfall on 2026-11-29 (the cycles with
+//! All 115 names checked against Scryfall on 2026-11-29 (the cycles with
 //! Scryfall's `is:dual`, `is:bondland`, `is:fastland`, ... and the Verges by
 //! name).
 
@@ -191,6 +196,26 @@ pub const ORIGINAL_DUALS: [&str; 10] = [
 ];
 
 /// Each fetch land with the two colours of the basic land types it finds.
+/// Lands that make any colour (or many): name, a short note, and whether it
+/// needs a commander of two or more colours to be worth playing.
+pub const ANY_COLOUR: [(&str, &str, bool); 15] = [
+    ("Command Tower", "any colour in your commander's", true),
+    ("Exotic Orchard", "a colour an opponent's lands could make", true),
+    ("Path of Ancestry", "your commander's colours; scry on a creature of its type", true),
+    ("Three Tree City", "as many of one colour as your creatures of a chosen type", false),
+    ("Cavern of Souls", "any colour for creatures of a type, which can't be countered", false),
+    ("Plaza of Heroes", "any colour for legendary spells", false),
+    ("Unclaimed Territory", "any colour for creatures of a chosen type", false),
+    ("Secluded Courtyard", "any colour for creatures of a type, or their abilities", false),
+    ("City of Brass", "any colour, 1 damage each time", true),
+    ("Mana Confluence", "any colour, 1 life each time", true),
+    ("Forbidden Orchard", "any colour; an opponent gets a 1/1 Spirit", true),
+    ("Spire of Industry", "any colour for 1 life, if you control an artifact", true),
+    ("Ancient Ziggurat", "any colour, for creature spells only", true),
+    ("Grand Coliseum", "enters tapped; any colour, 1 damage each time", true),
+    ("Tarnished Citadel", "any colour, 3 damage each time", true),
+];
+
 pub const FETCHES: [(&str, [&str; 2]); 10] = [
     ("Flooded Strand", ["W", "U"]),
     ("Polluted Delta", ["U", "B"]),
@@ -242,13 +267,14 @@ pub enum Edit {
     AutoBasics(bool),
 }
 
-/// All 100 fixed lands from Scryfall, 75 per request (its limit): two requests.
+/// All 115 fixed lands from Scryfall, 75 per request (its limit): two requests.
 pub async fn load() -> Result<Vec<Card>, String> {
-    let identifiers: Vec<serde_json::Value> = TRIOMES
+    let identifiers: Vec<serde_json::Value> = ANY_COLOUR
         .iter()
-        .chain(SHOCKS.iter())
-        .chain(DUALS.iter().flat_map(|d| d.3.iter()))
-        .copied()
+        .map(|(name, _, _)| *name)
+        .chain(TRIOMES.iter().copied())
+        .chain(SHOCKS.iter().copied())
+        .chain(DUALS.iter().flat_map(|d| d.3.iter()).copied())
         .chain(FETCHES.iter().map(|(name, _)| *name))
         .map(|name| {
             if ORIGINAL_DUALS.contains(&name) {
@@ -397,6 +423,22 @@ pub fn show(
                 }
             }
             Lands::Loaded(cards) => {
+                let any_names: Vec<&str> =
+                    ANY_COLOUR.iter().filter(|(_, _, multi)| !multi || can_fit(2, identity)).map(|(n, _, _)| *n).collect();
+                let any: Vec<Item> = pick(cards, &any_names, |_| true)
+                    .into_iter()
+                    .filter(|i| keep(&i.id))
+                    .map(|i| {
+                        let note = ANY_COLOUR.iter().find(|(n, _, _)| *n == i.name).map(|(_, note, _)| note.to_string());
+                        Item { detail: note, ..i }
+                    })
+                    .collect();
+                let about = if can_fit(2, identity) {
+                    "Lands that make any colour, or several."
+                } else {
+                    "Creature-type and legendary lands (the any-colour ones need a commander of two or more colours)."
+                };
+                section(ui, deck, &mut edits, "Any-colour lands", about, &any, None, &over("any-colour land"), price);
                 if can_fit(3, identity) {
                     let fit = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
                     let note = if fit.is_empty() {
@@ -665,10 +707,14 @@ mod tests {
     #[ignore]
     fn live_lands_all_found() {
         let cards = scryfall::block(load()).unwrap();
-        assert_eq!(cards.len(), 100, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
+        assert_eq!(cards.len(), 115, "found: {:?}", cards.iter().map(|c| &c.name).collect::<Vec<_>>());
         let atraxa = id("WUBG");
         let n = |names: &[&str]| pick(&cards, names, |c| fits(&c.color_identity, &atraxa)).len();
         assert_eq!(n(&TRIOMES), 4, "Atraxa: Indatha, Zagoth, Spara's HQ, Raffine's Tower");
+        for (name, _, _) in ANY_COLOUR {
+            let c = cards.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("{name} not found"));
+            assert!(c.color_identity.is_empty(), "{name} has a colour identity, so can't go in every deck");
+        }
         assert_eq!(n(&SHOCKS), 6, "Atraxa: every pair of W, U, B, G");
         for (title, _, _, names) in &DUALS {
             assert_eq!(n(names), 6, "{title}: one per pair of W, U, B, G");

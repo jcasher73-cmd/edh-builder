@@ -391,7 +391,11 @@ impl App {
         }
         // Who's signed in (in a browser, the cookie says).
         account_task!(app, ctx, async { account::Msg::Me(account::me().await) });
-        match take_share_link() {
+        let link = take_share_link();
+        // Opened plainly (not from a share, public-deck, reset or feedback
+        // link): offer sign-in or guest once the server says who's in.
+        app.account.welcome_wanted = link.is_none() && account::welcome_allowed();
+        match link {
             // A share link: show what it holds.
             Some(link) if link.starts_with("#deck=") => {
                 app.import_text = link;
@@ -808,7 +812,13 @@ impl App {
         let Some(deck) = &mut self.deck else { return };
         match edit {
             DeckEdit::Remove(name) => deck.remove(&name),
-            DeckEdit::Basic(land, delta) => deck.change_basic(land, delta),
+            // Setting a basic by hand switches automatic basics off first
+            // (keeping the numbers it had filled in), or the change would be
+            // undone straight away to match the land total.
+            DeckEdit::Basic(land, delta) => {
+                deck.auto_basics = false;
+                deck.change_basic(land, delta);
+            }
             DeckEdit::LandTarget(n) => deck.set_land_target(n),
             DeckEdit::AutoBasics(on) => deck.auto_basics = on,
         }
@@ -1180,6 +1190,7 @@ impl App {
             match edit {
                 deckview::Edit::Remove(name) => self.apply_deck_edit(DeckEdit::Remove(name)),
                 deckview::Edit::PickVersion(name) => self.open_versions(name, ui.ctx()),
+                deckview::Edit::OpenStats => self.stats_open = true,
             }
         }
     }
@@ -2051,7 +2062,14 @@ impl App {
             ui.visuals().text_color()
         };
         ui.heading("Your deck");
-        ui.colored_label(colour, RichText::new(format!("{count} / {} cards", deck::DECK_SIZE)).strong());
+        let mut open_stats = false;
+        ui.horizontal(|ui| {
+            ui.colored_label(colour, RichText::new(format!("{count} / {} cards", deck::DECK_SIZE)).strong());
+            open_stats = ui
+                .button("📊 Stats")
+                .on_hover_text("Mana curve, average mana value, colours, Game Changers, salt")
+                .clicked();
+        });
         if count > deck::DECK_SIZE {
             ui.colored_label(theme::error(), format!("{} too many", count - deck::DECK_SIZE));
         }
@@ -2139,19 +2157,30 @@ impl App {
 
             let basics = deck::basics_for(&cmd.color_identity);
             let total: u32 = basics.iter().map(|b| deck.basic(b)).sum();
-            ui.strong(format!("Basic lands ({total})"));
-            let by_hand = !deck.auto_basics;
-            let why = "Filled in automatically to reach your land total. \
-                       To set them by hand, untick \"Fill the rest with basics automatically\" in Mana base.";
+            ui.horizontal(|ui| {
+                ui.strong(format!("Basic lands ({total})"));
+                let mut auto = deck.auto_basics;
+                let hint = "Ticked: basics fill whatever the land total still needs, split across your colours. \
+                            Pressing + or − sets them by hand instead (and unticks this).";
+                if ui.checkbox(&mut auto, "Automatic").on_hover_text(hint).changed() {
+                    edits.push(DeckEdit::AutoBasics(auto));
+                }
+            });
+            if !deck.auto_basics && !basics.is_empty() {
+                let (have, want) = (deck.land_count(), deck.land_target());
+                if have != want {
+                    ui.label(RichText::new(format!("Lands {have} / {want}: tick Automatic to fill to {want}.")).weak());
+                }
+            }
             for land in basics {
                 ui.horizontal(|ui| {
-                    let minus = ui.add_enabled(by_hand, egui::Button::new("−").small());
-                    if minus.on_disabled_hover_text(why).clicked() {
+                    let n = deck.basic(land);
+                    let minus = ui.add_enabled(n > 0, egui::Button::new("−").small());
+                    if minus.on_hover_text(format!("One {land} fewer")).clicked() {
                         edits.push(DeckEdit::Basic(land, -1));
                     }
-                    ui.label(format!("{:>2}", deck.basic(land)));
-                    let plus = ui.add_enabled(by_hand, egui::Button::new("+").small());
-                    if plus.on_disabled_hover_text(why).clicked() {
+                    ui.label(format!("{n:>2}"));
+                    if ui.small_button("+").on_hover_text(format!("One more {land}")).clicked() {
                         edits.push(DeckEdit::Basic(land, 1));
                     }
                     ui.label(land);
@@ -2166,6 +2195,9 @@ impl App {
 
         for edit in edits {
             self.apply_deck_edit(edit);
+        }
+        if open_stats {
+            self.stats_open = true;
         }
         if let Some(s) = new_source {
             self.choose_price_source(s, ui.ctx());
@@ -2329,9 +2361,6 @@ impl App {
         }
         if tool(ui, "Building the Deck…", "The Command Zone's deckbuilding template, and every suggested card by type") {
             self.template_open = true;
-        }
-        if tool(ui, "Stats…", "Mana curve, average mana value, colours, Game Changers, salt") {
-            self.stats_open = true;
         }
         if tool(ui, "Share…", "Moxfield, Archidekt, a share link, a deck image, buy lists") {
             self.share_open = true;
@@ -2605,7 +2634,13 @@ impl App {
                 account::Mode::SignUp => "Create an account",
                 account::Mode::SignIn => "Sign in",
             };
-            let window = fit_window(ctx, egui::Window::new(title).id(egui::Id::new("sign-in")).collapsible(false), 320.0);
+            let title = if self.account.welcome { "Welcome" } else { title };
+            let mut window = egui::Window::new(title).id(egui::Id::new("sign-in")).collapsible(false);
+            // The page-load welcome sits in the middle of the screen.
+            if self.account.welcome && !is_narrow(ctx) {
+                window = window.anchor(egui::Align2::CENTER_CENTER, [0.0, -60.0]);
+            }
+            let window = fit_window(ctx, window, 340.0);
             if let Some(a) = account::sign_in_window(ctx, &mut self.account, window) {
                 self.account_action(a, ctx);
             }
@@ -2769,7 +2804,14 @@ impl App {
         match msg {
             account::Msg::Me(result) => {
                 let signed_in = result.as_ref().is_ok_and(|m| m.user.is_some());
+                let signed_out = result.as_ref().is_ok_and(|m| m.user.is_none());
                 st.me = Some(result);
+                if std::mem::take(&mut st.welcome_wanted) && signed_out && !st.sign_in_open {
+                    st.mode = account::Mode::SignIn;
+                    st.message = None;
+                    st.welcome = true;
+                    st.sign_in_open = true;
+                }
                 if signed_in {
                     self.after_sign_in(ctx);
                 }

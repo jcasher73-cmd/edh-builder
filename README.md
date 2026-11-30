@@ -46,6 +46,17 @@ The **Sign in** button (top right) offers Discord, Google, or an email and
 password (with *Create an account* and *Forgot password?*, which emails a
 link to choose a new one). Signed out, decks stay in the browser as before.
 
+**Welcome on page load** (2026-11-29): opened plainly and signed out, the
+page starts with the sign-in window in the middle, titled *Welcome*, with
+**Continue as guest** and a *Don't ask again on this browser* box
+(remembered as `guest-ok.json` in browser storage). It isn't shown when the
+page was opened from a share link, a public deck link, a password-reset or
+sign-in link, or the owner's feedback link.
+
+Users are numbered in the order they join (`users.id`, auto-increment) and
+each has a `created_at` time, so the first users can be listed with
+`SELECT id, name, email, created_at FROM users ORDER BY id LIMIT 5`.
+
 - Signing in copies the browser's decks into the account (unless the account
   has a newer copy), and from then on each save goes to the browser at once
   and to the account a moment later. Opening a deck picks up a newer copy
@@ -114,7 +125,7 @@ isn't needed, it's in the home folder).
 The **menu bar** across the top holds the major options: *Deck builder*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
 Deck view in that layout); *My inventory* (desktop); the deck's tools
-*Mana base…*, *Building the Deck…*, *Stats…* and *Share…* (greyed out until a
+*Mana base…*, *Building the Deck…* and *Share…* (greyed out until a
 commander is picked; they work from the builder and the deck view); and
 *📥 Import* and *🎨 Colours* at the right, then the MTG Jim logo
 (`assets/logo.png`, built into the app; made from the original artwork
@@ -197,10 +208,19 @@ bar's tools still work at any time.
    a ticked box means that land is in the deck:
    - *Total lands* slider (25-45, starts at 38). With "Fill the rest with
      basics automatically" ticked (the default), basics are kept at the total
-     minus your other lands, split evenly across the commander's colours, and
-     the deck panel's basic − / + buttons are greyed out; untick it to set
-     basics by hand. Spell/land MDFCs aren't counted as lands but are shown
+     minus your other lands, split evenly across the commander's colours.
+     The deck panel's basic − / + always work: pressing one sets basics by
+     hand (it unticks automatic, keeping the numbers it had), and its own
+     **Automatic** box beside "Basic lands" turns it back on. (Until
+     2026-11-29 the buttons were greyed out while automatic was on, which
+     read as broken.) Spell/land MDFCs aren't counted as lands but are shown
      beside the count.
+   - *Any-colour lands*: Command Tower, Exotic Orchard, Path of Ancestry,
+     City of Brass, Mana Confluence, Forbidden Orchard, Spire of Industry,
+     Ancient Ziggurat, Grand Coliseum, Tarnished Citadel (for commanders of
+     two or more colours), and Three Tree City, Cavern of Souls, Plaza of
+     Heroes, Unclaimed Territory, Secluded Courtyard (for every commander),
+     each with a note on what it does.
    - *Triomes* (Ikoria and Streets of New Capenna) whose three colours all fit
      the commander, with an "Add all" box. Not shown for a commander with
      fewer than three colours.
@@ -308,7 +328,9 @@ bar's tools still work at any time.
    12/12 card advantage, 12/12 targeted, 6/6 mass, 13/10 ramp, 37 plan
    cards; a very tight $25 can't find enough cheap plan cards (19/30).
 
-   **Stats…** shows the mana curve (0-6 and 7+) and average mana value of the
+   **📊 Stats** (beside the card count in the deck panel and the deck view,
+   and on step 4's line once the deck is full; it left the menu bar
+   2026-11-29) shows the mana curve (0-6 and 7+) and average mana value of the
    non-land cards (commander left out), and for each of the commander's
    colours the coloured symbols in your spells' costs beside the lands that
    make that colour. It also has:

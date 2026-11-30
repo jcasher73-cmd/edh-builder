@@ -95,6 +95,8 @@ pub struct Row {
 pub enum Edit {
     Remove(String),
     PickVersion(String),
+    /// The Stats button beside the deck's count and price.
+    OpenStats,
 }
 
 /// The group a row falls in, and a key that puts the groups in order.
@@ -209,6 +211,9 @@ pub fn show(ui: &mut egui::Ui, settings: &mut Settings, rows: &[Row], store: &st
         let count: u32 = rows.iter().map(|r| r.qty).sum();
         let total: f32 = rows.iter().filter_map(|r| r.price.map(|p| p * r.qty as f32)).sum();
         ui.label(RichText::new(format!("{count} cards · ${total:.2} at {store}")).strong());
+        if ui.button("📊 Stats").on_hover_text("Mana curve, average mana value, colours, Game Changers, salt").clicked() {
+            edits.push(Edit::OpenStats);
+        }
     });
     ui.separator();
 
