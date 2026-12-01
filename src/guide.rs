@@ -334,9 +334,8 @@ impl App {
                     next_button(ui, go);
                 }
             }
+            // Opens on the question itself: Building on a budget? Yes / No.
             Step::Budget => {
-                ui.label("Only want cards within a budget? Turn Budget on and set it, or leave it off.");
-                ui.end_row();
                 self.budget_controls(ui);
                 ui.end_row();
                 next_button(ui, go);

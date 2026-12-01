@@ -1149,52 +1149,78 @@ impl App {
     /// Set your budget step. Saved when changed.
     fn budget_controls(&mut self, ui: &mut egui::Ui) {
         let before = self.budget;
-        ui.horizontal_wrapped(|ui| {
-            let label = if self.budget.on { "Budget: Yes" } else { "Budget: No" };
-            let hint = format!(
-                "Yes: only list cards that fit a budget, priced at {} (the printing + would add, non-foil). \
-                 It also applies to the Template, Complete deck and the Mana base.",
-                self.price_source.label()
-            );
-            ui.toggle_value(&mut self.budget.on, label).on_hover_text(hint);
-            if self.budget.on {
-                ui.label("Constraint:");
-                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::CardValue, "Card value")
-                    .on_hover_text("Every card costs less than this");
-                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::DeckValue, "Deck value")
-                    .on_hover_text(
-                        "The whole deck (commander included, basics not) costs no more than this; \
-                         Complete deck picks cards so the finished deck fits",
-                    );
-                let (amount, step, max) = match self.budget.constraint {
-                    budget::Constraint::CardValue => (&mut self.budget.card_limit, 0.25, 1000.0),
-                    budget::Constraint::DeckValue => (&mut self.budget.deck_limit, 5.0, 100_000.0),
-                };
-                touch_keyboard::note(ui.add(
-                    egui::DragValue::new(amount).prefix("$").speed(step).range(0.05..=max).fixed_decimals(2),
-                ));
-                if self.budget.constraint == budget::Constraint::DeckValue {
-                    ui.checkbox(&mut self.budget.deck_card_cap, "Card limit").on_hover_text(
-                        "Optional: also keep every card under this price, so one card can't take most of the budget",
-                    );
-                    if self.budget.deck_card_cap {
-                        touch_keyboard::note(ui.add(
-                            egui::DragValue::new(&mut self.budget.deck_card_limit)
-                                .prefix("$")
-                                .speed(0.25)
-                                .range(0.05..=1000.0)
-                                .fixed_decimals(2),
-                        ))
-                        .on_hover_text("Each card under this price");
+        // The question first, big: Yes or No.
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                let size = if is_narrow(ui.ctx()) { 16.0 } else { 18.0 };
+                ui.label(RichText::new("Building on a budget?").size(size).strong());
+                let hint = format!(
+                    "Yes: only suggest cards that fit, priced at {} (the printing + would add, non-foil). \
+                     It applies to Cards that work with it, the Template, Complete deck and the Mana base.",
+                    self.price_source.label()
+                );
+                for (on, text) in [(true, "Yes"), (false, "No")] {
+                    let chosen = self.budget.on == on;
+                    let mut label = RichText::new(text).size(size).strong();
+                    if chosen {
+                        label = label.color(Color32::WHITE);
                     }
+                    let mut button = egui::Button::new(label).rounding(6.0).min_size(egui::vec2(64.0, 0.0));
+                    if chosen {
+                        button = button.fill(theme::step(2));
+                    }
+                    if ui.add(button).on_hover_text(&hint).clicked() {
+                        self.budget.on = on;
+                    }
+                }
+            });
+            if !self.budget.on {
+                return;
+            }
+            let amount = |ui: &mut egui::Ui, value: &mut f32, speed: f64, max: f32| {
+                touch_keyboard::note(ui.add(
+                    egui::DragValue::new(value).prefix("$").speed(speed).range(0.05..=max).fixed_decimals(2),
+                ))
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.budget.card_cap, "Card price limit?")
+                    .on_hover_text("Every card costs less than this, so no one card takes most of the budget");
+                if self.budget.card_cap {
+                    ui.label("each card under");
+                    amount(ui, &mut self.budget.card_limit, 0.25, 1000.0);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.budget.deck_cap, "Deck price limit?").on_hover_text(
+                    "The whole deck, commander included, costs no more than this; \
+                     Complete deck picks cards so the finished deck fits",
+                );
+                if self.budget.deck_cap {
+                    ui.label("the whole deck up to");
+                    amount(ui, &mut self.budget.deck_limit, 5.0, 100_000.0);
                     if let Some(budget::Rule::Left { left, .. }) = self.budget_rule() {
                         let used = (self.budget.deck_limit - left).max(0.0);
-                        let text = format!("deck ${used:.2} so far, ${left:.2} left");
+                        let text = format!("${used:.2} so far, ${left:.2} left");
                         let colour = if left > 0.0 { theme::good() } else { theme::warn() };
                         ui.colored_label(colour, text);
                     }
                 }
+            });
+            if self.budget.deck_cap {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("ℹ Basic lands don't count toward the deck budget.").weak());
+                    ui.checkbox(&mut self.budget.count_basics, "Count them, at")
+                        .on_hover_text("Basics come in the deck as counts, not printings: set what one costs you");
+                    amount(ui, &mut self.budget.basic_price, 0.01, 10.0).on_hover_text("Price per basic land");
+                    ui.label("each");
+                });
             }
+            if !self.budget.card_cap && !self.budget.deck_cap {
+                ui.colored_label(theme::warn(), "Tick a card or deck price limit: with neither, nothing is limited.");
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             if self.budget.on {
                 if self.budget_prices_loading {
                     ui.spinner();
@@ -1221,14 +1247,17 @@ impl App {
     /// What the Budget switch allows right now: `None` when it's off. For
     /// Deck value it depends on what the deck already costs.
     fn budget_rule(&self) -> Option<budget::Rule> {
-        let total = match (&self.deck, self.budget.constraint) {
+        let total = match &self.deck {
             // With no store prices, the deck is priced at TCGplayer too.
-            (Some(d), budget::Constraint::DeckValue) if self.budget.on && self.budget_uses_tcgplayer() => {
+            Some(d) if self.budget.on && self.budget.deck_cap && self.budget_uses_tcgplayer() => {
                 stats::price(d, |id, f| stats::tcgplayer_lookup(&self.prices, id, f)).total
             }
-            (Some(d), budget::Constraint::DeckValue) if self.budget.on => self.deck_price(d).0.total,
+            Some(d) if self.budget.on && self.budget.deck_cap => self.deck_price(d).0.total,
             _ => 0.0,
         };
+        // Basics, only when asked to count them.
+        let basics = self.deck.as_ref().map_or(0, |d| d.basics.values().sum::<u32>());
+        let total = total + self.budget.basics_cost(basics);
         self.budget.rule(total)
     }
 
@@ -1554,7 +1583,8 @@ impl App {
                 let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
                 let price = |id: &str| self.budget_price(id);
                 let budget_note = rule.map(|r| self.budget_line(&r, "suggested or added"));
-                let money = rule.and_then(|r| r.money_left()).map(|left| template::Money { left, price: &price });
+                let basic_price = self.budget.basics_cost(1);
+                let money = rule.and_then(|r| r.money_left()).map(|left| template::Money { left, price: &price, basic_price });
                 let roles = match &self.plan_roles {
                     (id, _, Some(Ok(r))) if *id == cmd.id => template::RolesState::Known(r),
                     (id, _, Some(Err(e))) if *id == cmd.id => template::RolesState::Failed(e),

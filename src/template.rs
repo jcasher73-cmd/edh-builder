@@ -171,6 +171,8 @@ pub struct Completion {
 pub struct Money<'a> {
     pub left: f32,
     pub price: &'a dyn Fn(&str) -> Option<f32>,
+    /// What one basic land costs the budget: 0 unless basics count.
+    pub basic_price: f32,
 }
 
 /// Fills the template's non-land categories as far as the suggestions allow.
@@ -286,10 +288,14 @@ pub fn complete(
     // money can buy.
     const CENT: f32 = 0.005; // rounding slack on sums of prices
     const SPREAD: f32 = 2.0; // a pick may cost up to this many average shares
-    let mut money_left = money.as_ref().map(|m| m.left);
+    // The lands still to come arrive as basics: when basics count toward the
+    // budget, their cost is set aside before any card is picked, so the
+    // finished deck fits with them in it.
+    let basics_cost = money.as_ref().map_or(0.0, |m| lands_to_come as f32 * m.basic_price);
+    let mut money_left = money.as_ref().map(|m| (m.left - basics_cost).max(0.0));
     let mut out_of_money = false;
-    let mut spend = 0.0;
-    if let Some(m) = &money {
+    let mut spend = basics_cost;
+    if let (Some(m), Some(left)) = (&money, money_left) {
         cands.retain_mut(|c| match (m.price)(&c.pick.id) {
             Some(p) => {
                 c.price = p;
@@ -301,7 +307,7 @@ pub fn complete(
         prices.sort_by(f32::total_cmp);
         let (mut sum, mut can) = (0.0, 0u32);
         for p in prices {
-            if can == room || sum + p > m.left + CENT {
+            if can == room || sum + p > left + CENT {
                 break;
             }
             sum += p;
@@ -1060,7 +1066,7 @@ mod tests {
             "One" => Some(1.0),
             _ => None,
         };
-        let money = Money { left: 10.0, price: &price };
+        let money = Money { left: 10.0, price: &price, basic_price: 0.0 };
         let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &PlanRoles::new(), &|_| true, Some(money));
         let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
@@ -1069,7 +1075,7 @@ mod tests {
         assert!(!c.out_of_money);
 
         // $2.50 buys only two of the cheapest: it stops short, and says why.
-        let money = Money { left: 2.5, price: &price };
+        let money = Money { left: 2.5, price: &price, basic_price: 0.0 };
         let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &PlanRoles::new(), &|_| true, Some(money));
         let mut names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         names.sort_unstable();
@@ -1148,12 +1154,57 @@ mod tests {
         let pool: Vec<Pick> = ["Dear", "C1", "C2", "C3", "C4", "C5"].iter().map(|n| plan(n, None)).collect();
         let edhrec: EdhrecPlay = [("Dear".to_string(), (0.9, 0.9))].into();
         let price = |id: &str| Some(if id == "Dear" { 3.0 } else { 0.2 });
-        let money = Money { left: 4.0, price: &price };
+        let money = Money { left: 4.0, price: &price, basic_price: 0.0 };
         let c = complete(&d, &fill(&d), &targets, &HashMap::new(), &edhrec, &pool, &PlanRoles::new(), &|_| true, Some(money));
         let names: Vec<&str> = c.picks.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names.len(), 4);
         assert_ne!(names[0], "Dear", "{names:?}");
         assert!(c.spend <= 4.0 + 0.001, "spent {}", c.spend);
+    }
+
+    /// Basics that count toward the budget: the ones Complete deck will add
+    /// are paid for first, so the cards picked leave room for them.
+    #[test]
+    fn complete_pays_for_the_basics_to_come() {
+        let mut d = Deck::new("c", "Cmd");
+        d.auto_basics = false;
+        d.set_land_target(26); // one land still to come
+        d.change_basic("Forest", 25);
+        for i in 0..71 {
+            card(&mut d, &format!("Plan {i}"), "Creature", &[]);
+        }
+        let targets = Targets { lands: 26, ramp: 0, draw: 0, targeted: 0, mass: 0, plan: 0 };
+        let tagged: HashMap<&'static str, Vec<Card>> = [(
+            Category::Ramp.label(),
+            vec![scry("Eight", "Artifact"), scry("Five", "Artifact"), scry("Two", "Artifact"), scry("One", "Artifact")],
+        )]
+        .into();
+        let edhrec: EdhrecPlay = [("Eight", 0.9), ("Five", 0.8), ("Two", 0.2), ("One", 0.1)]
+            .into_iter()
+            .map(|(n, s)| (n.to_string(), (s, 0.0)))
+            .collect();
+        let price = |id: &str| match id {
+            "Eight" => Some(8.0),
+            "Five" => Some(5.0),
+            "Two" => Some(2.0),
+            "One" => Some(1.0),
+            _ => None,
+        };
+        let run = |basic_price: f32| {
+            let money = Money { left: 10.0, price: &price, basic_price };
+            let c = complete(&d, &fill(&d), &targets, &tagged, &edhrec, &[], &PlanRoles::new(), &|_| true, Some(money));
+            let mut names: Vec<String> = c.picks.iter().map(|p| p.name.clone()).collect();
+            names.sort_unstable();
+            (names, c.basics, c.spend)
+        };
+        // Basics free: $10 on two cards, Eight and Two.
+        let (names, basics, spend) = run(0.0);
+        assert_eq!((names, basics), (vec!["Eight".to_string(), "Two".to_string()], 1));
+        assert!((spend - 10.0).abs() < 0.001, "spent {spend}");
+        // A basic at $2: $8 for the cards, so Eight no longer fits beside one.
+        let (names, basics, spend) = run(2.0);
+        assert_eq!((names, basics), (vec!["Five".to_string(), "Two".to_string()], 1));
+        assert!((spend - 9.0).abs() < 0.001 && spend <= 10.0, "spent {spend}, the basic included");
     }
 
     #[test]
