@@ -94,6 +94,41 @@ pub fn price(deck: &Deck, lookup: impl Fn(&str, &str) -> Lookup) -> Price {
     p
 }
 
+/// The Game Changer badge's colours, (background, text): white with none,
+/// yellow with 1 to 3 (Bracket 3), red with 4 or more (Bracket 4+). Fixed
+/// colours rather than the scheme's, as asked (James, 2026-12-01); the
+/// count and bracket are written on it too, so it doesn't rest on colour.
+pub fn game_changer_colours(n: usize) -> (Color32, Color32) {
+    match n {
+        0 => (Color32::WHITE, Color32::from_rgb(30, 30, 30)),
+        1..=3 => (Color32::from_rgb(250, 214, 50), Color32::from_rgb(30, 30, 30)),
+        _ => (Color32::from_rgb(200, 40, 40), Color32::WHITE),
+    }
+}
+
+/// "Game Changers: 2" on its colour, the bracket note on hover. `pending`:
+/// cards whose Game Changer status isn't looked up yet.
+pub fn game_changer_badge(ui: &mut egui::Ui, n: usize, pending: usize) -> egui::Response {
+    let (fill, text) = game_changer_colours(n);
+    let bracket = match n {
+        0 => "any bracket",
+        1..=3 => "Bracket 3+",
+        _ => "Bracket 4+",
+    };
+    let label = RichText::new(format!("Game Changers: {n}  ·  {bracket}")).strong().color(text);
+    let frame = egui::Frame::none()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, Color32::from_gray(120)))
+        .rounding(6.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0));
+    let hint = if pending > 0 {
+        format!("{} ({pending} card(s) still being checked)", bracket_note(n))
+    } else {
+        bracket_note(n).to_string()
+    };
+    frame.show(ui, |ui| ui.label(label)).response.on_hover_text(hint)
+}
+
 /// What a Game Changer count means for the Commander brackets: none are
 /// allowed in Brackets 1-2, up to three in Bracket 3, any number in 4-5.
 pub fn bracket_note(game_changers: usize) -> &'static str {
@@ -391,6 +426,16 @@ fn share_bar(ui: &mut egui::Ui, share: f32, colour: Color32) {
 mod tests {
     use super::*;
     use crate::deck::{Deck, Details};
+
+    #[test]
+    fn game_changer_badge_colours() {
+        assert_eq!(game_changer_colours(0).0, Color32::WHITE);
+        for n in 1..=3 {
+            assert_eq!(game_changer_colours(n).0, Color32::from_rgb(250, 214, 50), "{n}: yellow");
+        }
+        assert_eq!(game_changer_colours(4).0, Color32::from_rgb(200, 40, 40));
+        assert_eq!(game_changer_colours(9).0, Color32::from_rgb(200, 40, 40));
+    }
 
     #[test]
     fn counts_pips() {

@@ -130,7 +130,7 @@ impl App {
     }
 
     /// Goes to a step, opening what it's about.
-    fn go_to_step(&mut self, step: Step, ctx: &egui::Context) {
+    pub(crate) fn go_to_step(&mut self, step: Step, ctx: &egui::Context) {
         self.guide.step = step;
         match step {
             Step::Commander => self.pane = Pane::Commanders,
@@ -389,6 +389,8 @@ impl App {
                         self.guide.show_complete = true;
                     }
                 }
+                let (game_changers, pending) = self.game_changers();
+                crate::stats::game_changer_badge(ui, game_changers, pending);
                 // The deck's own link, then everything to do with the deck.
                 ui.end_row();
                 self.deck_link(ui);

@@ -989,6 +989,7 @@ impl App {
                 manabase::Edit::AutoBasics(on) => self.apply_deck_edit(DeckEdit::AutoBasics(on)),
                 manabase::Edit::ReloadMdfcs => self.load_mdfcs(ctx),
                 manabase::Edit::ReloadRocks => self.load_rocks(ctx),
+                manabase::Edit::Done => self.go_to_step(guide::Step::Template, ctx),
             }
         }
     }
@@ -1143,6 +1144,17 @@ impl App {
         for c in cards {
             self.prices.entry(c.id.clone()).or_insert_with(|| c.prices.clone());
         }
+    }
+
+    /// Game Changers in the deck, the commander included, and how many cards
+    /// aren't looked up yet: the badge in the deck panel, Build your deck and
+    /// step 5.
+    fn game_changers(&self) -> (usize, usize) {
+        let Some(deck) = &self.deck else { return (0, 0) };
+        let cards = deck.cards.iter().filter(|c| c.is_game_changer()).count();
+        let commander = self.commander.as_ref().is_some_and(|c| c.game_changer);
+        let pending = deck.cards.iter().filter(|c| c.game_changer.is_none()).count();
+        (cards + usize::from(commander), pending)
     }
 
     /// The Budget switch and its settings: on the Cards page, and the guide's
@@ -1579,6 +1591,9 @@ impl App {
             .open(&mut open)
             .default_height(640.0)
             .show(ctx, |ui| {
+                let (game_changers, pending) = self.game_changers();
+                stats::game_changer_badge(ui, game_changers, pending);
+                ui.add_space(2.0);
                 let rule = self.budget_rule();
                 let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
                 let price = |id: &str| self.budget_price(id);
@@ -2223,9 +2238,8 @@ impl App {
         }
         ui.label(format!("Lands: {} / {}", deck.land_count(), deck.land_target()))
             .on_hover_text("Lands in the deck / the total set in Mana base");
-        let game_changers =
-            deck.cards.iter().filter(|c| c.is_game_changer()).count() + usize::from(cmd.game_changer);
-        ui.label(format!("Game Changers: {game_changers}")).on_hover_text(stats::bracket_note(game_changers));
+        let (game_changers, pending) = self.game_changers();
+        stats::game_changer_badge(ui, game_changers, pending);
         let (price, waiting, _, error) = self.deck_price(deck);
         let mut new_source = None;
         ui.horizontal(|ui| {

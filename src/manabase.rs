@@ -263,6 +263,8 @@ pub enum Edit {
     LandTarget(u32),
     /// The "Fill the rest with basics automatically" box.
     AutoBasics(bool),
+    /// Done: on to the next step, Build your deck.
+    Done,
 }
 
 /// All 115 fixed lands from Scryfall, 75 per request (its limit): two requests.
@@ -457,6 +459,25 @@ pub fn show(
         }
     });
     let find = Filter { text: find_text.trim().to_lowercase(), budget: budget.is_some() };
+    // Done, pinned under the lists: laid out before them so it keeps its
+    // place at the bottom of the window while they scroll.
+    egui::TopBottomPanel::bottom("mana-base-done")
+        .frame(egui::Frame::none())
+        .show_separator_line(true)
+        .show_inside(ui, |ui| {
+            ui.add_space(6.0);
+            let green = crate::theme::step(5);
+            let text = RichText::new("✔ Done  ›  Build your deck").size(17.0).strong().color(egui::Color32::WHITE);
+            let button = egui::Button::new(text)
+                .fill(green)
+                .stroke(egui::Stroke::new(2.0_f32, crate::theme::mix(green, egui::Color32::WHITE, 0.45)))
+                .rounding(8.0)
+                .min_size(egui::vec2(ui.available_width(), 38.0));
+            if ui.add(button).on_hover_text("Close Mana base and open step 4, Build your deck").clicked() {
+                edits.push(Edit::Done);
+            }
+            ui.add_space(2.0);
+        });
     egui::ScrollArea::vertical().show(ui, |ui| {
         if find.on() {
             found_lands(ui, deck, &mut edits, found, &keep, price);
