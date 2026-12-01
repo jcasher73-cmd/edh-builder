@@ -117,6 +117,94 @@ pub struct Input<'a> {
     pub prices_loading: bool,
 }
 
+/// The Find box's state, kept in egui's memory between frames.
+#[derive(Clone, Default)]
+struct FindState {
+    text: String,
+    /// Which match is shown (wraps round).
+    at: usize,
+    /// Scroll to it: set by typing or Next, cleared once it has been drawn
+    /// (its group may need a frame to open first).
+    pending: bool,
+}
+
+/// What the list needs from the Find box this frame.
+struct Find {
+    /// The card to highlight.
+    target: Option<String>,
+    /// Scroll to it this frame.
+    jump: bool,
+    id: egui::Id,
+}
+
+/// Names matching `text` (any part of the name, any case), in list order,
+/// and those of them the Budget rule hides.
+fn matches<'a>(groups: &'a [(&'static str, Vec<Row>)], text: &str, keep: Option<&dyn Fn(&str) -> bool>) -> (Vec<&'a str>, Vec<&'a str>) {
+    let needle = text.trim().to_lowercase();
+    let (mut shown, mut hidden) = (Vec::new(), Vec::new());
+    if needle.is_empty() {
+        return (shown, hidden);
+    }
+    for r in groups.iter().flat_map(|(_, rows)| rows) {
+        if r.name.to_lowercase().contains(&needle) {
+            if keep.is_none_or(|k| k(&r.id)) {
+                shown.push(r.name.as_str());
+            } else {
+                hidden.push(r.name.as_str());
+            }
+        }
+    }
+    (shown, hidden)
+}
+
+/// "Find: [____] 2 of 5  Next": the browser's own find can't see into the
+/// app (it's drawn, not text), so this brings a card into view instead.
+fn find_bar(ui: &mut egui::Ui, groups: &[(&'static str, Vec<Row>)], input: &Input) -> Find {
+    let id = ui.id().with("by-type-find");
+    let mut st: FindState = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let shown = ui.horizontal_wrapped(|ui| {
+        ui.label("Find:");
+        let field = crate::touch_keyboard::note(ui.add(
+            egui::TextEdit::singleline(&mut st.text).hint_text("card name").desired_width(170.0),
+        ));
+        if field.changed() {
+            st.at = 0;
+            st.pending = true;
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // After the edit, so a letter just typed counts this frame.
+        let (shown, hidden) = matches(groups, &st.text, input.keep);
+        if st.text.trim().is_empty() {
+            return shown;
+        }
+        match shown.len() {
+            0 if !hidden.is_empty() => {
+                ui.label(RichText::new(format!("{}: hidden by Budget", hidden[0])).color(crate::theme::warn()));
+            }
+            0 => {
+                ui.label(RichText::new("Not among the suggestions").weak());
+            }
+            n => {
+                ui.label(format!("{} of {n}", st.at % n + 1));
+                if (ui.add_enabled(n > 1, egui::Button::new("Next")).clicked() || enter) && n > 1 {
+                    st.at = (st.at + 1) % n;
+                    st.pending = true;
+                }
+            }
+        }
+        if ui.small_button("×").on_hover_text("Clear").clicked() {
+            st = FindState::default();
+            return Vec::new();
+        }
+        shown
+    })
+    .inner;
+    let target = (!shown.is_empty()).then(|| shown[st.at % shown.len()].to_string());
+    let jump = st.pending && target.is_some();
+    ui.data_mut(|d| d.insert_temp(id, st));
+    Find { target, jump, id }
+}
+
 /// Draws the pane; returns the card whose + was clicked.
 pub fn show(ui: &mut egui::Ui, groups: &[(&'static str, Vec<Row>)], deck: &Deck, input: Input) -> Option<Row> {
     let mut add = None;
@@ -144,6 +232,8 @@ pub fn show(ui: &mut egui::Ui, groups: &[(&'static str, Vec<Row>)], deck: &Deck,
                 .color(crate::theme::info()),
         );
     }
+    let find = find_bar(ui, groups, &input);
+    let mut scrolled = false;
     egui::ScrollArea::vertical().id_salt("by-type").auto_shrink(false).show(ui, |ui| {
         for (group, rows) in groups {
             let shown: Vec<&Row> = rows.iter().filter(|r| input.keep.is_none_or(|k| k(&r.id))).collect();
@@ -152,7 +242,13 @@ pub fn show(ui: &mut egui::Ui, groups: &[(&'static str, Vec<Row>)], deck: &Deck,
             } else {
                 format!("{group} ({})", rows.len())
             };
-            egui::CollapsingHeader::new(header).id_salt(("by-type", *group)).default_open(true).show(ui, |ui| {
+            let found_here = find.target.as_ref().is_some_and(|t| shown.iter().any(|r| r.name == *t));
+            egui::CollapsingHeader::new(header)
+                .id_salt(("by-type", *group))
+                .default_open(true)
+                // A found card's group opens, even if it was folded away.
+                .open((found_here && find.jump).then_some(true))
+                .show(ui, |ui| {
                 if shown.is_empty() {
                     ui.label(RichText::new("None within the budget.").weak());
                     return;
@@ -169,9 +265,22 @@ pub fn show(ui: &mut egui::Ui, groups: &[(&'static str, Vec<Row>)], deck: &Deck,
                             add = Some(r.clone());
                         }
                         let image = scryfall::image_url_for_id(&r.id);
-                        ui.add(egui::Label::new(&r.name).sense(egui::Sense::hover())).on_hover_ui(move |ui| {
+                        let found = find.target.as_deref() == Some(r.name.as_str());
+                        let mut name = RichText::new(&r.name);
+                        if found {
+                            name = name.strong().background_color(crate::theme::mix(
+                                ui.visuals().panel_fill,
+                                crate::theme::good(),
+                                0.35,
+                            ));
+                        }
+                        let label = ui.add(egui::Label::new(name).sense(egui::Sense::hover())).on_hover_ui(move |ui| {
                             ui.add(egui::Image::new(image.as_str()).max_width(240.0));
                         });
+                        if found && find.jump {
+                            label.scroll_to_me(Some(egui::Align::Center));
+                            scrolled = true;
+                        }
                         match r.synergy {
                             Some(s) => {
                                 let pct = s * 100.0;
@@ -199,6 +308,9 @@ pub fn show(ui: &mut egui::Ui, groups: &[(&'static str, Vec<Row>)], deck: &Deck,
             });
         }
     });
+    if scrolled {
+        ui.data_mut(|d| d.get_temp_mut_or_default::<FindState>(find.id).pending = false);
+    }
     add
 }
 
@@ -248,6 +360,23 @@ mod tests {
             "Sol Ring is listed once, under its type list rather than Top Cards"
         );
         assert_eq!(g[0].1[0].inclusion, Some(0.25));
+    }
+
+    #[test]
+    fn find_matches_in_list_order() {
+        let g = from_edhrec(&[
+            list("Creatures", vec![cv("Relentless Rats", 0.5), cv("Rat Colony", 0.1)]),
+            list("Instants", vec![cv("Pirate's Pillage", 0.2), cv("Dark Ritual", 0.2)]),
+        ]);
+        let keep_all = None;
+        assert_eq!(matches(&g, " RAT", keep_all).0, ["Relentless Rats", "Rat Colony", "Pirate's Pillage"]);
+        assert_eq!(matches(&g, "colony", keep_all).0, ["Rat Colony"]);
+        assert!(matches(&g, "  ", keep_all).0.is_empty(), "an empty box finds nothing");
+        // Budget hides Rat Colony: it's reported, not jumped to.
+        let cheap = |id: &str| id != "id-Rat Colony";
+        let (shown, hidden) = matches(&g, "colony", Some(&cheap));
+        assert!(shown.is_empty());
+        assert_eq!(hidden, ["Rat Colony"]);
     }
 
     #[test]

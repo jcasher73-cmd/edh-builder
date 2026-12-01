@@ -250,6 +250,11 @@ impl Deck {
         1 + self.cards.iter().map(|c| c.copies).sum::<u32>() + self.basics.values().sum::<u32>()
     }
 
+    /// The deck's entry for a card, if it's in.
+    pub fn card(&self, name: &str) -> Option<&DeckCard> {
+        self.cards.iter().find(|c| c.name == name)
+    }
+
     /// Copies of a card in the deck (0: not in it).
     #[cfg(test)]
     pub fn copies(&self, name: &str) -> u32 {

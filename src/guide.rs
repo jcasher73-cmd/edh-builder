@@ -198,8 +198,12 @@ impl App {
             egui::vec2(rect.width() * done_count as f32 / Step::ALL.len() as f32, 3.0),
         );
         let strip_colour = if all_done { theme::good() } else { colour };
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("step-progress")))
-            .rect_filled(strip, 0.0, strip_colour);
+        // On the bar's own layer, so windows cover it like the rest of the
+        // bar. It was on the Foreground layer, above every window: on a phone
+        // the Building the Deck window lies over the bar, and the strip showed
+        // through as a line across it that stayed put while the window
+        // scrolled (2026-12-01, step 3's green).
+        ctx.layer_painter(resp.response.layer_id).rect_filled(strip, 0.0, strip_colour);
         if let Some(step) = go {
             self.go_to_step(step, ctx);
         }

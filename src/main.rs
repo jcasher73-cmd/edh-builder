@@ -751,6 +751,11 @@ impl App {
     fn add_to_deck(&mut self, id: String, name: String, type_line: Option<String>, ctx: &egui::Context) {
         let Some(deck) = &mut self.deck else { return };
         if !deck.add(&id, &name, type_line) {
+            // Already in: another copy, if it's a card that allows several.
+            if deck.card(&name).is_some_and(|c| c.copies < c.limit()) {
+                deck.change_copies(&name, 1);
+                self.save_deck();
+            }
             return;
         }
         let commander_id = deck.commander_id.clone();
@@ -2277,8 +2282,22 @@ fn price_cell(ui: &mut egui::Ui, price: Option<f32>) {
 }
 
 /// The + in front of a suggestion; a ✔ instead if the card is already in.
+/// A card that allows several copies (Relentless Rats, Nazgûl) keeps its +
+/// until the limit, with "in deck / allowed" beside it: "3/∞", "9/9".
 fn add_button(ui: &mut egui::Ui, deck: Option<&deck::Deck>, name: &str) -> bool {
     match deck {
+        Some(d) if d.card(name).is_some_and(|c| c.is_multi()) => {
+            let c = d.card(name).expect("just checked");
+            let limit = if c.limit() == deck::ANY { "∞".to_string() } else { c.limit().to_string() };
+            ui.horizontal(|ui| {
+                let more = c.copies < c.limit();
+                let plus = ui.add_enabled(more, egui::Button::new("+").small());
+                let count = RichText::new(format!("{}/{limit}", c.copies)).small().color(theme::good());
+                ui.label(count).on_hover_text(format!("{} in your deck; {limit} allowed", c.copies));
+                plus.on_hover_text("Add another copy").on_disabled_hover_text("As many as it allows").clicked()
+            })
+            .inner
+        }
         Some(d) if d.contains(name) => {
             ui.add_enabled(false, egui::Button::new("✔").small()).on_disabled_hover_text("Already in your deck");
             false
