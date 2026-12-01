@@ -7,7 +7,7 @@
 //! "Mana Artifacts", "Utility Lands"...), and its cards carry no type line,
 //! so the type is the list a card is in. A card found only in the mixed
 //! lists ("Top Cards", "New Cards", "High Synergy Cards", "Game Changers")
-//! goes under Other. Without an EDHREC page the suggestions are Scryfall's
+//! takes its type from Scryfall (see `from_edhrec`). Without an EDHREC page the suggestions are Scryfall's
 //! most-played cards, which do carry a type line (and no synergy).
 
 use eframe::egui::{self, RichText};
@@ -51,7 +51,14 @@ fn group_of_list(header: &str) -> Option<&'static str> {
 
 /// EDHREC's lists sorted into type groups, in the deck panel's order, each
 /// group best synergy first. A card is listed once.
-pub fn from_edhrec(lists: &[CardList]) -> Vec<(&'static str, Vec<Row>)> {
+///
+/// EDHREC puts each card in ONE list: a card in "Top Cards" is left out of
+/// "Creatures" (Nazgûl for Sauron, 2026-12-01; about 25 of Sauron's cards
+/// were in the mixed lists, among them the most played). So those cards take
+/// their type from Scryfall's type line, by card id (`type_line_of`, which
+/// the suggestions' price lookup fills in), and only go under Other until
+/// it's known.
+pub fn from_edhrec(lists: &[CardList], type_line_of: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, Vec<Row>)> {
     let mut group: std::collections::HashMap<&str, &'static str> = std::collections::HashMap::new();
     for list in lists {
         if let Some(g) = group_of_list(&list.header) {
@@ -66,13 +73,18 @@ pub fn from_edhrec(lists: &[CardList]) -> Vec<(&'static str, Vec<Row>)> {
         if !seen.insert(cv.name.as_str()) {
             continue;
         }
-        let g = group.get(cv.name.as_str()).copied().unwrap_or("Other");
+        let type_line = type_line_of(&cv.id);
+        let g = group
+            .get(cv.name.as_str())
+            .copied()
+            .or_else(|| type_line.as_deref().map(deck::group_for))
+            .unwrap_or("Other");
         rows.push((
             g,
             Row {
                 id: cv.id.clone(),
                 name: cv.name.clone(),
-                type_line: None,
+                type_line,
                 synergy: Some(cv.synergy),
                 inclusion: Some(cv.inclusion()),
             },
@@ -345,21 +357,48 @@ mod tests {
             list("Lands", vec![cv("Command Tower", 0.0)]),
             list("Instants", vec![cv("Bolt", 0.0)]),
         ];
-        let g = from_edhrec(&lists);
-        let names: Vec<(&str, Vec<&str>)> =
-            g.iter().map(|(g, rows)| (*g, rows.iter().map(|r| r.name.as_str()).collect())).collect();
+        let unknown = |_: &str| None;
+        let g = from_edhrec(&lists, &unknown);
+        let names = |g: &[(&'static str, Vec<Row>)]| -> Vec<(&'static str, Vec<String>)> {
+            g.iter().map(|(g, rows)| (*g, rows.iter().map(|r| r.name.clone()).collect())).collect()
+        };
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            names,
+            names(&g),
             vec![
-                ("Creatures", vec!["Dragon", "Elf"]),
-                ("Instants", vec!["Bolt"]),
-                ("Artifacts", vec!["Orb", "Sol Ring"]),
-                ("Lands", vec!["Crypt", "Command Tower"]),
-                ("Other", vec!["Mystery"]),
+                ("Creatures", v(&["Dragon", "Elf"])),
+                ("Instants", v(&["Bolt"])),
+                ("Artifacts", v(&["Orb", "Sol Ring"])),
+                ("Lands", v(&["Crypt", "Command Tower"])),
+                ("Other", v(&["Mystery"])),
             ],
             "Sol Ring is listed once, under its type list rather than Top Cards"
         );
         assert_eq!(g[0].1[0].inclusion, Some(0.25));
+
+        // EDHREC's real shape (Sauron, 2026-12-01): Nazgûl only in Top Cards.
+        // With Scryfall's type lines it goes under Creatures; the type list
+        // still wins where there is one, and an unknown card stays in Other.
+        let lists = vec![
+            list("Top Cards", vec![cv("Nazgûl", 0.6), cv("Reanimate", 0.1), cv("Mystery", 0.5)]),
+            list("Creatures", vec![cv("Lord of the Nazgûl", 0.3)]),
+        ];
+        let scryfall = |id: &str| match id {
+            "id-Nazgûl" => Some("Creature — Wraith Knight".to_string()),
+            "id-Reanimate" => Some("Sorcery".to_string()),
+            "id-Lord of the Nazgûl" => Some("Legendary Creature — Wraith Noble".to_string()),
+            _ => None,
+        };
+        let g = from_edhrec(&lists, &scryfall);
+        assert_eq!(
+            names(&g),
+            vec![
+                ("Creatures", v(&["Nazgûl", "Lord of the Nazgûl"])),
+                ("Sorceries", v(&["Reanimate"])),
+                ("Other", v(&["Mystery"])),
+            ]
+        );
+        assert_eq!(g[0].1[0].type_line.as_deref(), Some("Creature — Wraith Knight"));
     }
 
     #[test]
@@ -367,7 +406,7 @@ mod tests {
         let g = from_edhrec(&[
             list("Creatures", vec![cv("Relentless Rats", 0.5), cv("Rat Colony", 0.1)]),
             list("Instants", vec![cv("Pirate's Pillage", 0.2), cv("Dark Ritual", 0.2)]),
-        ]);
+        ], &|_| None);
         let keep_all = None;
         assert_eq!(matches(&g, " RAT", keep_all).0, ["Relentless Rats", "Rat Colony", "Pirate's Pillage"]);
         assert_eq!(matches(&g, "colony", keep_all).0, ["Rat Colony"]);

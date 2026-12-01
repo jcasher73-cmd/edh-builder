@@ -46,7 +46,11 @@ const COLOURS: [(&str, &str); 5] = [
 enum Msg {
     Commanders { generation: u64, result: Result<scryfall::SearchPage, String> },
     /// Prices for one commander's suggested cards, for the Budget switch.
-    SuggestionPrices { commander_id: String, result: Result<Vec<(String, scryfall::Prices)>, String> },
+    /// Also their type lines (by id): EDHREC's mixed lists don't say a type.
+    SuggestionPrices {
+        commander_id: String,
+        result: Result<Vec<(String, scryfall::Prices, Option<String>)>, String>,
+    },
     /// "Pick a random commander": Scryfall's pick, or `None` if none match.
     RandomCommander(Result<Option<Card>, String>),
     Suggestions { commander_id: String, result: Result<Suggestions, String> },
@@ -300,6 +304,9 @@ struct App {
     /// Scryfall prices by card (printing) id, for the deck price. In memory
     /// only: fetched fresh each time a deck is opened.
     prices: std::collections::HashMap<String, scryfall::Prices>,
+    /// Scryfall type lines by card id, for Cards by type: EDHREC leaves a
+    /// card in "Top Cards" out of its type list. Comes with the prices.
+    type_lines: std::collections::HashMap<String, String>,
     /// Which store the deck is priced at, and the store lists loaded so far.
     price_source: prices::Source,
     store_lists: std::collections::HashMap<prices::Source, StoreList>,
@@ -376,6 +383,7 @@ impl App {
             version_card: None,
             printings: (String::new(), versions::Printings::Loading),
             prices: std::collections::HashMap::new(),
+            type_lines: std::collections::HashMap::new(),
             price_source: prices::Source::Tcgplayer,
             store_lists: std::collections::HashMap::new(),
             account: account::State::new(),
@@ -1063,7 +1071,10 @@ impl App {
             }
             _ => return, // not loaded yet: try again next frame
         };
-        let ids: Vec<String> = ids.into_iter().filter(|id| !self.prices.contains_key(id)).collect();
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !(self.prices.contains_key(id) && self.type_lines.contains_key(id)))
+            .collect();
         let commander_id = cmd.id.clone();
         self.budget_prices_for = Some(commander_id.clone());
         self.budget_prices_error = None;
@@ -1075,7 +1086,7 @@ impl App {
         net::spawn(async move {
             let result = scryfall::cards_by_id(&ids)
                 .await
-                .map(|cards| cards.into_iter().map(|c| (c.id, c.prices)).collect());
+                .map(|cards| cards.into_iter().map(|c| (c.id, c.prices, c.type_line)).collect());
             let _ = tx.send(Msg::SuggestionPrices { commander_id, result });
             ctx.request_repaint();
         });
@@ -1228,7 +1239,9 @@ impl App {
     fn cards_by_type(&self, ui: &mut egui::Ui) -> Option<bytype::Row> {
         let deck = self.deck.as_ref()?;
         let groups = match &self.suggestions {
-            SuggestState::Edhrec { lists, .. } => bytype::from_edhrec(lists),
+            SuggestState::Edhrec { lists, .. } => {
+                bytype::from_edhrec(lists, &|id: &str| self.type_lines.get(id).cloned())
+            }
             SuggestState::Popular(cards) => bytype::from_popular(cards),
             SuggestState::Loading => {
                 ui.horizontal(|ui| {
@@ -1519,7 +1532,14 @@ impl App {
                     let current = self.commander.as_ref().map(|c| &c.id) == Some(&commander_id);
                     match result {
                         // Prices are good to keep even if the commander changed.
-                        Ok(list) => self.prices.extend(list),
+                        Ok(list) => {
+                            for (id, prices, type_line) in list {
+                                if let Some(t) = type_line {
+                                    self.type_lines.insert(id.clone(), t);
+                                }
+                                self.prices.insert(id, prices);
+                            }
+                        }
                         Err(e) if current => self.budget_prices_error = Some(e),
                         Err(_) => {}
                     }
