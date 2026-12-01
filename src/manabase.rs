@@ -478,6 +478,22 @@ pub fn show(
             }
             ui.add_space(2.0);
         });
+    // The lands already in the deck, so ticking one shows where it went:
+    // beside the lists when there's room, folded above them on a phone.
+    if ui.available_width() >= 520.0 {
+        egui::SidePanel::right("mana-base-added")
+            .frame(egui::Frame::none().inner_margin(egui::Margin { left: 8.0, ..Default::default() }))
+            .resizable(false)
+            .exact_width(200.0)
+            .show_inside(ui, |ui| {
+                ui.strong(added_title(deck));
+                egui::ScrollArea::vertical().id_salt("mana-base-added").show(ui, |ui| added(ui, deck, &mut edits));
+            });
+    } else {
+        egui::CollapsingHeader::new(added_title(deck))
+            .id_salt("mana-base-added")
+            .show(ui, |ui| egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| added(ui, deck, &mut edits)));
+    }
     egui::ScrollArea::vertical().show(ui, |ui| {
         if find.on() {
             found_lands(ui, deck, &mut edits, found, &keep, price);
@@ -771,6 +787,36 @@ fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[&Item], 
                 ui.label(RichText::new(d).weak());
             }
         });
+    }
+}
+
+/// "Lands in your deck (37 / 38)": the side list's heading.
+fn added_title(deck: &Deck) -> String {
+    format!("Lands in your deck ({} / {})", deck.land_count(), deck.land_target())
+}
+
+/// The deck's lands (MDFCs with a land side too), in the order added,
+/// each with × to take it out; then the basics, which the land total
+/// and the deck panel look after.
+fn added(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>) {
+    let lands = deck.cards.iter().filter(|c| c.type_line.as_deref().is_some_and(|t| t.contains("Land")));
+    let mut any = false;
+    for c in lands {
+        any = true;
+        ui.horizontal(|ui| {
+            if ui.small_button("×").on_hover_text("Take it out of the deck").clicked() {
+                edits.push(Edit::Remove(c.name.clone()));
+            }
+            ui.label(&c.name);
+        });
+    }
+    let basics: u32 = deck.basics.values().sum();
+    if basics > 0 {
+        let each: Vec<String> = deck.basics.iter().map(|(name, n)| format!("{name} {n}")).collect();
+        ui.label(RichText::new(format!("Basics: {}", each.join(", "))).weak());
+    }
+    if !any && basics == 0 {
+        ui.label(RichText::new("None yet: tick lands to add them.").weak());
     }
 }
 

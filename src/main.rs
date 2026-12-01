@@ -955,7 +955,8 @@ impl App {
         });
         let mut open = self.mana_open;
         let mut edits = Vec::new();
-        fit_window(ctx, egui::Window::new(format!("Mana base: {}", cmd.name)), 380.0)
+        // Wide enough for the lands added beside the lists.
+        fit_window(ctx, egui::Window::new(format!("Mana base: {}", cmd.name)), 640.0)
             .open(&mut open)
             .default_height(560.0)
             .show(ctx, |ui| {
@@ -1614,7 +1615,7 @@ impl App {
                     money,
                     roles,
                     show_complete: self.guide.show_complete,
-                    highlight_complete: self.guide.step == guide::Step::Complete,
+                    highlight_complete: self.guide.step == guide::Step::Template,
                 };
                 let mut added = None;
                 if narrow {

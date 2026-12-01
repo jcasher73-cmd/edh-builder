@@ -4,10 +4,9 @@
 //! 1. Pick a commander (the panel on the left).
 //! 2. Set your budget (the Budget switch, on the step's own line).
 //! 3. Fix your mana base (the Mana base window).
-//! 4. Build your deck (the Template, and every suggested card by type).
-//! 5. Complete your deck: by hand from "Cards that work with it", or
-//!    automatically with the Template's Complete deck; its link, Stats,
-//!    Share and Buy.
+//! 4. Build your deck (the Template, every suggested card by type, and
+//!    Complete deck to fill it to 100 automatically).
+//! 5. Complete your deck: its link, Stats, Share and Buy.
 //!
 //! The steps are a guide, not a gate: any step can be clicked at any time
 //! (once there's a commander), and the menu bar's buttons still work.
@@ -63,7 +62,7 @@ pub struct Guide {
     /// Last frame's window states, to notice one being closed.
     mana_was_open: bool,
     template_was_open: bool,
-    /// Step 5's "Complete automatically": scroll the Template window to its
+    /// Step 4's "Complete deck automatically": scroll the Template window to its
     /// Complete deck button (cleared once it has).
     pub show_complete: bool,
     /// The account's deck list has been asked for and not yet come back.
@@ -261,8 +260,8 @@ impl App {
             Step::Commander => "Search for a commander, or pick a random one",
             Step::Budget => "Only suggest cards that fit a budget: per card, or for the whole deck",
             Step::ManaBase => "Opens Mana base: land total, dual lands, fetches, rocks",
-            Step::Template => "Opens Building the Deck: the Template and Cards by type",
-            Step::Complete => "Fill the deck to 100, by hand or with Complete deck",
+            Step::Template => "Opens Build your deck: the Template, Cards by type and Complete deck",
+            Step::Complete => "The deck's link, Stats, Share and Buy",
         };
         ui.add_enabled(enabled, button).on_hover_text(hint).on_disabled_hover_text("Pick a commander first").clicked()
     }
@@ -360,6 +359,26 @@ impl App {
                 if !self.template_open {
                     ui.label(RichText::new("Click Build your deck above to open it.").weak());
                 }
+                // Filling the deck automatically belongs here, with the
+                // Template it fills from (it was on step 5 until 2026-12-01).
+                let count = self.deck.as_ref().map_or(0, |d| d.count());
+                if count < deck::DECK_SIZE {
+                    ui.label(RichText::new(format!("{count} / {} cards.", deck::DECK_SIZE)).weak());
+                    let auto = ui
+                        .add(action_button("Complete deck automatically", theme::step(Step::Template.number())))
+                        .on_hover_text("Opens Build your deck at the Template's Complete deck button, which fills the deck to 100");
+                    if auto.clicked() {
+                        self.template_open = true;
+                        self.build_cards_pane = false;
+                        self.guide.show_complete = true;
+                    }
+                    if narrow && ui.button("Add by hand").clicked() {
+                        self.template_open = false;
+                        self.pane = Pane::Cards;
+                    }
+                }
+                let (game_changers, pending) = self.game_changers();
+                crate::stats::game_changer_badge(ui, game_changers, pending);
                 next_button(ui, go);
             }
             Step::Complete => {
@@ -373,20 +392,11 @@ impl App {
                     );
                 } else {
                     ui.label(format!(
-                        "{count} / {} cards. Add cards by hand with + (under Cards that work with it, \
-                         or Cards by type), or let Complete deck fill the rest.",
+                        "{count} / {} cards: fill the rest in Build your deck, by hand or with Complete deck.",
                         deck::DECK_SIZE
                     ));
-                    if narrow && ui.button("Add by hand").clicked() {
-                        self.pane = Pane::Cards;
-                    }
-                    let auto = ui
-                        .add(action_button("Complete automatically", theme::step(Step::Complete.number())))
-                        .on_hover_text("Opens Building the Deck at the Template's Complete deck button, which fills the deck to 100");
-                    if auto.clicked() {
-                        self.template_open = true;
-                        self.build_cards_pane = false;
-                        self.guide.show_complete = true;
+                    if action(ui, "‹ Build your deck", theme::step(Step::Template.number())).clicked() {
+                        *go = Some(Step::Template);
                     }
                 }
                 let (game_changers, pending) = self.game_changers();
