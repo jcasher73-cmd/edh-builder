@@ -303,6 +303,34 @@ pub async fn load_mdfcs(identity: &[String]) -> Result<Vec<Card>, String> {
     scryfall::search(&mdfc_query(identity)).await.map(|p| p.data)
 }
 
+/// The land search: any Commander-legal land in the commander's colours whose
+/// name contains `text`, most played first. Quotes are dropped from `text`,
+/// since it goes inside `name:"…"`.
+pub fn land_query(identity: &[String], text: &str) -> String {
+    let ci = if identity.is_empty() { "c".to_string() } else { identity.concat() };
+    format!("t:land legal:commander id<={ci} name:\"{}\"", text.replace('"', ""))
+}
+
+pub async fn find_lands(identity: &[String], text: &str) -> Result<Vec<Card>, String> {
+    scryfall::search(&land_query(identity, text)).await.map(|p| p.data)
+}
+
+/// Lands the search shows at most, of every one Scryfall finds.
+const FOUND_COUNT: usize = 30;
+
+/// The window's land search: what's typed (lower case, trimmed).
+struct Find(String);
+
+impl Find {
+    fn on(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    fn hit(&self, name: &str) -> bool {
+        !self.on() || name.to_lowercase().contains(&self.0)
+    }
+}
+
 const ROCK_COUNT: usize = 20;
 
 /// Mana rocks inside the commander's colour identity, most played first
@@ -397,6 +425,8 @@ pub fn show(
     utility: Option<&[CardView]>,
     budget: Option<Budget>,
     price: Price,
+    find_text: &mut String,
+    found: &Lands,
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
     let keep = |id: &str| budget.as_ref().is_none_or(|b| (b.keep)(id));
@@ -408,7 +438,23 @@ pub fn show(
         ui.label(RichText::new(&b.note).color(crate::theme::info()));
     }
     ui.separator();
+    ui.horizontal(|ui| {
+        let clear = !find_text.is_empty();
+        let width = ui.available_width() - if clear { 34.0 } else { 0.0 };
+        crate::touch_keyboard::note(ui.add(
+            egui::TextEdit::singleline(find_text).hint_text("🔍 Find a land by name").desired_width(width),
+        ));
+        if clear && ui.button("×").on_hover_text("Clear the search").clicked() {
+            find_text.clear();
+        }
+    });
+    let find = Find(find_text.trim().to_lowercase());
     egui::ScrollArea::vertical().show(ui, |ui| {
+        if find.on() {
+            found_lands(ui, deck, &mut edits, found, &keep, price);
+            ui.separator();
+            ui.label(RichText::new("In the lists below:").weak());
+        }
         match lands {
             Lands::NotLoaded | Lands::Loading => {
                 ui.horizontal(|ui| {
@@ -438,7 +484,7 @@ pub fn show(
                 } else {
                     "Creature-type and legendary lands (the any-colour ones need a commander of two or more colours)."
                 };
-                section(ui, deck, &mut edits, "Any-colour lands", about, &any, None, &over("any-colour land"), price);
+                section(ui, deck, &mut edits, &find, "Any-colour lands", about, &any, None, &over("any-colour land"), price);
                 if can_fit(3, identity) {
                     let fit = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
                     let note = if fit.is_empty() {
@@ -447,7 +493,7 @@ pub fn show(
                         over("triome")
                     };
                     let triomes: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                    section(ui, deck, &mut edits, "Triomes", "", &triomes, Some("Add all triomes"), &note, price);
+                    section(ui, deck, &mut edits, &find, "Triomes", "", &triomes, Some("Add all triomes"), &note, price);
                 }
                 if can_fit(2, identity) {
                     let fit = pick(cards, &SHOCKS, |c| fits(&c.color_identity, identity));
@@ -458,7 +504,7 @@ pub fn show(
                     };
                     let shocks: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
                     let about = "Enter untapped if you pay 2 life.";
-                    section(ui, deck, &mut edits, "Shock lands", about, &shocks, Some("Add all shock lands"), &note, price);
+                    section(ui, deck, &mut edits, &find, "Shock lands", about, &shocks, Some("Add all shock lands"), &note, price);
                     for (title, noun, about, names) in &DUALS {
                         let fit = pick(cards, names, |c| fits(&c.color_identity, identity));
                         let note = if fit.is_empty() {
@@ -468,7 +514,7 @@ pub fn show(
                         };
                         let items: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
                         let all = format!("Add all {}", title.split(" (").next().unwrap_or(title).to_lowercase());
-                        section(ui, deck, &mut edits, title, about, &items, Some(&all), &note, price);
+                        section(ui, deck, &mut edits, &find, title, about, &items, Some(&all), &note, price);
                     }
                 }
                 let fetch_names: Vec<&str> =
@@ -480,7 +526,7 @@ pub fn show(
                     over("fetch land")
                 };
                 let fetches: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
-                section(ui, deck, &mut edits, "Fetch lands", "", &fetches, Some("Add all fetch lands"), &note, price);
+                section(ui, deck, &mut edits, &find, "Fetch lands", "", &fetches, Some("Add all fetch lands"), &note, price);
             }
         }
 
@@ -511,12 +557,8 @@ pub fn show(
                     ui.label(RichText::new(over("MDFC")).weak());
                 } else {
                     let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                    egui::CollapsingHeader::new(format!(
-                        "{} in your colours, most played first ({in_deck} in deck)",
-                        items.len()
-                    ))
-                    .id_salt("mdfcs")
-                    .show(ui, |ui| rows(ui, deck, &mut edits, &items, price));
+                    let title = format!("{} in your colours, most played first ({in_deck} in deck)", items.len());
+                    collapsing(ui, deck, &mut edits, &find, "mdfcs", title, &items, price);
                 }
             }
         }
@@ -547,9 +589,8 @@ pub fn show(
                     })
                     .collect();
                 let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                egui::CollapsingHeader::new(format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len()))
-                    .id_salt("utility-lands")
-                    .show(ui, |ui| rows(ui, deck, &mut edits, &items, price));
+                let title = format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len());
+                collapsing(ui, deck, &mut edits, &find, "utility-lands", title, &items, price);
             }
         }
         ui.add_space(10.0);
@@ -575,16 +616,14 @@ pub fn show(
                     ui.label(RichText::new(over("mana rock")).weak());
                 } else {
                     let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                    egui::CollapsingHeader::new(format!(
-                        "Top {} for your colours, most played first ({in_deck} in deck)",
-                        items.len()
-                    ))
-                    .id_salt("mana-rocks")
-                    .show(ui, |ui| rows(ui, deck, &mut edits, &items, price))
-                    .header_response
-                    .on_hover_text(
-                        "Most played across all Commander decks that can use these colours, not just this commander's.",
-                    );
+                    let title = format!("Top {} for your colours, most played first ({in_deck} in deck)", items.len());
+                    if let Some(header) =
+                        collapsing(ui, deck, &mut edits, &find, "mana-rocks", title, &items, price)
+                    {
+                        header.on_hover_text(
+                            "Most played across all Commander decks that can use these colours, not just this commander's.",
+                        );
+                    }
                 }
             }
         }
@@ -633,6 +672,7 @@ fn section(
     ui: &mut egui::Ui,
     deck: &Deck,
     edits: &mut Vec<Edit>,
+    find: &Find,
     title: &str,
     about: &str,
     items: &[Item],
@@ -642,6 +682,11 @@ fn section(
 ) {
     // (`empty_note` explains an empty section: nothing fits, or nothing that
     // fits is under budget.)
+    // While searching, only the matches, and sections with none are hidden.
+    let shown: Vec<&Item> = items.iter().filter(|i| find.hit(&i.name)).collect();
+    if find.on() && shown.is_empty() {
+        return;
+    }
     ui.strong(title);
     if !about.is_empty() {
         ui.label(RichText::new(about).weak());
@@ -651,7 +696,7 @@ fn section(
         ui.add_space(10.0);
         return;
     }
-    if let Some(label) = all_label {
+    if let Some(label) = all_label.filter(|_| !find.on()) {
         let mut all = items.iter().all(|i| deck.contains(&i.name));
         if ui.checkbox(&mut all, format!("{label} ({})", items.len())).changed() {
             for i in items {
@@ -663,12 +708,12 @@ fn section(
             }
         }
     }
-    ui.indent(title, |ui| rows(ui, deck, edits, items, price));
+    ui.indent(title, |ui| rows(ui, deck, edits, &shown, price));
     ui.add_space(10.0);
 }
 
-fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[Item], price: Price) {
-    for i in items {
+fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[&Item], price: Price) {
+    for &i in items {
         ui.horizontal(|ui| {
             let mut on = deck.contains(&i.name);
             let image = i.image.clone();
@@ -686,6 +731,65 @@ fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[Item], p
                 ui.label(RichText::new(d).weak());
             }
         });
+    }
+}
+
+/// A folded list (MDFCs, utility lands, rocks). While searching: only the
+/// matches, unfolded, or "No match" for none. The header, when drawn.
+#[allow(clippy::too_many_arguments)]
+fn collapsing(
+    ui: &mut egui::Ui,
+    deck: &Deck,
+    edits: &mut Vec<Edit>,
+    find: &Find,
+    id: &str,
+    title: String,
+    items: &[Item],
+    price: Price,
+) -> Option<egui::Response> {
+    let shown: Vec<&Item> = items.iter().filter(|i| find.hit(&i.name)).collect();
+    if shown.is_empty() {
+        ui.label(RichText::new("No match").weak());
+        return None;
+    }
+    let open = find.on().then_some(true);
+    let resp = egui::CollapsingHeader::new(title).id_salt(id).open(open).show(ui, |ui| rows(ui, deck, edits, &shown, price));
+    Some(resp.header_response)
+}
+
+/// The search's own results: every land in the colours, from Scryfall.
+fn found_lands(
+    ui: &mut egui::Ui,
+    deck: &Deck,
+    edits: &mut Vec<Edit>,
+    found: &Lands,
+    keep: &dyn Fn(&str) -> bool,
+    price: Price,
+) {
+    ui.strong("Every land in your colours");
+    match found {
+        Lands::NotLoaded | Lands::Loading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching Scryfall…");
+            });
+        }
+        Lands::Failed(e) => {
+            ui.colored_label(crate::theme::error(), format!("Couldn't search: {e}"));
+        }
+        Lands::Loaded(cards) => {
+            let items: Vec<Item> =
+                cards.iter().filter(|c| keep(&c.id)).take(FOUND_COUNT).map(Item::from_card).collect();
+            if items.is_empty() {
+                ui.label(RichText::new("No land in your colours by that name.").weak());
+            } else {
+                let shown: Vec<&Item> = items.iter().collect();
+                rows(ui, deck, edits, &shown, price);
+                if cards.len() > FOUND_COUNT {
+                    ui.label(RichText::new(format!("The {FOUND_COUNT} most played; type more to narrow it.")).weak());
+                }
+            }
+        }
     }
 }
 
@@ -725,6 +829,17 @@ mod tests {
             assert_eq!(c.set, "3ed", "{name}");
             assert!(c.prices.for_finish("nonfoil").is_some(), "{name} has no price");
         }
+    }
+
+    #[test]
+    fn land_search() {
+        // Quotes would end Scryfall's name:"…" early.
+        assert_eq!(land_query(&id("WU"), "urza\"s"), "t:land legal:commander id<=WU name:\"urzas\"");
+        assert_eq!(land_query(&[], "tower"), "t:land legal:commander id<=c name:\"tower\"");
+        let find = Find("tower".into());
+        assert!(find.hit("Command Tower") && !find.hit("Hallowed Fountain"));
+        // Nothing typed: everything shows.
+        assert!(Find(String::new()).hit("Hallowed Fountain"));
     }
 
     #[test]

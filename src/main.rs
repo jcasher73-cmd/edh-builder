@@ -84,6 +84,8 @@ enum Msg {
     Imported(Result<importer::Resolved, String>),
     /// The most played mana rocks in one commander's colours.
     Rocks { commander_id: String, result: Result<Vec<Card>, String> },
+    /// The Mana base window's land search (`key`: commander id and text).
+    LandSearch { key: String, result: Result<Vec<Card>, String> },
     /// Every printing of one card, for the Version window.
     Printings { name: String, result: Result<Vec<Card>, String> },
     /// From the app's own server: accounts and saved decks.
@@ -267,6 +269,11 @@ struct App {
     mana_mdfcs: (String, manabase::Lands),
     /// Same, for the mana rocks.
     mana_rocks: (String, manabase::Lands),
+    /// The Mana base window's land search: what's typed, when it last
+    /// changed (egui seconds), and the results for which commander and text.
+    land_find: String,
+    land_find_at: f64,
+    land_found: (String, manabase::Lands),
 
     stats_open: bool,
     /// The Share window: open, and its format and options.
@@ -365,6 +372,9 @@ impl App {
             mana_lands: manabase::Lands::NotLoaded,
             mana_mdfcs: (String::new(), manabase::Lands::NotLoaded),
             mana_rocks: (String::new(), manabase::Lands::NotLoaded),
+            land_find: String::new(),
+            land_find_at: 0.0,
+            land_found: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
             share_open: false,
             share: share::State::default(),
@@ -883,6 +893,29 @@ impl App {
         });
     }
 
+    /// The land search asks Scryfall once typing pauses (0.4 s), for two
+    /// letters or more, and only for text it hasn't already asked about.
+    fn search_lands(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(cmd) = &self.commander else { return };
+        let text = self.land_find.trim().to_lowercase();
+        let key = format!("{}|{text}", cmd.id);
+        if text.chars().count() < 2 || key == self.land_found.0 {
+            return;
+        }
+        let wait = self.land_find_at + 0.4 - now;
+        if wait > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            return;
+        }
+        self.land_found = (key.clone(), manabase::Lands::Loading);
+        let (identity, tx, ctx) = (cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let result = manabase::find_lands(&identity, &text).await;
+            let _ = tx.send(Msg::LandSearch { key, result });
+            ctx.request_repaint();
+        });
+    }
+
     /// Mana rocks, like MDFCs, are searched per commander.
     fn load_rocks(&mut self, ctx: &egui::Context) {
         let Some(cmd) = &self.commander else { return };
@@ -904,6 +937,11 @@ impl App {
         }
         // Utility lands are EDHREC's: their prices, to show and for Budget.
         self.request_suggestion_prices(ctx, true);
+        if self.deck.is_none() || self.commander.is_none() {
+            return;
+        }
+        let mut find = std::mem::take(&mut self.land_find);
+        let before = find.clone();
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
         let rule = self.budget_rule();
         let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
@@ -932,9 +970,17 @@ impl App {
                     utility.as_deref(),
                     budget,
                     &|id: &str| self.budget_price(id),
+                    &mut find,
+                    &self.land_found.1,
                 );
             });
         self.mana_open = open;
+        let now = ctx.input(|i| i.time);
+        if find != before {
+            self.land_find_at = now;
+        }
+        self.land_find = find;
+        self.search_lands(ctx, now);
         for edit in edits {
             match edit {
                 manabase::Edit::Add { id, name, type_line } => self.add_to_deck(id, name, type_line, ctx),
@@ -1607,6 +1653,16 @@ impl App {
                     };
                 }
                 Msg::Rocks { .. } => {}
+                Msg::LandSearch { key, result } if key == self.land_found.0 => {
+                    self.land_found.1 = match result {
+                        Ok(cards) => {
+                            self.keep_prices(&cards);
+                            manabase::Lands::Loaded(cards)
+                        }
+                        Err(e) => manabase::Lands::Failed(e),
+                    };
+                }
+                Msg::LandSearch { .. } => {} // older text
                 Msg::Printings { name, result } if name == self.printings.0 => {
                     self.printings.1 = match result {
                         Ok(list) => versions::Printings::Loaded(list),
@@ -2428,6 +2484,11 @@ impl App {
         if self.tab == Tab::Inventory {
             return;
         }
+        // The Deck builder's step bar has these (Fix your mana base, Build
+        // your deck, and step 4's Share): only Deck view needs them here.
+        if self.tab == Tab::Builder {
+            return;
+        }
 
         // On a phone the deck's tools start their own line.
         if is_narrow(ui.ctx()) {
@@ -2698,6 +2759,7 @@ impl App {
 
     fn refresh_my_decks(&mut self, ctx: &egui::Context) {
         self.account.list = None;
+        self.guide.listed = true;
         account_task!(self, ctx, async { account::Msg::List(account::decks().await) });
     }
 
@@ -2938,7 +3000,10 @@ impl App {
                     Err(e) => (false, e),
                 });
             }
-            account::Msg::List(result) => st.list = Some(result),
+            account::Msg::List(result) => {
+                st.list = Some(result);
+                self.guide.listed = false;
+            }
             account::Msg::Copied(result) => {
                 st.counts_due = 0;
                 match result {
@@ -2956,10 +3021,12 @@ impl App {
                 st.uploading = false;
                 match result {
                     Ok(true) => {
+                        // A deck new to the account: the list (step 4's link) needs it.
+                        let unlisted = matches!(&st.list, Some(Ok(l)) if !l.iter().any(|d| d.slug == slug));
                         st.in_account.insert(slug, saved_at);
                         st.upload_error = None;
                         st.counts_due = 0;
-                        if st.decks_open {
+                        if st.decks_open || unlisted {
                             self.refresh_my_decks(ctx);
                         }
                     }

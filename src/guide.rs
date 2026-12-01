@@ -12,7 +12,7 @@
 
 use eframe::egui::{self, RichText};
 
-use crate::{deck, is_narrow, theme, App, Pane};
+use crate::{account, deck, is_narrow, theme, App, Pane};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
@@ -32,9 +32,9 @@ impl Step {
     fn label(self, narrow: bool) -> &'static str {
         match (self, narrow) {
             (Step::Commander, false) => "Pick a commander",
-            (Step::ManaBase, false) => "Fix the mana base",
-            (Step::Template, false) => "Building the Deck",
-            (Step::Complete, false) => "Complete the deck",
+            (Step::ManaBase, false) => "Fix your mana base",
+            (Step::Template, false) => "Build your deck",
+            (Step::Complete, false) => "Complete your deck",
             (Step::Commander, true) => "Commander",
             (Step::ManaBase, true) => "Mana",
             (Step::Template, true) => "Build",
@@ -59,6 +59,11 @@ pub struct Guide {
     /// Step 4's "Complete automatically": scroll the Template window to its
     /// Complete deck button (cleared once it has).
     pub show_complete: bool,
+    /// The account's deck list has been asked for and not yet come back.
+    pub listed: bool,
+    /// Step 4 asked for a public link for this deck (by slug): once, so a
+    /// refusal isn't retried every frame.
+    link_asked: Option<String>,
 }
 
 impl Guide {
@@ -70,6 +75,8 @@ impl Guide {
             mana_was_open: false,
             template_was_open: false,
             show_complete: false,
+            listed: false,
+            link_asked: None,
         }
     }
 }
@@ -121,9 +128,12 @@ impl App {
                 self.template_open = false;
                 self.open_mana_base(ctx);
             }
+            // Step 3 opens at the Template (the phone shows one pane at a time).
             Step::Template => {
                 self.mana_open = false;
                 self.template_open = true;
+                self.build_cards_pane = false;
+                self.guide.show_complete = false;
             }
             Step::Complete => self.pane = Pane::Cards,
         }
@@ -151,7 +161,7 @@ impl App {
                 // A phone: a grid of equal buttons rather than a wrapping
                 // row (which left arrows dangling and a step on its own
                 // line): the four steps across (two by two when very
-                // narrow), then Share and Buy splitting a row.
+                // narrow). Share and Buy are on step 4's line.
                 let gap = 4.0;
                 let width = ui.available_width();
                 let per_row = if width >= 330.0 { 4 } else { 2 };
@@ -167,11 +177,6 @@ impl App {
                         }
                     });
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.spacing_mut().button_padding = egui::vec2(4.0, 6.0);
-                    self.share_buy_buttons(ui, has_commander, Some((width - gap) / 2.0));
-                });
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
@@ -183,8 +188,6 @@ impl App {
                             go = Some(step);
                         }
                     }
-                    ui.separator();
-                    self.share_buy_buttons(ui, has_commander, None);
                 });
             }
             ui.add_space(2.0);
@@ -320,8 +323,9 @@ impl App {
                 if let Some((have, want)) = lands {
                     ui.label(RichText::new(format!("Lands {have} / {want}")).weak());
                 }
-                if action(ui, "Open Mana base", theme::step(2)).clicked() {
-                    *go = Some(Step::ManaBase);
+                // (No "Open Mana base" here: the step's own button does it.)
+                if !self.mana_open {
+                    ui.label(RichText::new("Click Fix your mana base above to open it.").weak());
                 }
                 next_button(ui, go);
             }
@@ -330,8 +334,8 @@ impl App {
                     "The Command Zone's template suggests cards for whatever is short (ramp, card draw, removal, \
                      wipes, your plan); Cards by type lists every suggestion with its synergy and price.",
                 );
-                if action(ui, "Open Building the Deck", theme::step(3)).clicked() {
-                    *go = Some(Step::Template);
+                if !self.template_open {
+                    ui.label(RichText::new("Click Build your deck above to open it.").weak());
                 }
                 next_button(ui, go);
             }
@@ -339,14 +343,6 @@ impl App {
                 let count = self.deck.as_ref().map_or(0, |d| d.count());
                 if count == deck::DECK_SIZE {
                     ui.colored_label(theme::good(), format!("✔ {count} / {} cards. Done!", deck::DECK_SIZE));
-                    ui.label("Look it over in Deck view, check its Stats, or Share it.");
-                    if action(ui, "📊 Stats", theme::step(4)).clicked() {
-                        self.stats_open = true;
-                    }
-                    if action(ui, "Share…", theme::step(4)).clicked() {
-                        self.share_open = true;
-                        self.share.deck_changed();
-                    }
                 } else if count > deck::DECK_SIZE {
                     ui.colored_label(
                         theme::error(),
@@ -369,6 +365,88 @@ impl App {
                         self.build_cards_pane = false;
                         self.guide.show_complete = true;
                     }
+                }
+                // The deck's own link, then everything to do with the deck.
+                ui.end_row();
+                self.deck_link(ui);
+                ui.end_row();
+                let stats = action(ui, "📊 Stats", theme::step(4))
+                    .on_hover_text("Mana curve, average mana value, colours, Game Changers, salt");
+                if stats.clicked() {
+                    self.stats_open = true;
+                }
+                self.share_buy_buttons(ui, true, None);
+            }
+        }
+    }
+
+    /// Step 4's link to the deck. A member's deck is in their account, so it
+    /// gets a public link by itself, the first time step 4 shows it (with
+    /// a button to make it private again); anyone else is told signing up
+    /// would do that.
+    fn deck_link(&mut self, ui: &mut egui::Ui) {
+        let Some(slug) = self.deck.as_ref().map(|d| d.slug()) else { return };
+        let ctx = ui.ctx().clone();
+        if !self.account.signed_in() {
+            ui.label("To have a link to your deck made automatically, sign up (it's free).");
+            let ready = self.account.me.is_some();
+            if ui.add_enabled(ready, egui::Button::new("Sign up")).clicked() {
+                self.account.mode = account::Mode::SignUp;
+                self.account.message = None;
+                self.account.welcome = false;
+                self.account.sign_in_open = true;
+            }
+            return;
+        }
+        // The account's list says which decks have a link.
+        let info = match &self.account.list {
+            Some(Ok(list)) => list.iter().find(|d| d.slug == slug).map(|d| d.public_id.clone()),
+            Some(Err(e)) => {
+                ui.colored_label(theme::error(), format!("Couldn't reach your account: {e}"));
+                if ui.button("Try again").clicked() {
+                    self.refresh_my_decks(&ctx);
+                }
+                return;
+            }
+            None => {
+                if !self.guide.listed {
+                    self.refresh_my_decks(&ctx);
+                }
+                ui.spinner();
+                ui.label("Getting your deck's link…");
+                return;
+            }
+        };
+        match info {
+            // Not uploaded yet: the upload refreshes the list when it lands.
+            None => {
+                ui.spinner();
+                ui.label("Saving your deck to your account…");
+            }
+            Some(Some(id)) => {
+                let link = account::public_link(&id);
+                ui.label("Your deck's link:");
+                ui.hyperlink_to(RichText::new(&link).strong(), &link)
+                    .on_hover_text("Anyone with it sees the deck as you change it");
+                if ui.button("📋 Copy").clicked() {
+                    ctx.copy_text(link);
+                }
+                if ui.small_button("Make private").on_hover_text("The link stops working").clicked() {
+                    self.account_action(account::Action::Public { slug, on: false }, &ctx);
+                }
+            }
+            Some(None) if self.guide.link_asked.as_deref() != Some(slug.as_str()) => {
+                self.guide.link_asked = Some(slug.clone());
+                self.account_action(account::Action::Public { slug, on: true }, &ctx);
+                ui.spinner();
+            }
+            // Asked once already: made private, or it failed.
+            Some(None) => {
+                if let Some(note) = &self.account.list_note {
+                    ui.label(RichText::new(note).weak());
+                }
+                if ui.button("🔗 Make a link to this deck").clicked() {
+                    self.account_action(account::Action::Public { slug, on: true }, &ctx);
                 }
             }
         }
