@@ -952,7 +952,6 @@ impl App {
         let budget = rule.map(|r| manabase::Budget {
             keep: &keep,
             note: self.budget_line(&r, "shown"),
-            rule: r.describe(&self.budget),
         });
         let mut open = self.mana_open;
         let mut edits = Vec::new();
@@ -1146,6 +1145,79 @@ impl App {
         }
     }
 
+    /// The Budget switch and its settings: on the Cards page, and the guide's
+    /// Set your budget step. Saved when changed.
+    fn budget_controls(&mut self, ui: &mut egui::Ui) {
+        let before = self.budget;
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.budget.on { "Budget: Yes" } else { "Budget: No" };
+            let hint = format!(
+                "Yes: only list cards that fit a budget, priced at {} (the printing + would add, non-foil). \
+                 It also applies to the Template, Complete deck and the Mana base.",
+                self.price_source.label()
+            );
+            ui.toggle_value(&mut self.budget.on, label).on_hover_text(hint);
+            if self.budget.on {
+                ui.label("Constraint:");
+                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::CardValue, "Card value")
+                    .on_hover_text("Every card costs less than this");
+                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::DeckValue, "Deck value")
+                    .on_hover_text(
+                        "The whole deck (commander included, basics not) costs no more than this; \
+                         Complete deck picks cards so the finished deck fits",
+                    );
+                let (amount, step, max) = match self.budget.constraint {
+                    budget::Constraint::CardValue => (&mut self.budget.card_limit, 0.25, 1000.0),
+                    budget::Constraint::DeckValue => (&mut self.budget.deck_limit, 5.0, 100_000.0),
+                };
+                touch_keyboard::note(ui.add(
+                    egui::DragValue::new(amount).prefix("$").speed(step).range(0.05..=max).fixed_decimals(2),
+                ));
+                if self.budget.constraint == budget::Constraint::DeckValue {
+                    ui.checkbox(&mut self.budget.deck_card_cap, "Card limit").on_hover_text(
+                        "Optional: also keep every card under this price, so one card can't take most of the budget",
+                    );
+                    if self.budget.deck_card_cap {
+                        touch_keyboard::note(ui.add(
+                            egui::DragValue::new(&mut self.budget.deck_card_limit)
+                                .prefix("$")
+                                .speed(0.25)
+                                .range(0.05..=1000.0)
+                                .fixed_decimals(2),
+                        ))
+                        .on_hover_text("Each card under this price");
+                    }
+                    if let Some(budget::Rule::Left { left, .. }) = self.budget_rule() {
+                        let used = (self.budget.deck_limit - left).max(0.0);
+                        let text = format!("deck ${used:.2} so far, ${left:.2} left");
+                        let colour = if left > 0.0 { theme::good() } else { theme::warn() };
+                        ui.colored_label(colour, text);
+                    }
+                }
+            }
+            if self.budget.on {
+                if self.budget_prices_loading {
+                    ui.spinner();
+                    ui.label(RichText::new("Looking up prices…").weak());
+                } else if let Some(e) = &self.budget_prices_error {
+                    ui.colored_label(theme::error(), format!("Couldn't look up prices: {e}"));
+                } else if self.budget_uses_tcgplayer() && self.price_source != prices::Source::Tcgplayer {
+                    ui.colored_label(
+                        theme::warn(),
+                        format!("{} prices couldn't load, so Budget uses TCGplayer's.", self.price_source.label()),
+                    );
+                } else if self.price_source != prices::Source::Tcgplayer
+                    && !matches!(self.store_lists.get(&self.price_source), Some(StoreList::Loaded(_)))
+                {
+                    ui.label(RichText::new(format!("Waiting for the {} price list…", self.price_source.label())).weak());
+                }
+            }
+        });
+        if self.budget != before {
+            budget::save(&self.budget);
+        }
+    }
+
     /// What the Budget switch allows right now: `None` when it's off. For
     /// Deck value it depends on what the deck already costs.
     fn budget_rule(&self) -> Option<budget::Rule> {
@@ -1163,7 +1235,7 @@ impl App {
     /// "Budget: Yes, under $1.00 each at TCGplayer", for the windows.
     fn budget_line(&self, rule: &budget::Rule, what: &str) -> String {
         format!(
-            "Budget: Yes (set on the Cards page): only cards {} at {} are {what}.",
+            "Budget: Yes (step 2, Set your budget): only cards {} at {} are {what}.",
             rule.describe(&self.budget),
             self.price_source.label()
         )
@@ -1958,76 +2030,9 @@ impl App {
 
         ui.separator();
         ui.heading("Cards that work with it");
-        ui.label(RichText::new("Step 4 by hand: click + to add a card to the deck.").weak());
+        ui.label(RichText::new("Step 5 by hand: click + to add a card to the deck.").weak());
 
-        let before = self.budget;
-        ui.horizontal_wrapped(|ui| {
-            let label = if self.budget.on { "Budget: Yes" } else { "Budget: No" };
-            let hint = format!(
-                "Yes: only list cards that fit a budget, priced at {} (the printing + would add, non-foil). \
-                 It also applies to the Template, Complete deck and the Mana base.",
-                self.price_source.label()
-            );
-            ui.toggle_value(&mut self.budget.on, label).on_hover_text(hint);
-            if self.budget.on {
-                ui.label("Constraint:");
-                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::CardValue, "Card value")
-                    .on_hover_text("Every card costs less than this");
-                ui.selectable_value(&mut self.budget.constraint, budget::Constraint::DeckValue, "Deck value")
-                    .on_hover_text(
-                        "The whole deck (commander included, basics not) costs no more than this; \
-                         Complete deck picks cards so the finished deck fits",
-                    );
-                let (amount, step, max) = match self.budget.constraint {
-                    budget::Constraint::CardValue => (&mut self.budget.card_limit, 0.25, 1000.0),
-                    budget::Constraint::DeckValue => (&mut self.budget.deck_limit, 5.0, 100_000.0),
-                };
-                touch_keyboard::note(ui.add(
-                    egui::DragValue::new(amount).prefix("$").speed(step).range(0.05..=max).fixed_decimals(2),
-                ));
-                if self.budget.constraint == budget::Constraint::DeckValue {
-                    ui.checkbox(&mut self.budget.deck_card_cap, "Card limit").on_hover_text(
-                        "Optional: also keep every card under this price, so one card can't take most of the budget",
-                    );
-                    if self.budget.deck_card_cap {
-                        touch_keyboard::note(ui.add(
-                            egui::DragValue::new(&mut self.budget.deck_card_limit)
-                                .prefix("$")
-                                .speed(0.25)
-                                .range(0.05..=1000.0)
-                                .fixed_decimals(2),
-                        ))
-                        .on_hover_text("Each card under this price");
-                    }
-                    if let Some(budget::Rule::Left { left, .. }) = self.budget_rule() {
-                        let used = (self.budget.deck_limit - left).max(0.0);
-                        let text = format!("deck ${used:.2} so far, ${left:.2} left");
-                        let colour = if left > 0.0 { theme::good() } else { theme::warn() };
-                        ui.colored_label(colour, text);
-                    }
-                }
-            }
-            if self.budget.on {
-                if self.budget_prices_loading {
-                    ui.spinner();
-                    ui.label(RichText::new("Looking up prices…").weak());
-                } else if let Some(e) = &self.budget_prices_error {
-                    ui.colored_label(theme::error(), format!("Couldn't look up prices: {e}"));
-                } else if self.budget_uses_tcgplayer() && self.price_source != prices::Source::Tcgplayer {
-                    ui.colored_label(
-                        theme::warn(),
-                        format!("{} prices couldn't load, so Budget uses TCGplayer's.", self.price_source.label()),
-                    );
-                } else if self.price_source != prices::Source::Tcgplayer
-                    && !matches!(self.store_lists.get(&self.price_source), Some(StoreList::Loaded(_)))
-                {
-                    ui.label(RichText::new(format!("Waiting for the {} price list…", self.price_source.label())).weak());
-                }
-            }
-        });
-        if self.budget != before {
-            budget::save(&self.budget);
-        }
+        self.budget_controls(ui);
         self.request_suggestion_prices(ui.ctx(), false);
         let rule = self.budget_rule();
         let rule_text = rule.map(|r| r.describe(&self.budget)).unwrap_or_default();
@@ -2485,7 +2490,7 @@ impl App {
             return;
         }
         // The Deck builder's step bar has these (Fix your mana base, Build
-        // your deck, and step 4's Share): only Deck view needs them here.
+        // your deck, and step 5's Share): only Deck view needs them here.
         if self.tab == Tab::Builder {
             return;
         }
@@ -3021,7 +3026,7 @@ impl App {
                 st.uploading = false;
                 match result {
                     Ok(true) => {
-                        // A deck new to the account: the list (step 4's link) needs it.
+                        // A deck new to the account: the list (step 5's link) needs it.
                         let unlisted = matches!(&st.list, Some(Ok(l)) if !l.iter().any(|d| d.slug == slug));
                         st.in_account.insert(slug, saved_at);
                         st.upload_error = None;

@@ -1,11 +1,13 @@
-//! The guided view: four steps across the top of the Deck builder, with a
+//! The guided view: five steps across the top of the Deck builder, with a
 //! line saying what to do now and a button that does it.
 //!
 //! 1. Pick a commander (the panel on the left).
-//! 2. Fix the mana base (the Mana base window).
-//! 3. Building the Deck (the Template, and every suggested card by type).
-//! 4. Complete the deck: by hand from "Cards that work with it", or
-//!    automatically with the Template's Complete deck.
+//! 2. Set your budget (the Budget switch, on the step's own line).
+//! 3. Fix your mana base (the Mana base window).
+//! 4. Build your deck (the Template, and every suggested card by type).
+//! 5. Complete your deck: by hand from "Cards that work with it", or
+//!    automatically with the Template's Complete deck; its link, Stats,
+//!    Share and Buy.
 //!
 //! The steps are a guide, not a gate: any step can be clicked at any time
 //! (once there's a commander), and the menu bar's buttons still work.
@@ -17,13 +19,14 @@ use crate::{account, deck, is_narrow, theme, App, Pane};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
     Commander,
+    Budget,
     ManaBase,
     Template,
     Complete,
 }
 
 impl Step {
-    const ALL: [Step; 4] = [Step::Commander, Step::ManaBase, Step::Template, Step::Complete];
+    const ALL: [Step; 5] = [Step::Commander, Step::Budget, Step::ManaBase, Step::Template, Step::Complete];
 
     fn number(self) -> usize {
         Step::ALL.iter().position(|s| *s == self).unwrap_or(0) + 1
@@ -32,10 +35,12 @@ impl Step {
     fn label(self, narrow: bool) -> &'static str {
         match (self, narrow) {
             (Step::Commander, false) => "Pick a commander",
+            (Step::Budget, false) => "Set your budget",
             (Step::ManaBase, false) => "Fix your mana base",
             (Step::Template, false) => "Build your deck",
             (Step::Complete, false) => "Complete your deck",
             (Step::Commander, true) => "Commander",
+            (Step::Budget, true) => "Budget",
             (Step::ManaBase, true) => "Mana",
             (Step::Template, true) => "Build",
             (Step::Complete, true) => "Finish",
@@ -50,18 +55,20 @@ impl Step {
 /// Where the guide is, and what it has seen happen for this commander.
 pub struct Guide {
     pub step: Step,
-    /// The Mana base and Template windows have been opened for this commander.
+    /// The Budget step has been shown, and the Mana base and Template
+    /// windows opened, for this commander.
+    seen_budget: bool,
     seen_mana: bool,
     seen_template: bool,
     /// Last frame's window states, to notice one being closed.
     mana_was_open: bool,
     template_was_open: bool,
-    /// Step 4's "Complete automatically": scroll the Template window to its
+    /// Step 5's "Complete automatically": scroll the Template window to its
     /// Complete deck button (cleared once it has).
     pub show_complete: bool,
     /// The account's deck list has been asked for and not yet come back.
     pub listed: bool,
-    /// Step 4 asked for a public link for this deck (by slug): once, so a
+    /// Step 5 asked for a public link for this deck (by slug): once, so a
     /// refusal isn't retried every frame.
     link_asked: Option<String>,
 }
@@ -70,6 +77,7 @@ impl Guide {
     pub fn new() -> Self {
         Guide {
             step: Step::Commander,
+            seen_budget: false,
             seen_mana: false,
             seen_template: false,
             mana_was_open: false,
@@ -82,21 +90,23 @@ impl Guide {
 }
 
 impl App {
-    /// A different commander was chosen: on to the mana base, or straight to
+    /// A different commander was chosen: on to the budget, or straight to
     /// the last step if its deck is already full.
     pub(crate) fn guide_new_commander(&mut self) {
         let full = self.deck.as_ref().is_some_and(|d| d.count() >= deck::DECK_SIZE);
         let g = &mut self.guide;
+        g.seen_budget = false;
         g.seen_mana = false;
         g.seen_template = false;
         g.show_complete = false;
-        g.step = if full { Step::Complete } else { Step::ManaBase };
+        g.step = if full { Step::Complete } else { Step::Budget };
     }
 
     /// After the windows are drawn: closing the window of the step you're on
     /// moves the guide to the next step.
     pub(crate) fn guide_after_windows(&mut self) {
         let g = &mut self.guide;
+        g.seen_budget |= g.step == Step::Budget;
         g.seen_mana |= self.mana_open;
         g.seen_template |= self.template_open;
         if g.step == Step::ManaBase && g.mana_was_open && !self.mana_open {
@@ -112,6 +122,7 @@ impl App {
     fn step_done(&self, step: Step) -> bool {
         match step {
             Step::Commander => self.commander.is_some(),
+            Step::Budget => self.guide.seen_budget,
             Step::ManaBase => self.guide.seen_mana,
             Step::Template => self.guide.seen_template,
             Step::Complete => self.deck.as_ref().is_some_and(|d| d.count() == deck::DECK_SIZE),
@@ -123,12 +134,17 @@ impl App {
         self.guide.step = step;
         match step {
             Step::Commander => self.pane = Pane::Commanders,
-            // Steps 2 and 3 each have a window: going to one closes the other.
+            // The budget is set on the step's own line: nothing in the way.
+            Step::Budget => {
+                self.mana_open = false;
+                self.template_open = false;
+            }
+            // Steps 3 and 4 each have a window: going to one closes the other.
             Step::ManaBase => {
                 self.template_open = false;
                 self.open_mana_base(ctx);
             }
-            // Step 3 opens at the Template (the phone shows one pane at a time).
+            // Step 4 opens at the Template (the phone shows one pane at a time).
             Step::Template => {
                 self.mana_open = false;
                 self.template_open = true;
@@ -160,11 +176,11 @@ impl App {
             if narrow {
                 // A phone: a grid of equal buttons rather than a wrapping
                 // row (which left arrows dangling and a step on its own
-                // line): the four steps across (two by two when very
-                // narrow). Share and Buy are on step 4's line.
+                // line): the five steps across, or three and two when
+                // narrower. Share and Buy are on step 5's line.
                 let gap = 4.0;
                 let width = ui.available_width();
-                let per_row = if width >= 330.0 { 4 } else { 2 };
+                let per_row = if width >= 480.0 { 5 } else { 3 };
                 let w = (width - gap * (per_row - 1) as f32) / per_row as f32;
                 for row in Step::ALL.chunks(per_row) {
                     ui.horizontal(|ui| {
@@ -243,6 +259,7 @@ impl App {
         let enabled = step == Step::Commander || has_commander;
         let hint = match step {
             Step::Commander => "Search for a commander, or pick a random one",
+            Step::Budget => "Only suggest cards that fit a budget: per card, or for the whole deck",
             Step::ManaBase => "Opens Mana base: land total, dual lands, fetches, rocks",
             Step::Template => "Opens Building the Deck: the Template and Cards by type",
             Step::Complete => "Fill the deck to 100, by hand or with Complete deck",
@@ -255,7 +272,7 @@ impl App {
     /// `width`: each button's fixed width (the phone's grid).
     fn share_buy_buttons(&mut self, ui: &mut egui::Ui, has_commander: bool, width: Option<f32>) {
         use crate::share::Format;
-        let colour = theme::step(4);
+        let colour = theme::step(Step::Complete.number());
         let size = if ui.ctx().screen_rect().width() < crate::NARROW { 14.0 } else { 16.0 };
         let button = |text: &str| {
             let b = egui::Button::new(RichText::new(text).size(size).strong().color(egui::Color32::WHITE))
@@ -317,6 +334,13 @@ impl App {
                     next_button(ui, go);
                 }
             }
+            Step::Budget => {
+                ui.label("Only want cards within a budget? Turn Budget on and set it, or leave it off.");
+                ui.end_row();
+                self.budget_controls(ui);
+                ui.end_row();
+                next_button(ui, go);
+            }
             Step::ManaBase => {
                 let lands = self.deck.as_ref().map(|d| (d.land_count(), d.land_target()));
                 ui.label("Set the land total and add dual lands, fetches and mana rocks.");
@@ -358,7 +382,7 @@ impl App {
                         self.pane = Pane::Cards;
                     }
                     let auto = ui
-                        .add(action_button("Complete automatically", theme::step(4)))
+                        .add(action_button("Complete automatically", theme::step(Step::Complete.number())))
                         .on_hover_text("Opens Building the Deck at the Template's Complete deck button, which fills the deck to 100");
                     if auto.clicked() {
                         self.template_open = true;
@@ -370,7 +394,7 @@ impl App {
                 ui.end_row();
                 self.deck_link(ui);
                 ui.end_row();
-                let stats = action(ui, "📊 Stats", theme::step(4))
+                let stats = action(ui, "📊 Stats", theme::step(Step::Complete.number()))
                     .on_hover_text("Mana curve, average mana value, colours, Game Changers, salt");
                 if stats.clicked() {
                     self.stats_open = true;
@@ -380,8 +404,8 @@ impl App {
         }
     }
 
-    /// Step 4's link to the deck. A member's deck is in their account, so it
-    /// gets a public link by itself, the first time step 4 shows it (with
+    /// Step 5's link to the deck. A member's deck is in their account, so it
+    /// gets a public link by itself, the first time step 5 shows it (with
     /// a button to make it private again); anyone else is told signing up
     /// would do that.
     fn deck_link(&mut self, ui: &mut egui::Ui) {

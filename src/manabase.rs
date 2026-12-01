@@ -248,8 +248,6 @@ pub type Price<'a> = &'a dyn Fn(&str) -> Option<f32>;
 pub struct Budget<'a> {
     pub keep: &'a dyn Fn(&str) -> bool,
     pub note: String,
-    /// "under $1.00 each", "within the $23.40 left of the deck's $100.00"
-    pub rule: String,
 }
 
 pub enum Edit {
@@ -318,16 +316,29 @@ pub async fn find_lands(identity: &[String], text: &str) -> Result<Vec<Card>, St
 /// Lands the search shows at most, of every one Scryfall finds.
 const FOUND_COUNT: usize = 30;
 
-/// The window's land search: what's typed (lower case, trimmed).
-struct Find(String);
+/// What narrows the window's lists: the land search (lower case, trimmed)
+/// and the Budget switch.
+struct Filter {
+    text: String,
+    budget: bool,
+}
 
-impl Find {
+impl Filter {
+    /// Something is typed in the search.
     fn on(&self) -> bool {
-        !self.0.is_empty()
+        !self.text.is_empty()
     }
 
     fn hit(&self, name: &str) -> bool {
-        !self.on() || name.to_lowercase().contains(&self.0)
+        !self.on() || name.to_lowercase().contains(&self.text)
+    }
+
+    /// A land type with nothing to show is left out entirely, header and
+    /// all: while searching, or with Budget on (James, 2026-12-01: "nothing
+    /// should be populated for land types that are out of budget, not even
+    /// headers").
+    fn hides(&self, items: &[Item]) -> bool {
+        (self.on() || self.budget) && !items.iter().any(|i| self.hit(&i.name))
     }
 }
 
@@ -430,9 +441,6 @@ pub fn show(
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
     let keep = |id: &str| budget.as_ref().is_none_or(|b| (b.keep)(id));
-    // What a section says when everything that fits is over budget.
-    let rule = budget.as_ref().map(|b| b.rule.clone()).unwrap_or_default();
-    let over = |what: &str| format!("No {what} that fits is within budget ({rule}).");
     land_target(ui, deck, identity, &mut edits);
     if let Some(b) = &budget {
         ui.label(RichText::new(&b.note).color(crate::theme::info()));
@@ -448,7 +456,7 @@ pub fn show(
             find_text.clear();
         }
     });
-    let find = Find(find_text.trim().to_lowercase());
+    let find = Filter { text: find_text.trim().to_lowercase(), budget: budget.is_some() };
     egui::ScrollArea::vertical().show(ui, |ui| {
         if find.on() {
             found_lands(ui, deck, &mut edits, found, &keep, price);
@@ -484,13 +492,13 @@ pub fn show(
                 } else {
                     "Creature-type and legendary lands (the any-colour ones need a commander of two or more colours)."
                 };
-                section(ui, deck, &mut edits, &find, "Any-colour lands", about, &any, None, &over("any-colour land"), price);
+                section(ui, deck, &mut edits, &find, "Any-colour lands", about, &any, None, "", price);
                 if can_fit(3, identity) {
                     let fit = pick(cards, &TRIOMES, |c| fits(&c.color_identity, identity));
                     let note = if fit.is_empty() {
                         "None fit: a triome needs all three of its colours in your commander's.".to_string()
                     } else {
-                        over("triome")
+                        String::new()
                     };
                     let triomes: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
                     section(ui, deck, &mut edits, &find, "Triomes", "", &triomes, Some("Add all triomes"), &note, price);
@@ -500,7 +508,7 @@ pub fn show(
                     let note = if fit.is_empty() {
                         "None fit: a shock land needs both of its colours in your commander's.".to_string()
                     } else {
-                        over("shock land")
+                        String::new()
                     };
                     let shocks: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
                     let about = "Enter untapped if you pay 2 life.";
@@ -510,7 +518,7 @@ pub fn show(
                         let note = if fit.is_empty() {
                             format!("None fit: a {noun} needs both of its colours in your commander's.")
                         } else {
-                            over(noun)
+                            String::new()
                         };
                         let items: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
                         let all = format!("Add all {}", title.split(" (").next().unwrap_or(title).to_lowercase());
@@ -523,29 +531,31 @@ pub fn show(
                 let note = if fit.is_empty() {
                     "None fit: a colourless commander has no colour for a fetch land to find.".to_string()
                 } else {
-                    over("fetch land")
+                    String::new()
                 };
                 let fetches: Vec<Item> = fit.into_iter().filter(|i| keep(&i.id)).collect();
                 section(ui, deck, &mut edits, &find, "Fetch lands", "", &fetches, Some("Add all fetch lands"), &note, price);
             }
         }
 
-        ui.strong("MDFCs");
+        // (Each heading is drawn inside its arm: a list the filter empties
+        // leaves out its heading too.)
         match mdfcs {
             Lands::NotLoaded | Lands::Loading => {
+                ui.strong("MDFCs");
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Finding MDFCs in your colours…");
                 });
+                ui.add_space(10.0);
             }
             Lands::Failed(e) => {
+                ui.strong("MDFCs");
                 ui.colored_label(crate::theme::error(), format!("Couldn't find MDFCs: {e}"));
                 if ui.button("Try again").clicked() {
                     edits.push(Edit::ReloadMdfcs);
                 }
-            }
-            Lands::Loaded(cards) if cards.is_empty() => {
-                ui.label(RichText::new("None fit: every MDFC with a land side has a colour.").weak());
+                ui.add_space(10.0);
             }
             Lands::Loaded(cards) => {
                 let items: Vec<Item> = cards
@@ -553,27 +563,32 @@ pub fn show(
                     .filter(|c| keep(&c.id))
                     .map(|c| Item { detail: c.type_line.as_deref().map(front_kind), ..Item::from_card(c) })
                     .collect();
-                if items.is_empty() {
-                    ui.label(RichText::new(over("MDFC")).weak());
-                } else {
-                    let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                    let title = format!("{} in your colours, most played first ({in_deck} in deck)", items.len());
-                    collapsing(ui, deck, &mut edits, &find, "mdfcs", title, &items, price);
+                if !find.hides(&items) {
+                    ui.strong("MDFCs");
+                    if cards.is_empty() {
+                        ui.label(RichText::new("None fit: every MDFC with a land side has a colour.").weak());
+                    } else {
+                        let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+                        let title = format!("{} in your colours, most played first ({in_deck} in deck)", items.len());
+                        collapsing(ui, deck, &mut edits, &find, "mdfcs", title, &items, price);
+                    }
+                    ui.add_space(10.0);
                 }
             }
         }
-        ui.add_space(10.0);
 
-        ui.strong("Utility lands");
         match utility {
             None => {
+                ui.strong("Utility lands");
                 ui.label(RichText::new("EDHREC has no data for this commander, so there's no utility land list.").weak());
+                ui.add_space(10.0);
             }
-            Some([]) if budget.is_some() => {
-                ui.label(RichText::new(over("utility land")).weak());
-            }
+            // Budget already took out the ones over it (`top_utility`).
+            Some([]) if budget.is_some() || find.on() => {}
             Some([]) => {
+                ui.strong("Utility lands");
                 ui.label(RichText::new("EDHREC lists no utility lands for this commander.").weak());
+                ui.add_space(10.0);
             }
             Some(top) => {
                 let items: Vec<Item> = top
@@ -588,22 +603,26 @@ pub fn show(
                         detail: Some(format!("in {:.0}% of decks", cv.inclusion() * 100.0)),
                     })
                     .collect();
-                let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                let title = format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len());
-                collapsing(ui, deck, &mut edits, &find, "utility-lands", title, &items, price);
+                if !find.hides(&items) {
+                    ui.strong("Utility lands");
+                    let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+                    let title = format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len());
+                    collapsing(ui, deck, &mut edits, &find, "utility-lands", title, &items, price);
+                    ui.add_space(10.0);
+                }
             }
         }
-        ui.add_space(10.0);
 
-        ui.strong("Mana rocks");
         match rocks {
             Lands::NotLoaded | Lands::Loading => {
+                ui.strong("Mana rocks");
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Finding mana rocks in your colours…");
                 });
             }
             Lands::Failed(e) => {
+                ui.strong("Mana rocks");
                 ui.colored_label(crate::theme::error(), format!("Couldn't find mana rocks: {e}"));
                 if ui.button("Try again").clicked() {
                     edits.push(Edit::ReloadRocks);
@@ -612,9 +631,8 @@ pub fn show(
             Lands::Loaded(cards) => {
                 let items: Vec<Item> =
                     cards.iter().filter(|c| keep(&c.id)).take(ROCK_COUNT).map(Item::from_card).collect();
-                if items.is_empty() {
-                    ui.label(RichText::new(over("mana rock")).weak());
-                } else {
+                if !find.hides(&items) {
+                    ui.strong("Mana rocks");
                     let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
                     let title = format!("Top {} for your colours, most played first ({in_deck} in deck)", items.len());
                     if let Some(header) =
@@ -672,7 +690,7 @@ fn section(
     ui: &mut egui::Ui,
     deck: &Deck,
     edits: &mut Vec<Edit>,
-    find: &Find,
+    find: &Filter,
     title: &str,
     about: &str,
     items: &[Item],
@@ -682,11 +700,12 @@ fn section(
 ) {
     // (`empty_note` explains an empty section: nothing fits, or nothing that
     // fits is under budget.)
-    // While searching, only the matches, and sections with none are hidden.
-    let shown: Vec<&Item> = items.iter().filter(|i| find.hit(&i.name)).collect();
-    if find.on() && shown.is_empty() {
+    // While searching, only the matches; searching or on a budget, a
+    // section with nothing to show isn't drawn at all.
+    if find.hides(items) {
         return;
     }
+    let shown: Vec<&Item> = items.iter().filter(|i| find.hit(&i.name)).collect();
     ui.strong(title);
     if !about.is_empty() {
         ui.label(RichText::new(about).weak());
@@ -741,7 +760,7 @@ fn collapsing(
     ui: &mut egui::Ui,
     deck: &Deck,
     edits: &mut Vec<Edit>,
-    find: &Find,
+    find: &Filter,
     id: &str,
     title: String,
     items: &[Item],
@@ -836,10 +855,33 @@ mod tests {
         // Quotes would end Scryfall's name:"…" early.
         assert_eq!(land_query(&id("WU"), "urza\"s"), "t:land legal:commander id<=WU name:\"urzas\"");
         assert_eq!(land_query(&[], "tower"), "t:land legal:commander id<=c name:\"tower\"");
-        let find = Find("tower".into());
+        let find = Filter { text: "tower".into(), budget: false };
         assert!(find.hit("Command Tower") && !find.hit("Hallowed Fountain"));
         // Nothing typed: everything shows.
-        assert!(Find(String::new()).hit("Hallowed Fountain"));
+        assert!(Filter { text: String::new(), budget: true }.hit("Hallowed Fountain"));
+    }
+
+    #[test]
+    fn empty_land_types_hidden_on_a_budget() {
+        let item = |name: &str| Item {
+            id: String::new(),
+            name: name.into(),
+            type_line: None,
+            image: String::new(),
+            detail: None,
+        };
+        let none: Vec<Item> = Vec::new();
+        let plain = Filter { text: String::new(), budget: false };
+        let budget = Filter { text: String::new(), budget: true };
+        // Budget off: an empty type still shows (its "None fit" note).
+        assert!(!plain.hides(&none));
+        // Budget on: everything over budget means no header either.
+        assert!(budget.hides(&none));
+        assert!(!budget.hides(&[item("Command Tower")]));
+        // Searching hides a type with no match, budget or not.
+        let find = Filter { text: "fountain".into(), budget: false };
+        assert!(find.hides(&[item("Command Tower")]));
+        assert!(!find.hides(&[item("Hallowed Fountain")]));
     }
 
     #[test]
