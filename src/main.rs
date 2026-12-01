@@ -2076,7 +2076,7 @@ impl App {
 
         ui.separator();
         ui.heading("Cards that work with it");
-        ui.label(RichText::new("Step 5 by hand: click + to add a card to the deck.").weak());
+        ui.label(RichText::new("Step 4 by hand: click + to add a card to the deck.").weak());
 
         self.budget_controls(ui);
         self.request_suggestion_prices(ui.ctx(), false);

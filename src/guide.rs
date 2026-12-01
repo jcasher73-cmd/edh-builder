@@ -334,10 +334,15 @@ impl App {
                 }
             }
             // Opens on the question itself: Building on a budget? Yes / No.
+            // Top to bottom, not in the line's wrapping row: the controls are
+            // several rows tall and Next was placed over the question (on a
+            // phone, 2026-12-01).
             Step::Budget => {
-                self.budget_controls(ui);
-                ui.end_row();
-                next_button(ui, go);
+                ui.vertical(|ui| {
+                    self.budget_controls(ui);
+                    ui.add_space(4.0);
+                    next_button(ui, go);
+                });
             }
             Step::ManaBase => {
                 let lands = self.deck.as_ref().map(|d| (d.land_count(), d.land_target()));
@@ -495,4 +500,67 @@ fn action_button(text: &str, colour: egui::Color32) -> egui::Button<'static> {
 
 fn action(ui: &mut egui::Ui, text: &str, colour: egui::Color32) -> egui::Response {
     ui.add(action_button(text, colour))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lays out the budget step's shape headless at a phone's width, the old
+    /// way (in the line's wrapping row, Next after `end_row`) or the new way
+    /// (one vertical block). Returns (question's bottom, Next's top).
+    fn budget_step(stacked: bool) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = (0.0, 0.0);
+        // Twice: egui settles some sizes on the second frame.
+        for _ in 0..2 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let controls = |ui: &mut egui::Ui| {
+                            let q = ui
+                                .vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Building on a budget?").size(16.0).strong());
+                                        ui.add(egui::Button::new(RichText::new("Yes").size(16.0)));
+                                        ui.add(egui::Button::new(RichText::new("No").size(16.0)));
+                                    })
+                                    .response
+                                })
+                                .inner;
+                            ui.horizontal_wrapped(|_| {});
+                            q.rect.bottom()
+                        };
+                        if stacked {
+                            ui.vertical(|ui| {
+                                let bottom = controls(ui);
+                                ui.add_space(4.0);
+                                let next = action(ui, "Next: Mana ›", egui::Color32::DARK_BLUE);
+                                out = (bottom, next.rect.top());
+                            });
+                        } else {
+                            let bottom = controls(ui);
+                            ui.end_row();
+                            let next = action(ui, "Next: Mana ›", egui::Color32::DARK_BLUE);
+                            out = (bottom, next.rect.top());
+                        }
+                    });
+                });
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn budget_step_next_is_below_the_question() {
+        let (bottom, top) = budget_step(false);
+        println!("old: question ends {bottom}, Next starts {top}");
+        let (bottom, top) = budget_step(true);
+        println!("new: question ends {bottom}, Next starts {top}");
+        assert!(top >= bottom, "Next ({top}) overlaps the question (ends {bottom})");
+    }
 }
