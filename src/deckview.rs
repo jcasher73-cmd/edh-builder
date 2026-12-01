@@ -74,6 +74,9 @@ impl Settings {
 pub struct Row {
     pub name: String,
     pub qty: u32,
+    /// How many its rules allow (`deck::ANY`: no limit). Above 1, the
+    /// right-click menu offers one more and one fewer.
+    pub max_copies: u32,
     pub image: String,
     pub type_line: String,
     pub mana_cost: String,
@@ -95,6 +98,8 @@ pub struct Row {
 pub enum Edit {
     Remove(String),
     PickVersion(String),
+    /// One more (+1) or fewer (-1) of a card that allows several.
+    Copies(String, i32),
     /// The Stats button beside the deck's count and price.
     OpenStats,
 }
@@ -237,7 +242,16 @@ fn card_actions(resp: egui::Response, r: &Row, edits: &mut Vec<Edit>) {
             edits.push(Edit::PickVersion(r.name.clone()));
             ui.close_menu();
         }
-        if ui.button("Remove from deck").clicked() {
+        if r.max_copies > 1 {
+            // Left open, so several clicks add several.
+            if ui.add_enabled(r.qty < r.max_copies, egui::Button::new("One more copy")).clicked() {
+                edits.push(Edit::Copies(r.name.clone(), 1));
+            }
+            if ui.add_enabled(r.qty > 1, egui::Button::new("One fewer copy")).clicked() {
+                edits.push(Edit::Copies(r.name.clone(), -1));
+            }
+        }
+        if ui.button(if r.qty > 1 { "Remove all copies" } else { "Remove from deck" }).clicked() {
             edits.push(Edit::Remove(r.name.clone()));
             ui.close_menu();
         }
@@ -404,6 +418,7 @@ mod tests {
         Row {
             name: name.into(),
             qty: 1,
+            max_copies: 1,
             image: String::new(),
             type_line: type_line.into(),
             mana_cost: cost.into(),

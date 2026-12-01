@@ -194,7 +194,10 @@ bar's tools still work at any time.
    version (full size on the desktop); click it to enlarge or shrink it.
 3. **Your deck** (right-hand panel). Click **+** next to any suggestion to add
    it; a card already in shows ✓ (one copy of each, Commander's singleton
-   rule). Cards are grouped by type and count toward 100, commander included;
+   rule). Cards whose text allows more (Relentless Rats, Tempest Hawk,
+   Dragon's Approach: any number; Nazgûl: nine; Seven Dwarves: seven) get
+   **− n +** in the panel, and right-click in the Deck view, up to their
+   limit; pasted lists and share links keep their copies. Cards are grouped by type and count toward 100, commander included;
    the count turns green at exactly 100 and red over it. Each commander keeps
    its own deck, saved after every change to `%APPDATA%\EDH Builder\decks\`,
    so picking a commander again brings its deck back.

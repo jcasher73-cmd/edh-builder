@@ -596,7 +596,12 @@ function deck_put(): void
     if ($data === false || strlen($data) > MAX_DECK_BYTES) {
         fail('That deck is too big to save.');
     }
-    $cards = 1 + (is_array($deck['cards'] ?? null) ? count($deck['cards']) : 0);
+    // Each card counts its copies (Relentless Rats, Nazgûl); no "copies" = 1.
+    $cards = 1;
+    foreach ((array)($deck['cards'] ?? []) as $c) {
+        $n = is_array($c) ? ($c['copies'] ?? 1) : 1;
+        $cards += is_int($n) && $n > 0 ? $n : 1;
+    }
     foreach ((array)($deck['basics'] ?? []) as $n) {
         $cards += is_int($n) ? $n : 0;
     }

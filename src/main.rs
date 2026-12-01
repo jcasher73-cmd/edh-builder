@@ -56,6 +56,9 @@ enum Msg {
     CommanderSalt { commander_id: String, salt: Option<f32> },
     /// Scryfall prices, by card (printing) id.
     Prices(Vec<(String, scryfall::Prices)>),
+    /// Deck cards allowed more than one copy (by name: the limit), found when
+    /// the deck is opened. Decks saved before copies existed learn it here.
+    CopyLimits { commander_id: String, limits: Vec<(String, u32)> },
     /// A store's whole price list (Mana Pool, Card Kingdom).
     StoreList { source: prices::Source, result: Result<prices::PriceList, String> },
     /// Template categories for deck cards, by name.
@@ -98,6 +101,8 @@ macro_rules! account_task {
 /// A click in the deck panel, applied once drawing is done.
 enum DeckEdit {
     Remove(String),
+    /// One more (+1) or fewer (-1) of a card that allows several.
+    Copies(String, i32),
     Basic(&'static str, i32),
     LandTarget(u32),
     AutoBasics(bool),
@@ -506,14 +511,14 @@ impl App {
                     let basics: u32 = deck.basics.values().sum();
                     ui.label(format!(
                         "{} cards and {basics} basic lands: {} in all.{}",
-                        deck.cards.len(),
+                        deck.count() - 1 - basics,
                         deck.count(),
                         if deck.auto_basics { " Basics will be filled in to the land total." } else { "" }
                     ));
                     let outside: Vec<&str> = resolved
                         .cards
                         .iter()
-                        .map(|(c, _)| c)
+                        .map(|(c, _, _)| c)
                         .filter(|c| c.name != cmd.name && !manabase::fits(&c.color_identity, &cmd.color_identity))
                         .map(|c| c.name.as_str())
                         .collect();
@@ -679,9 +684,21 @@ impl App {
         self.prices.insert(deck.commander_id.clone(), card.prices.clone());
         let ids: Vec<String> = deck.cards.iter().map(|c| c.id.clone()).collect();
         if !ids.is_empty() {
-            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            // The same lookup tells which cards may have several copies: by
+            // id back to the deck's own name for it.
+            let names: std::collections::HashMap<String, String> =
+                deck.cards.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
+            let (commander_id, tx, ctx) = (card.id.clone(), self.tx.clone(), ctx.clone());
             net::spawn(async move {
                 if let Ok(cards) = scryfall::cards_by_id(&ids).await {
+                    let limits: Vec<(String, u32)> = cards
+                        .iter()
+                        .filter_map(|c| Some((names.get(&c.id)?.clone(), deck::copy_limit(&c.rules_text()))))
+                        .filter(|(_, n)| *n > 1)
+                        .collect();
+                    if !limits.is_empty() {
+                        let _ = tx.send(Msg::CopyLimits { commander_id, limits });
+                    }
                     let _ = tx.send(Msg::Prices(cards.into_iter().map(|c| (c.id, c.prices)).collect()));
                     ctx.request_repaint();
                 }
@@ -794,6 +811,7 @@ impl App {
                 let _ = tx.send(Msg::Prices(vec![(c.id.clone(), c.prices.clone())]));
             }
             let details = card.map(|c| deck::Details {
+                max_copies: deck::copy_limit(&c.rules_text()),
                 mana_cost: c.mana_cost(),
                 type_line: c.type_line,
                 cmc: c.cmc,
@@ -812,6 +830,7 @@ impl App {
         let Some(deck) = &mut self.deck else { return };
         match edit {
             DeckEdit::Remove(name) => deck.remove(&name),
+            DeckEdit::Copies(name, delta) => deck.change_copies(&name, delta),
             // Setting a basic by hand switches automatic basics off first
             // (keeping the numbers it had filled in), or the change would be
             // undone straight away to match the land total.
@@ -1126,6 +1145,7 @@ impl App {
         let mut rows = vec![deckview::Row {
             name: cmd.name.clone(),
             qty: 1,
+            max_copies: 1,
             image: cmd.image_url(),
             type_line: cmd.type_line.clone().unwrap_or_default(),
             mana_cost: cmd.mana_cost(),
@@ -1143,7 +1163,8 @@ impl App {
         for c in &deck.cards {
             rows.push(deckview::Row {
                 name: c.name.clone(),
-                qty: 1,
+                qty: c.copies,
+                max_copies: c.limit(),
                 image: scryfall::image_url_for_id(&c.id),
                 type_line: c.type_line.clone().unwrap_or_default(),
                 mana_cost: c.mana_cost.clone().unwrap_or_default(),
@@ -1165,6 +1186,7 @@ impl App {
                 rows.push(deckview::Row {
                     name: land.to_string(),
                     qty,
+                    max_copies: 1,
                     image: scryfall::image_url_for_name(land),
                     type_line: format!("Basic Land — {land}"),
                     mana_cost: String::new(),
@@ -1190,6 +1212,7 @@ impl App {
             match edit {
                 deckview::Edit::Remove(name) => self.apply_deck_edit(DeckEdit::Remove(name)),
                 deckview::Edit::PickVersion(name) => self.open_versions(name, ui.ctx()),
+                deckview::Edit::Copies(name, delta) => self.apply_deck_edit(DeckEdit::Copies(name, delta)),
                 deckview::Edit::OpenStats => self.stats_open = true,
             }
         }
@@ -1583,6 +1606,15 @@ impl App {
                 }
                 Msg::CommanderSalt { .. } => {}
                 Msg::Prices(list) => self.prices.extend(list),
+                // Not saved: nothing about the deck's cards changes, and it's
+                // found again on every opening.
+                Msg::CopyLimits { commander_id, limits } => {
+                    if let Some(deck) = self.deck.as_mut().filter(|d| d.commander_id == commander_id) {
+                        for (name, max) in limits {
+                            deck.set_max_copies(&name, max);
+                        }
+                    }
+                }
                 Msg::TemplateSuggestions { commander_id, result } if commander_id == self.template_suggest.0 => {
                     self.template_suggest.1 = match result {
                         Ok(map) => {
@@ -2123,11 +2155,29 @@ impl App {
             ui.add_space(6.0);
 
             for (group, cards) in deck.grouped() {
-                ui.strong(format!("{group} ({})", cards.len()));
+                ui.strong(format!("{group} ({})", cards.iter().map(|c| c.copies).sum::<u32>()));
                 for c in cards {
                     ui.horizontal(|ui| {
-                        if ui.small_button("×").on_hover_text("Remove from deck").clicked() {
+                        let remove = if c.copies > 1 { "Remove all copies" } else { "Remove from deck" };
+                        if ui.small_button("×").on_hover_text(remove).clicked() {
                             edits.push(DeckEdit::Remove(c.name.clone()));
+                        }
+                        // Relentless Rats, Nazgûl and the like: − n +, as for basics.
+                        if c.is_multi() {
+                            let minus = ui.add_enabled(c.copies > 1, egui::Button::new("−").small());
+                            if minus.on_hover_text("One copy fewer").clicked() {
+                                edits.push(DeckEdit::Copies(c.name.clone(), -1));
+                            }
+                            ui.label(format!("{:>2}", c.copies));
+                            let limit = if c.limit() == deck::ANY {
+                                "Any number allowed".to_string()
+                            } else {
+                                format!("Up to {} allowed", c.limit())
+                            };
+                            let plus = ui.add_enabled(c.copies < c.limit(), egui::Button::new("+").small());
+                            if plus.on_hover_text(format!("One more copy. {limit}")).clicked() {
+                                edits.push(DeckEdit::Copies(c.name.clone(), 1));
+                            }
                         }
                         let url = scryfall::image_url_for_id(&c.id);
                         let resp = ui

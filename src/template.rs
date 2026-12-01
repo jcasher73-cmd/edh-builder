@@ -510,7 +510,11 @@ pub type PlanRoles = HashMap<String, Vec<String>>;
 /// The deck's cards in each category. A card can be in more than one.
 /// Cards whose roles aren't known yet are in none (counted in `unknown`).
 pub struct Fill {
+    /// Each card named once, however many copies.
     pub cards: HashMap<&'static str, Vec<String>>,
+    /// Cards per category counting every copy: 20 Dragon's Approach are 20
+    /// toward the target, not one.
+    copies: HashMap<&'static str, u32>,
     pub lands: u32,
     pub unknown: u32,
 }
@@ -519,7 +523,7 @@ impl Fill {
     pub fn count(&self, c: Category) -> u32 {
         match c {
             Category::Lands => self.lands,
-            _ => self.cards.get(c.label()).map_or(0, |v| v.len() as u32),
+            _ => self.copies.get(c.label()).copied().unwrap_or(0),
         }
     }
 }
@@ -544,6 +548,7 @@ pub fn primary(roles: Option<&Vec<String>>) -> Option<Category> {
 
 pub fn fill(deck: &Deck) -> Fill {
     let mut cards: HashMap<&'static str, Vec<String>> = HashMap::new();
+    let mut copies: HashMap<&'static str, u32> = HashMap::new();
     let mut unknown = 0;
     for c in deck.cards.iter().filter(|c| !c.is_land()) {
         let Some(roles) = &c.roles else {
@@ -551,7 +556,10 @@ pub fn fill(deck: &Deck) -> Fill {
             continue;
         };
         let has = |r: &str| roles.iter().any(|x| x == r);
-        let mut put = |cat: Category| cards.entry(cat.label()).or_default().push(c.name.clone());
+        let mut put = |cat: Category| {
+            cards.entry(cat.label()).or_default().push(c.name.clone());
+            *copies.entry(cat.label()).or_default() += c.copies;
+        };
         if has("ramp") {
             put(Category::Ramp);
         }
@@ -570,7 +578,7 @@ pub fn fill(deck: &Deck) -> Fill {
     for list in cards.values_mut() {
         list.sort();
     }
-    Fill { cards, lands: deck.land_count(), unknown }
+    Fill { cards, copies, lands: deck.land_count(), unknown }
 }
 
 pub enum Edit {

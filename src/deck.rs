@@ -4,6 +4,12 @@
 //! deck holds each card once and basics as counts. A full deck is exactly 100
 //! cards, commander included.
 //!
+//! The exception is a card whose own text lifts the rule: "A deck can have any
+//! number of cards named Relentless Rats" (also Tempest Hawk, Dragon's
+//! Approach, Shadowborn Apostle...) or "up to nine cards named Nazgûl" (Seven
+//! Dwarves: seven). Such a card is still one entry, with `copies` saying how
+//! many; `max_copies` is read from its rules text by `copy_limit`.
+//!
 //! Each commander has its own deck, saved as JSON after every change (key
 //! `decks/<commander>.json`, see `storage`: on the desktop
 //! `%APPDATA%\EDH Builder\decks\`, in a browser its local storage), and
@@ -80,6 +86,46 @@ pub struct DeckCard {
     /// "draw", "removal", "wipe" (from Scryfall Tagger). `None` until looked up.
     #[serde(default)]
     pub roles: Option<Vec<String>>,
+    /// How many of it are in the deck. Only above 1 for a card that allows
+    /// it (see `max_copies`). Left out of the file when 1.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub copies: u32,
+    /// How many its rules text allows: `None` = the usual one, `ANY` = no
+    /// limit. Filled in from Scryfall along with the details, and for decks
+    /// saved before this existed, when the deck is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_copies: Option<u32>,
+}
+
+/// `max_copies` for "any number of cards named ...".
+pub const ANY: u32 = u32::MAX;
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+/// How many copies a card's rules text allows in one deck: 1 for nearly every
+/// card, `ANY` for "A deck can have any number of cards named ...", 9 for
+/// "A deck can have up to nine cards named Nazgûl".
+pub fn copy_limit(rules_text: &str) -> u32 {
+    let t = rules_text.to_lowercase();
+    if t.contains("a deck can have any number of cards named") {
+        return ANY;
+    }
+    let Some(i) = t.find("a deck can have up to ") else { return 1 };
+    let word = t[i + "a deck can have up to ".len()..].split_whitespace().next().unwrap_or("");
+    const WORDS: [&str; 19] = [
+        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen",
+        "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty",
+    ];
+    word.parse()
+        .ok()
+        .or_else(|| WORDS.iter().position(|w| *w == word).map(|p| p as u32 + 2))
+        .unwrap_or(1)
 }
 
 /// What's looked up on Scryfall for each card after it's added.
@@ -92,9 +138,21 @@ pub struct Details {
     pub set: String,
     pub collector_number: String,
     pub game_changer: bool,
+    /// From its rules text: see `copy_limit`.
+    pub max_copies: u32,
 }
 
 impl DeckCard {
+    /// How many copies the deck may hold.
+    pub fn limit(&self) -> u32 {
+        self.max_copies.unwrap_or(1).max(1)
+    }
+
+    /// Allowed more than one copy.
+    pub fn is_multi(&self) -> bool {
+        self.limit() > 1
+    }
+
     /// Something still to look up (cards saved by an older version of the app
     /// lack the newer fields, and get them on the deck's next opening).
     pub fn needs_details(&self) -> bool {
@@ -187,9 +245,32 @@ impl Deck {
         }
     }
 
-    /// Commander + cards + basics.
+    /// Commander + cards (each with its copies) + basics.
     pub fn count(&self) -> u32 {
-        1 + self.cards.len() as u32 + self.basics.values().sum::<u32>()
+        1 + self.cards.iter().map(|c| c.copies).sum::<u32>() + self.basics.values().sum::<u32>()
+    }
+
+    /// Copies of a card in the deck (0: not in it).
+    #[cfg(test)]
+    pub fn copies(&self, name: &str) -> u32 {
+        self.cards.iter().find(|c| c.name == name).map_or(0, |c| c.copies)
+    }
+
+    /// One more or one fewer of a card that allows several, within 1 and its
+    /// limit. (Taking the last one out is `remove`.)
+    pub fn change_copies(&mut self, name: &str, delta: i32) {
+        for c in self.cards.iter_mut().filter(|c| c.name == name) {
+            c.copies = (c.copies as i64 + i64::from(delta)).clamp(1, i64::from(c.limit())) as u32;
+        }
+    }
+
+    /// Sets a card's copy limit, from its rules text. Copies above a lower
+    /// limit are taken out.
+    pub fn set_max_copies(&mut self, name: &str, max: u32) {
+        for c in self.cards.iter_mut().filter(|c| c.name == name) {
+            c.max_copies = (max > 1).then_some(max);
+            c.copies = c.copies.clamp(1, c.limit());
+        }
     }
 
     /// Cards are matched by name, not id: two printings of one card are still
@@ -216,6 +297,8 @@ impl Deck {
             game_changer: None,
             salt: None,
             roles: None,
+            copies: 1,
+            max_copies: None,
         });
         true
     }
@@ -265,6 +348,8 @@ impl Deck {
             c.mana_cost = Some(d.mana_cost.clone());
             c.produced_mana = d.produced_mana.clone();
             c.game_changer = Some(d.game_changer);
+            c.max_copies = (d.max_copies > 1).then_some(d.max_copies);
+            c.copies = c.copies.clamp(1, c.limit());
             // Only fill the printing in; never undo one picked by hand.
             if c.set.is_none() {
                 c.set = Some(d.set.clone());
@@ -289,7 +374,7 @@ impl Deck {
     /// Lands in the deck: land cards plus basics. The commander never counts
     /// (it's a creature or planeswalker).
     pub fn land_count(&self) -> u32 {
-        self.cards.iter().filter(|c| c.is_land()).count() as u32 + self.basics.values().sum::<u32>()
+        self.cards.iter().filter(|c| c.is_land()).map(|c| c.copies).sum::<u32>() + self.basics.values().sum::<u32>()
     }
 
     /// Spell-on-the-front, land-on-the-back cards (Bala Ged Recovery). Not in
@@ -304,7 +389,8 @@ impl Deck {
                         t.split(" // ").nth(1).is_some_and(|back| back.split_whitespace().any(|w| w == "Land"))
                     })
             })
-            .count() as u32
+            .map(|c| c.copies)
+            .sum()
     }
 
     pub fn land_target(&self) -> u32 {
@@ -399,10 +485,10 @@ impl Deck {
         crate::storage::read(&backup_key_for(commander_name)).and_then(|b| serde_json::from_slice(&b).ok())
     }
 
-    /// The same cards and basics (printings and foils aside).
+    /// The same cards, copies and basics (printings and foils aside).
     pub fn same_cards(&self, other: &Deck) -> bool {
-        fn names(d: &Deck) -> Vec<&str> {
-            let mut v: Vec<&str> = d.cards.iter().map(|c| c.name.as_str()).collect();
+        fn names(d: &Deck) -> Vec<(&str, u32)> {
+            let mut v: Vec<(&str, u32)> = d.cards.iter().map(|c| (c.name.as_str(), c.copies)).collect();
             v.sort_unstable();
             v
         }
@@ -489,6 +575,67 @@ mod tests {
         assert_eq!(d.count(), 1 + 1 + 2);
         d.remove("Sol Ring");
         assert_eq!(d.count(), 3);
+    }
+
+    /// Scryfall's `o:"deck can have"` found 15 cards on 2026-12-01: twelve
+    /// "any number", Nazgûl (nine), Seven Dwarves (seven), and Once More with
+    /// Feeling's "only one". Their lines as Scryfall words them that day.
+    #[test]
+    fn copy_limits_from_rules_text() {
+        assert_eq!(copy_limit("This creature gets +1/+1 for each other creature on the battlefield named Relentless Rats.\nA deck can have any number of cards named Relentless Rats."), ANY);
+        assert_eq!(copy_limit("Flying\nWhenever this creature deals combat damage to a player, you may search your library for a card named Tempest Hawk, reveal it, put it into your hand, then shuffle.\nA deck can have any number of cards named Tempest Hawk."), ANY);
+        assert_eq!(copy_limit("Dragon's Approach deals 3 damage to each opponent. You may exile this spell and four cards named Dragon's Approach from your graveyard. If you do, search your library for a Dragon creature card, put it onto the battlefield, then shuffle.\nA deck can have any number of cards named Dragon's Approach."), ANY);
+        assert_eq!(copy_limit("A deck can have up to nine cards named Nazgûl."), 9);
+        assert_eq!(copy_limit("This creature gets +1/+1 for each other creature named Seven Dwarves you control.\nA deck can have up to seven cards named Seven Dwarves."), 7);
+        assert_eq!(copy_limit("DCI ruling — A deck can have only one card named Once More with Feeling."), 1);
+        assert_eq!(copy_limit("{T}: Add {C}{C}."), 1);
+        assert_eq!(copy_limit(""), 1);
+    }
+
+    #[test]
+    fn several_copies() {
+        let mut d = Deck::new("c", "Cmd");
+        d.add("r", "Relentless Rats", Some("Creature — Rat".into()));
+        d.add("s", "Sol Ring", Some("Artifact".into()));
+        // Not known yet to allow more: stays at one.
+        d.change_copies("Relentless Rats", 1);
+        assert_eq!(d.copies("Relentless Rats"), 1);
+
+        d.set_max_copies("Relentless Rats", ANY);
+        d.change_copies("Relentless Rats", 29);
+        assert!(!d.add("r", "Relentless Rats", None), "add doesn't make a second entry");
+        assert_eq!((d.copies("Relentless Rats"), d.cards.len(), d.count()), (30, 2, 1 + 30 + 1));
+        d.change_copies("Relentless Rats", -100);
+        assert_eq!(d.copies("Relentless Rats"), 1, "− stops at one; removing is separate");
+
+        // A singleton card never goes past one.
+        d.change_copies("Sol Ring", 1);
+        assert_eq!(d.copies("Sol Ring"), 1);
+
+        // Nazgûl: nine at most, and a lower limit trims what's there.
+        d.add("n", "Nazgûl", None);
+        d.set_max_copies("Nazgûl", 9);
+        d.change_copies("Nazgûl", 20);
+        assert_eq!(d.copies("Nazgûl"), 9);
+        d.set_max_copies("Nazgûl", 1);
+        assert_eq!(d.copies("Nazgûl"), 1);
+
+        // Copies of a land count as lands.
+        d.add("w", "Many Lands", Some("Land".into()));
+        d.set_max_copies("Many Lands", ANY);
+        d.change_copies("Many Lands", 4);
+        assert_eq!(d.land_count(), 5);
+
+        // Saved files: "copies" only when it's more than one, and older files
+        // without it read as one.
+        let json = serde_json::to_string(&d).unwrap();
+        assert_eq!(json.matches("\"copies\"").count(), 1, "{json}");
+        let back: Deck = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.count(), d.count());
+        assert!(back.same_cards(&d));
+        let mut fewer = back.clone();
+        fewer.change_copies("Many Lands", -1);
+        assert!(!fewer.same_cards(&d), "copies count as a difference");
     }
 
     #[test]
@@ -582,6 +729,7 @@ mod tests {
             set: "c21".into(),
             collector_number: "1".into(),
             game_changer: false,
+            max_copies: 1,
         };
         d.set_details("Sol Ring", &details);
         assert_eq!(d.cards[0].printing_label(), "CMR 472");

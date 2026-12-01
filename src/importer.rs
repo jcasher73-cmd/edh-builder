@@ -13,7 +13,9 @@
 //! version (1) | commander id (16) | land target (1) | flags (1: bit 0 =
 //! automatic basics) | basic kinds (1) then (index into `deck::BASICS`,
 //! count) each | then each card: id (16) + finish (0 non-foil, 1 foil,
-//! 2 etched).
+//! 2 etched). A card with several copies (Relentless Rats) is written once
+//! per copy, so links stay version 1 and older copies of the app still read
+//! them (keeping one).
 
 use crate::deck::{self, Deck};
 use crate::scryfall::{self, Card};
@@ -53,6 +55,9 @@ pub struct WantedCard {
     pub ident: Ident,
     /// "nonfoil", "foil" or "etched".
     pub finish: &'static str,
+    /// How many the list asks for. Cut to what the card allows in `build`:
+    /// one, except Relentless Rats and the like (`deck::copy_limit`).
+    pub copies: u32,
 }
 
 /// A parsed list, before anything is looked up.
@@ -103,9 +108,11 @@ fn put(w: &mut Wanted, count: u32, card: WantedCard, commander: bool) {
         *w.basics.entry(b.to_string()).or_default() += count;
         return;
     }
-    // Commander is singleton: extra copies of a card are dropped.
-    if !w.cards.contains(&card) {
-        w.cards.push(card);
+    // The same card again adds to its count. Commander is singleton, so
+    // `build` keeps one copy unless the card's text allows more.
+    match w.cards.iter_mut().find(|c| c.ident == card.ident) {
+        Some(c) => c.copies = c.copies.saturating_add(count),
+        None => w.cards.push(WantedCard { copies: count, ..card }),
     }
 }
 
@@ -220,7 +227,7 @@ fn parse_line(line: &str) -> Option<(u32, WantedCard, bool)> {
     if ident.name().is_some_and(str::is_empty) {
         return None;
     }
-    Some((count, WantedCard { ident, finish }, commander))
+    Some((count, WantedCard { ident, finish, copies: count }, commander))
 }
 
 /// Splits one CSV row, honouring quotes.
@@ -275,7 +282,7 @@ fn parse_csv(text: &str) -> Result<Wanted, String> {
             _ => "nonfoil",
         };
         let commander = get(c_tags).to_lowercase().contains("commander");
-        put(&mut w, count, WantedCard { ident, finish }, commander);
+        put(&mut w, count, WantedCard { ident, finish, copies: count }, commander);
     }
     Ok(w)
 }
@@ -348,12 +355,14 @@ pub fn share_link(deck: &Deck) -> String {
     }
     for c in &deck.cards {
         let Some(id) = id_bytes(&c.id) else { continue };
-        b.extend(id);
-        b.push(match c.finish() {
-            "foil" => 1,
-            "etched" => 2,
-            _ => 0,
-        });
+        for _ in 0..c.copies {
+            b.extend(id);
+            b.push(match c.finish() {
+                "foil" => 1,
+                "etched" => 2,
+                _ => 0,
+            });
+        }
     }
     format!("{SITE}{LINK_KEY}{}", b64_encode(&b))
 }
@@ -368,7 +377,7 @@ fn decode_link(code: &str) -> Result<Wanted, String> {
         return Err(bad());
     }
     let mut w = Wanted {
-        commander: Some(WantedCard { ident: Ident::Id(id_string(&b[1..17])), finish: "nonfoil" }),
+        commander: Some(WantedCard { ident: Ident::Id(id_string(&b[1..17])), finish: "nonfoil", copies: 1 }),
         land_target: Some(u32::from(b[17])),
         auto_basics: Some(b[18] & 1 == 1),
         ..Default::default()
@@ -391,7 +400,8 @@ fn decode_link(code: &str) -> Result<Wanted, String> {
             2 => "etched",
             _ => "nonfoil",
         };
-        w.cards.push(WantedCard { ident: Ident::Id(id_string(&rec[..16])), finish });
+        // A repeated record is another copy of the same card.
+        put(&mut w, 1, WantedCard { ident: Ident::Id(id_string(&rec[..16])), finish, copies: 1 }, false);
     }
     Ok(w)
 }
@@ -401,7 +411,8 @@ fn decode_link(code: &str) -> Result<Wanted, String> {
 /// The list with every card looked up.
 pub struct Resolved {
     pub commander: Option<(Card, &'static str)>,
-    pub cards: Vec<(Card, &'static str)>,
+    /// Each card, its finish and how many copies the list asked for.
+    pub cards: Vec<(Card, &'static str, u32)>,
     pub basics: BTreeMap<String, u32>,
     pub land_target: Option<u32>,
     pub auto_basics: Option<bool>,
@@ -462,12 +473,12 @@ pub async fn resolve(w: Wanted) -> Result<Resolved, String> {
     }
     let mut not_found = Vec::new();
     let mut commander = None;
-    let mut cards: Vec<(Card, &'static str)> = Vec::new();
+    let mut cards: Vec<(Card, &'static str, u32)> = Vec::new();
     for (i, (want, card)) in wanted.iter().zip(found).enumerate() {
         match card {
             // The marked commander, if any, is the first one asked for.
             Some(c) if i == 0 && w.commander.is_some() => commander = Some((c, want.finish)),
-            Some(c) => cards.push((c, want.finish)),
+            Some(c) => cards.push((c, want.finish, want.copies)),
             None => not_found.push(want.ident.label()),
         }
     }
@@ -494,14 +505,16 @@ pub fn can_be_commander(c: &Card) -> bool {
 /// in the list that qualify, in list order.
 pub fn commander_choices(r: &Resolved) -> Vec<Card> {
     let mut out: Vec<Card> = r.commander.iter().map(|(c, _)| c.clone()).collect();
-    out.extend(r.cards.iter().map(|(c, _)| c).filter(|c| can_be_commander(c)).cloned());
+    out.extend(r.cards.iter().map(|(c, _, _)| c).filter(|c| can_be_commander(c)).cloned());
     out
 }
 
 /// The deck, with `commander` leading it (taken out of the 99 if it's there).
+/// Each card keeps as many copies as the list had and its text allows.
 pub fn build(r: &Resolved, commander: &Card) -> Deck {
     let mut d = Deck::new(&commander.id, &commander.name);
-    for (c, finish) in r.commander.iter().chain(r.cards.iter()) {
+    let marked = r.commander.iter().map(|(c, f)| (c, *f, 1));
+    for (c, finish, copies) in marked.chain(r.cards.iter().map(|(c, f, n)| (c, *f, *n))) {
         if c.name == commander.name {
             continue;
         }
@@ -510,6 +523,11 @@ pub fn build(r: &Resolved, commander: &Card) -> Deck {
             if c.finishes.iter().any(|f| f == finish) {
                 d.set_finish(&c.name, finish);
             }
+            d.set_max_copies(&c.name, deck::copy_limit(&c.rules_text()));
+            d.change_copies(&c.name, copies.min(999) as i32 - 1);
+        } else {
+            // Another printing of a card already in: more copies of it.
+            d.change_copies(&c.name, copies.min(999) as i32);
         }
     }
     d.basics = r.basics.clone();
@@ -529,7 +547,7 @@ mod tests {
     use super::*;
 
     fn card(name: &str) -> WantedCard {
-        WantedCard { ident: Ident::Name(name.into()), finish: "nonfoil" }
+        WantedCard { ident: Ident::Name(name.into()), finish: "nonfoil", copies: 1 }
     }
 
     #[test]
@@ -539,7 +557,8 @@ mod tests {
             w.cards[0],
             WantedCard {
                 ident: Ident::Printing { name: "Sol Ring".into(), set: "cmm".into(), number: "400".into() },
-                finish: "foil"
+                finish: "foil",
+                copies: 1,
             }
         );
         assert_eq!(w.cards[1], card("Arcane Signet"));
@@ -568,6 +587,37 @@ mod tests {
         assert_eq!(w.cards, vec![card("Sol Ring")]);
     }
 
+    /// Counts are kept (and added up when a card is listed twice); `build`
+    /// cuts them to what each card allows.
+    #[test]
+    fn several_copies_in_a_list() {
+        let w = parse("30 Relentless Rats\n2 Sol Ring\n4x Nazgûl\n6 Nazgûl\n1 Sol Ring").unwrap();
+        let got: Vec<(Option<&str>, u32)> = w.cards.iter().map(|c| (c.ident.name(), c.copies)).collect();
+        assert_eq!(got, [(Some("Relentless Rats"), 30), (Some("Sol Ring"), 3), (Some("Nazgûl"), 10)]);
+
+        let scry = |name: &str, text: &str| -> Card {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("id-{name}"), "name": name, "oracle_text": text, "type_line": "Creature"
+            }))
+            .unwrap()
+        };
+        let r = Resolved {
+            commander: None,
+            cards: vec![
+                (scry("Relentless Rats", "A deck can have any number of cards named Relentless Rats."), "nonfoil", 30),
+                (scry("Sol Ring", "{T}: Add {C}{C}."), "nonfoil", 3),
+                (scry("Nazgûl", "A deck can have up to nine cards named Nazgûl."), "nonfoil", 10),
+            ],
+            basics: BTreeMap::new(),
+            land_target: None,
+            auto_basics: None,
+            not_found: vec![],
+        };
+        let d = build(&r, &scry("Cmd", ""));
+        assert_eq!((d.copies("Relentless Rats"), d.copies("Sol Ring"), d.copies("Nazgûl")), (30, 1, 9));
+        assert_eq!(d.count(), 1 + 30 + 1 + 9);
+    }
+
     #[test]
     fn names_with_brackets_and_no_count() {
         let w = parse("Erase (Not the Urza's Legacy One)\nSol Ring").unwrap();
@@ -594,6 +644,8 @@ mod tests {
         d.add("1d4e8c2b-0000-4000-8000-00000000000a", "A", None);
         d.add("2d4e8c2b-0000-4000-8000-00000000000b", "B", None);
         d.set_finish("B", "etched");
+        d.set_max_copies("B", deck::ANY);
+        d.change_copies("B", 11);
         d.change_basic("Swamp", 17);
         d.change_basic("Forest", 18);
         d.auto_basics = false;
@@ -604,6 +656,7 @@ mod tests {
         assert_eq!(w.commander.unwrap().ident, Ident::Id(d.commander_id.clone()));
         assert_eq!(w.cards[0].ident, Ident::Id("1d4e8c2b-0000-4000-8000-00000000000a".into()));
         assert_eq!(w.cards[1].finish, "etched");
+        assert_eq!((w.cards.len(), w.cards[0].copies, w.cards[1].copies), (2, 1, 12), "B's 12 copies");
         assert_eq!(w.basics["Swamp"], 17);
         assert_eq!(w.basics["Forest"], 18);
         assert_eq!(w.land_target, Some(37));
@@ -632,7 +685,7 @@ mod tests {
         .unwrap();
         let r = scryfall::block(resolve(w)).unwrap();
         assert_eq!(r.commander.as_ref().unwrap().0.name, "Atraxa, Praetors' Voice");
-        let names: Vec<&str> = r.cards.iter().map(|(c, _)| c.name.as_str()).collect();
+        let names: Vec<&str> = r.cards.iter().map(|(c, _, _)| c.name.as_str()).collect();
         assert_eq!(names, ["Sol Ring", "Bala Ged Recovery // Bala Ged Sanctuary", "Arcane Signet"]);
         assert_eq!(r.not_found, ["Not A Real Card"]);
         let d = build(&r, &r.commander.as_ref().unwrap().0);

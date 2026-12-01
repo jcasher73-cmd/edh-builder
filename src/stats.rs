@@ -76,12 +76,14 @@ pub fn tcgplayer_lookup(prices: &HashMap<String, Prices>, id: &str, finish: &str
 pub fn price(deck: &Deck, lookup: impl Fn(&str, &str) -> Lookup) -> Price {
     let mut p = Price::default();
     let mut priced: Vec<(String, f32)> = Vec::new();
-    let commander = (deck.commander_name.as_str(), deck.commander_id.as_str(), "nonfoil");
-    let cards = deck.cards.iter().map(|c| (c.name.as_str(), c.id.as_str(), c.finish()));
-    for (name, id, finish) in std::iter::once(commander).chain(cards) {
+    let commander = (deck.commander_name.as_str(), deck.commander_id.as_str(), "nonfoil", 1);
+    let cards = deck.cards.iter().map(|c| (c.name.as_str(), c.id.as_str(), c.finish(), c.copies));
+    for (name, id, finish, copies) in std::iter::once(commander).chain(cards) {
         match lookup(id, finish) {
             Lookup::Loading => p.loading += 1,
             Lookup::NoPrice => p.unpriced.push(name.to_string()),
+            // Several copies: priced, and listed among the dearest, together.
+            Lookup::Usd(usd) if copies > 1 => priced.push((format!("{name} ×{copies}"), usd * copies as f32)),
             Lookup::Usd(usd) => priced.push((name.to_string(), usd)),
         }
     }
@@ -160,15 +162,15 @@ pub fn compute(deck: &Deck, commander_gc: bool) -> Stats {
             };
             for (i, (letter, _)) in COLOURS.iter().enumerate() {
                 if makes.contains(letter) {
-                    s.sources[i] += 1;
+                    s.sources[i] += c.copies;
                 }
             }
         } else {
-            s.spells += 1;
-            total_mv += mv;
-            s.curve[(mv.floor() as usize).min(BUCKETS - 1)] += 1;
+            s.spells += c.copies;
+            total_mv += mv * c.copies as f32;
+            s.curve[(mv.floor() as usize).min(BUCKETS - 1)] += c.copies;
             for (i, n) in pips(c.mana_cost.as_deref().unwrap_or("")).into_iter().enumerate() {
-                s.pips[i] += n;
+                s.pips[i] += n * c.copies;
             }
         }
     }
@@ -414,6 +416,7 @@ mod tests {
                 set: String::new(),
                 collector_number: String::new(),
                 game_changer: gc,
+                max_copies: 1,
             },
         );
     }
