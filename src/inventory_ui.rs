@@ -6,18 +6,23 @@
 //! not adjusted, and only fields you actually changed are sent: a price-only
 //! edit leaves the live quantity alone even if a card sold in the meantime.
 //!
-//! "Remove a pull list or deck…" takes a pull list CSV from the Discord
-//! stock bot, an Archidekt / Moxfield / EDH Builder deck link, or a pasted
-//! deck list (what each accepts, and how a deck's copies are picked, is in
-//! `deck_link`). It reloads the live inventory (so the old quantities are
-//! current, not however old the table is) and turns what it matched into
-//! ordinary quantity edits, live − taken, opening the same Review. What it
-//! couldn't place is listed and left alone.
+//! "Add or remove cards…" is the bulk tool. It takes a spreadsheet (CSV or
+//! Excel: the stock bot's pull list, a collection app's export, one typed by
+//! hand; see `sheet`) and you choose Add or Remove. Remove also takes an
+//! Archidekt / Moxfield / EDH Builder deck link or a pasted deck list (what
+//! each accepts, and how a deck's copies are picked, is in `deck_link`).
+//!
+//! Either way it reloads the live inventory first, so the old quantities are
+//! current and not however old the table is. Cards for a listing you have
+//! become ordinary quantity edits (live − taken, or live + added). Cards you
+//! don't have listed become new listings at Mana Pool's market price
+//! (James's choice, 2026-12-02). Both open the same Review, and what
+//! couldn't be placed is listed and left alone.
 
 use crate::deck_link::{self, DeckWants, Source};
-use crate::manapool::{self, Change, Creds, InventoryItem, UpdateResult};
-use crate::pull_list;
+use crate::manapool::{self, AddResult, Change, Creds, InventoryItem, Market, NewListing, UpdateResult};
 use crate::scryfall;
+use crate::sheet;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
@@ -29,15 +34,30 @@ type Key = (String, String); // (product_type, product_id)
 enum Msg {
     Progress { done: usize, total: usize },
     Loaded(Result<Vec<InventoryItem>, String>),
-    Applied { sent: Vec<Change>, result: Result<UpdateResult, String> },
+    Applied {
+        sent: Vec<Change>,
+        result: Result<UpdateResult, String>,
+        /// The new listings' outcome, if there were any.
+        added: Option<Result<AddResult, String>>,
+    },
     /// A deck link or list, fetched and looked up.
     DeckRead(Result<DeckWants, String>),
+    /// A sheet to add, looked up on Scryfall and priced.
+    SheetPriced(Result<AddSheet, String>),
 }
 
-/// What to take off, waiting for the fresh inventory.
+/// A sheet to add, with each card's Scryfall ID and market price found.
+struct AddSheet {
+    label: String,
+    rows: Vec<sheet::Row>,
+    market: HashMap<String, Market>,
+}
+
+/// What to add or take off, waiting for the fresh inventory.
 enum Import {
-    PullList(Vec<pull_list::Row>),
+    Remove { label: String, rows: Vec<sheet::Row> },
     Deck(DeckWants),
+    Add(AddSheet),
 }
 
 enum Load {
@@ -115,16 +135,20 @@ pub struct InventoryTab {
     /// (is_error, text) from the last apply.
     status: Option<(bool, String)>,
 
-    /// The "Remove a pull list" window: open, the CSV text, and why it
-    /// didn't read.
+    /// Listings to create on Apply, from a sheet's Add.
+    new_listings: Vec<NewListing>,
+
+    /// The "Add or remove cards" window: open, pasted text, a chosen or
+    /// dropped spreadsheet (its name and rows), and why it didn't read.
     import_open: bool,
     import_text: String,
+    import_file: Option<(String, Vec<sheet::Row>)>,
     import_error: Option<String>,
-    /// A deck link being fetched.
+    /// A deck link being fetched, or a sheet being looked up and priced.
     import_fetching: bool,
-    /// A read pull list or deck, waiting for the fresh inventory to match against.
+    /// A read sheet or deck, waiting for the fresh inventory to match against.
     import_rows: Option<Import>,
-    /// (has_problems, text): what the pull list came to, until applied.
+    /// (has_problems, text): what the sheet or deck came to, until applied.
     import_note: Option<(bool, String)>,
 }
 
@@ -158,8 +182,10 @@ impl InventoryTab {
             reviewing: false,
             applying: false,
             status: None,
+            new_listings: Vec::new(),
             import_open: false,
             import_text: String::new(),
+            import_file: None,
             import_error: None,
             import_fetching: false,
             import_rows: None,
@@ -182,14 +208,42 @@ impl InventoryTab {
         });
     }
 
-    fn start_apply(&mut self, changes: Vec<Change>, ctx: &egui::Context) {
+    /// Sends the edits, then creates the new listings. The listings are
+    /// only attempted if the edits went through, so a failure leaves one
+    /// clear state to report.
+    fn start_apply(&mut self, changes: Vec<Change>, new: Vec<NewListing>, ctx: &egui::Context) {
         let Some(creds) = self.creds.clone() else { return };
         self.applying = true;
         self.status = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = manapool::apply_changes(&creds, &changes);
-            let _ = tx.send(Msg::Applied { sent: changes, result });
+            let result = if changes.is_empty() {
+                Ok(UpdateResult { updated: Vec::new(), skipped: Vec::new() })
+            } else {
+                manapool::apply_changes(&creds, &changes)
+            };
+            let added = (result.is_ok() && !new.is_empty()).then(|| manapool::add_listings(&creds, &new));
+            let _ = tx.send(Msg::Applied { sent: changes, result, added });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Looks a sheet's cards up on Scryfall (rows with only set + number
+    /// get their Scryfall ID) and on Mana Pool (market prices), then reloads
+    /// the inventory to plan the add against.
+    fn start_add(&mut self, label: String, mut rows: Vec<sheet::Row>, ctx: &egui::Context) {
+        let Some(creds) = self.creds.clone() else { return };
+        self.import_fetching = true;
+        self.import_error = None;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // This is already its own thread, so blocking on the lookup is fine.
+            let result = pollster::block_on(sheet::resolve(&mut rows)).and_then(|()| {
+                let ids: Vec<String> = rows.iter().filter_map(|r| r.scryfall_id.clone()).collect();
+                let market = manapool::market_prices(&creds, &ids)?;
+                Ok(AddSheet { label, rows, market })
+            });
+            let _ = tx.send(Msg::SheetPriced(result));
             ctx.request_repaint();
         });
     }
@@ -207,7 +261,7 @@ impl InventoryTab {
                 }
                 Msg::Loaded(Err(e)) => {
                     if self.import_rows.take().is_some() {
-                        self.import_note = Some((true, "The pull list wasn't used: the inventory didn't load.".into()));
+                        self.import_note = Some((true, "The sheet or deck wasn't used: the inventory didn't load.".into()));
                     }
                     self.load = Load::Failed(e)
                 }
@@ -218,11 +272,23 @@ impl InventoryTab {
                         Err(e) => self.import_error = Some(e),
                     }
                 }
-                Msg::Applied { sent, result } => {
+                Msg::SheetPriced(result) => {
+                    self.import_fetching = false;
+                    match result {
+                        Ok(sheet) => self.import_ready(Import::Add(sheet), ctx),
+                        Err(e) => self.import_error = Some(format!("Couldn't look the cards up: {e}")),
+                    }
+                }
+                Msg::Applied { sent, result, added } => {
                     self.applying = false;
                     self.reviewing = false;
                     match result {
-                        Ok(res) => self.absorb(sent, res),
+                        Ok(res) => {
+                            self.absorb(sent, res);
+                            if let Some(added) = added {
+                                self.absorb_added(added);
+                            }
+                        }
                         Err(e) => {
                             self.status = Some((true, format!("Changes not applied: {e}\nYour edits are still here.")))
                         }
@@ -260,7 +326,11 @@ impl InventoryTab {
             }
         }
         let applied = sent.len() - skipped.len();
-        let mut text = format!("Applied {applied} change{} on Mana Pool.", if applied == 1 { "" } else { "s" });
+        let mut text = if sent.is_empty() {
+            String::new()
+        } else {
+            format!("Applied {applied} change{} on Mana Pool.", if applied == 1 { "" } else { "s" })
+        };
         if !skipped.is_empty() {
             text.push_str(&format!("\n{} skipped by Mana Pool (still shown as edits):", skipped.len()));
             for (key, why) in skipped.iter().take(10) {
@@ -273,15 +343,59 @@ impl InventoryTab {
         self.view_stale = true;
     }
 
-    /// The pull list against the inventory just loaded: an edit per matched
-    /// listing, a note of everything else, then straight to Review.
+    /// The new listings came back: add the created ones to the table, keep
+    /// the refused ones out (they're reported), and say so after the edits'
+    /// own line.
+    fn absorb_added(&mut self, added: Result<AddResult, String>) {
+        let sent = std::mem::take(&mut self.new_listings);
+        let (mut is_err, mut text) = self.status.take().unwrap_or_default();
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        match added {
+            Ok(res) => {
+                let made = res.created.len();
+                text.push_str(&format!("Created {made} new listing{} on Mana Pool.", if made == 1 { "" } else { "s" }));
+                if !res.skipped.is_empty() {
+                    is_err = true;
+                    text.push_str(&format!("\n{} new listing{} refused by Mana Pool:", res.skipped.len(), if res.skipped.len() == 1 { "" } else { "s" }));
+                    for (what, why) in &res.skipped {
+                        text.push_str(&format!("\n  • {what}: {}", why.replace('_', " ")));
+                    }
+                }
+                // Into the table as Mana Pool saved them; one it turned out
+                // to have already replaces that row rather than doubling it.
+                let mut items = std::mem::take(&mut self.items);
+                for c in res.created {
+                    match self.index.get(&c.key()) {
+                        Some(&i) => items[i] = c,
+                        None => items.push(c),
+                    }
+                }
+                self.set_items(items);
+            }
+            Err(e) => {
+                is_err = true;
+                text.push_str(&format!("New listings not created: {e}\nThey're still waiting in Review."));
+                self.new_listings = sent;
+            }
+        }
+        self.status = Some((is_err, text));
+        self.import_note = None;
+    }
+
+    /// The sheet or deck against the inventory just loaded: an edit per
+    /// matched listing (and, for an add, the new listings), a note of
+    /// everything else, then straight to Review.
     fn apply_import(&mut self, import: Import) {
+        if let Import::Add(sheet) = &import {
+            self.apply_add(sheet);
+            return;
+        }
         let (source, out) = match &import {
-            Import::PullList(rows) => (
-                format!("Pull list ({} row{})", rows.len(), if rows.len() == 1 { "" } else { "s" }),
-                pull_list::match_rows(rows, &self.items),
-            ),
+            Import::Remove { label, rows } => (label.clone(), sheet::match_rows(rows, &self.items)),
             Import::Deck(d) => (d.label.clone(), deck_link::match_deck(d, &self.items)),
+            Import::Add(_) => unreachable!("handled above"),
         };
         let cards: i64 = out.take.iter().map(|(_, n)| n).sum();
         for &(i, take) in &out.take {
@@ -316,83 +430,187 @@ impl InventoryTab {
         self.reviewing = !out.take.is_empty();
     }
 
-    /// Paste the CSV, or drop the file on the window.
+    /// An add: listings you have get live + added as an edit; the rest
+    /// wait in `new_listings` at market price; Review shows both.
+    fn apply_add(&mut self, sheet: &AddSheet) {
+        let plan = sheet::plan_adds(&sheet.rows, &self.items, &sheet.market);
+        for &(i, add) in &plan.raise {
+            let it = &self.items[i];
+            self.edits.insert(it.key(), Edit { price: plain_price(it.price_cents), qty: (it.quantity + add).to_string() });
+        }
+        let raised: i64 = plan.raise.iter().map(|(_, n)| n).sum();
+        let created: i64 = plan.new.iter().map(|l| l.quantity).sum();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let mut text = format!(
+            "{}: {raised} card{} onto {} listing{} you have, {created} card{} as {} new listing{} at Mana Pool's market price.",
+            sheet.label,
+            plural(raised as usize),
+            plan.raise.len(),
+            plural(plan.raise.len()),
+            plural(created as usize),
+            plan.new.len(),
+            plural(plan.new.len()),
+        );
+        for (title, lines) in [
+            ("No market price on Mana Pool, not added", &plan.no_price),
+            ("Scryfall doesn't know this set and number, not added", &plan.unknown),
+            ("Matches more than one listing, left alone", &plan.ambiguous),
+        ] {
+            if !lines.is_empty() {
+                text.push_str(&format!("\n{title} ({}):", lines.len()));
+                for l in lines {
+                    text.push_str(&format!("\n  • {l}"));
+                }
+            }
+        }
+        let problems = !(plan.no_price.is_empty() && plan.unknown.is_empty() && plan.ambiguous.is_empty());
+        self.new_listings = plan.new;
+        self.import_note = Some((problems, text));
+        self.status = None;
+        self.view_stale = true;
+        self.reviewing = !plan.raise.is_empty() || !self.new_listings.is_empty();
+    }
+
+    /// Takes a file (chosen or dropped) and reads it as a spreadsheet.
+    fn take_file(&mut self, name: String, bytes: std::io::Result<Vec<u8>>) {
+        match bytes.map_err(|e| format!("Couldn't read {name}: {e}")).and_then(|b| sheet::read_file(&name, &b)) {
+            Ok(rows) => {
+                self.import_file = Some((name, rows));
+                self.import_text.clear();
+                self.import_error = None;
+            }
+            Err(e) => {
+                self.import_file = None;
+                self.import_error = Some(format!("{name}: {e}"));
+            }
+        }
+    }
+
+    /// Choose or drop a spreadsheet, or paste a sheet, deck link or list;
+    /// then Add or Remove.
     fn import_window(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(f) = dropped.first() {
-            let text = match (&f.path, &f.bytes) {
-                (Some(p), _) => std::fs::read_to_string(p).map_err(|e| format!("Couldn't read {}: {e}", p.display())),
-                (None, Some(b)) => Ok(String::from_utf8_lossy(b).into_owned()),
-                _ => Err("Couldn't read the dropped file.".to_string()),
-            };
-            match text {
-                Ok(t) => {
-                    self.import_text = t;
-                    self.import_error = None;
-                }
-                Err(e) => self.import_error = Some(e),
+            match (&f.path, &f.bytes) {
+                (Some(p), _) => self.take_file(file_name(p), std::fs::read(p)),
+                (None, Some(b)) => self.take_file(f.name.clone(), Ok(b.to_vec())),
+                _ => self.import_error = Some("Couldn't read the dropped file.".into()),
             }
         }
         let mut open = true;
-        let mut check = false;
-        egui::Window::new("Remove a pull list or deck from your inventory")
+        let (mut add, mut remove, mut choose) = (false, false, false);
+        egui::Window::new("Add or remove cards")
             .collapsible(false)
             .default_width(640.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    "Paste one of these, or drop a .csv on this window:\n\
-                     • a pull list from the Discord stock bot (takes off exactly the listings on it)\n\
-                     • an Archidekt or Moxfield deck link, or an EDH Builder link (mtgjim.com/edh)\n\
-                     • a deck list (Moxfield, Archidekt, \"1 Sol Ring\"…)\n\
-                     For a deck, each card comes from your copies of its exact printing first, then the \
-                     cheapest other copy. Your inventory is reloaded, then every change is shown for \
-                     review: nothing reaches Mana Pool until you press Apply.",
+                    "Choose a spreadsheet (.xlsx or .csv), drop one on this window, or paste:\n\
+                     • a spreadsheet of cards: a Quantity column, and a Scryfall ID column or Set Code and \
+                     Collector Number columns. Finish, Condition and Language columns are read if there; \
+                     otherwise non-foil, NM, English. The stock bot's pull list is one.\n\
+                     • to remove only: an Archidekt or Moxfield deck link, an EDH Builder link \
+                     (mtgjim.com/edh), or a deck list. Each card comes from your copies of its exact \
+                     printing first, then the cheapest other copy.\n\
+                     Add puts cards onto listings you have, and lists the rest new at Mana Pool's market \
+                     price. Your inventory is reloaded first, then every change is shown for review: \
+                     nothing reaches Mana Pool until you press Apply.",
                 );
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.import_text)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("https://archidekt.com/decks/…  or a pull list CSV  or a deck list")
-                            .desired_rows(10)
-                            .desired_width(f32::INFINITY),
-                    );
+                ui.horizontal(|ui| {
+                    choose = ui.add_enabled(!self.import_fetching, egui::Button::new("📂 Choose a spreadsheet…")).clicked();
+                    if let Some((name, rows)) = &self.import_file {
+                        let cards: i64 = rows.iter().map(|r| r.quantity).sum();
+                        ui.label(
+                            RichText::new(format!(
+                                "{name}: {} row{}, {cards} card{}",
+                                rows.len(),
+                                if rows.len() == 1 { "" } else { "s" },
+                                if cards == 1 { "" } else { "s" }
+                            ))
+                            .strong(),
+                        );
+                    }
                 });
+                if self.import_file.is_none() {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.import_text)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("…or paste a spreadsheet's CSV, https://archidekt.com/decks/…, or a deck list")
+                                .desired_rows(8)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                }
                 if let Some(e) = &self.import_error {
                     ui.colored_label(crate::theme::error(), e);
                 }
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if self.import_fetching {
                         ui.spinner();
-                        ui.label("Reading the deck and looking its cards up…");
+                        ui.label("Looking the cards up…");
                         return;
                     }
-                    let ready = !self.import_text.trim().is_empty();
-                    if ui.add_enabled(ready, egui::Button::new(RichText::new("Check against my live inventory").strong())).clicked() {
-                        check = true;
-                    }
+                    let ready = self.import_file.is_some() || !self.import_text.trim().is_empty();
+                    add = ui
+                        .add_enabled(ready, egui::Button::new(RichText::new("➕ Add to my stock").strong()))
+                        .on_hover_text("Raise listings you have; list the rest new at market price")
+                        .clicked();
+                    remove = ui
+                        .add_enabled(ready, egui::Button::new(RichText::new("➖ Remove from my stock").strong()))
+                        .on_hover_text("Lower your quantities by what's on it")
+                        .clicked();
                     if ui.button("Clear").clicked() {
                         self.import_text.clear();
+                        self.import_file = None;
                         self.import_error = None;
                     }
                 });
             });
-        if check {
+        if choose {
+            // Blocking, like every dialog here: it is modal anyway.
+            if let Some(p) = rfd::FileDialog::new()
+                .set_title("Choose a spreadsheet of cards")
+                .add_filter("Spreadsheet", &["xlsx", "xlsm", "xls", "ods", "csv", "txt"])
+                .pick_file()
+            {
+                self.take_file(file_name(&p), std::fs::read(&p));
+            }
+        }
+        if add {
             self.import_error = None;
-            match deck_link::read(&self.import_text) {
-                Ok(Source::PullList(rows)) => self.import_ready(Import::PullList(rows), ctx),
-                Ok(Source::Deck(link)) => {
-                    self.import_fetching = true;
-                    let (tx, ctx) = (self.tx.clone(), ctx.clone());
-                    crate::net::spawn(async move {
-                        let result = deck_link::fetch(link).await;
-                        let _ = tx.send(Msg::DeckRead(result));
-                        ctx.request_repaint();
-                    });
-                }
+            let read = match self.import_file.take() {
+                Some((name, rows)) => Ok((name, rows)),
+                None => sheet::parse(&self.import_text)
+                    .map(|rows| ("Pasted sheet".to_string(), rows))
+                    .map_err(|e| format!("Add takes a spreadsheet of cards (a deck link or list can only be removed). {e}")),
+            };
+            match read {
+                Ok((name, rows)) => self.start_add(name, rows, ctx),
                 Err(e) => self.import_error = Some(e),
+            }
+        }
+        if remove {
+            self.import_error = None;
+            if let Some((label, rows)) = self.import_file.take() {
+                self.import_ready(Import::Remove { label, rows }, ctx);
+            } else {
+                match deck_link::read(&self.import_text) {
+                    Ok(Source::PullList(rows)) => self.import_ready(Import::Remove { label: "Pasted sheet".into(), rows }, ctx),
+                    Ok(Source::Deck(link)) => {
+                        self.import_fetching = true;
+                        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                        crate::net::spawn(async move {
+                            let result = deck_link::fetch(link).await;
+                            let _ = tx.send(Msg::DeckRead(result));
+                            ctx.request_repaint();
+                        });
+                    }
+                    Err(e) => self.import_error = Some(e),
+                }
             }
         }
         if !open && !self.import_fetching {
@@ -406,6 +624,7 @@ impl InventoryTab {
         self.import_error = None;
         self.import_open = false;
         self.import_text.clear();
+        self.import_file = None;
         self.start_load(ctx);
     }
 
@@ -522,6 +741,7 @@ impl InventoryTab {
         self.items.clear();
         self.index.clear();
         self.edits.clear();
+        self.new_listings.clear();
         self.view_stale = true;
     }
 
@@ -577,11 +797,12 @@ impl InventoryTab {
                     self.start_load(ui.ctx());
                 }
                 let loaded = matches!(self.load, Load::Loaded(_));
+                let idle = self.edits.is_empty() && self.new_listings.is_empty();
                 let import = ui
-                    .add_enabled(!busy && loaded && self.edits.is_empty(), egui::Button::new("Remove a pull list or deck…"))
+                    .add_enabled(!busy && loaded && idle, egui::Button::new(RichText::new("📂 Add or remove cards…").strong()))
                     .on_hover_text(
-                        "Take a stock-bot pull list, an Archidekt / Moxfield / EDH Builder deck, or a deck list \
-                         off your quantities, after a review",
+                        "Add or remove a spreadsheet of cards (.xlsx or .csv), or remove an Archidekt / Moxfield / \
+                         EDH Builder deck or a deck list, after a review",
                     )
                     .on_disabled_hover_text("Apply or discard your edits first");
                 if import.clicked() {
@@ -717,20 +938,25 @@ impl InventoryTab {
 
         // Pending-changes bar.
         ui.horizontal(|ui| {
-            if self.edits.is_empty() {
+            if self.edits.is_empty() && self.new_listings.is_empty() {
                 ui.label(RichText::new("Click a price or quantity to change it. Nothing is sent until you review.").weak());
                 return;
             }
             ui.label(RichText::new(format!("{} pending change{}", pending.len(), if pending.len() == 1 { "" } else { "s" })).strong());
+            if !self.new_listings.is_empty() {
+                let n = self.new_listings.len();
+                ui.label(RichText::new(format!("+ {n} new listing{}", if n == 1 { "" } else { "s" })).strong());
+            }
             if invalid > 0 {
                 ui.colored_label(crate::theme::error(), format!("{invalid} not valid yet (red)"));
             }
-            let can_review = !pending.is_empty() && invalid == 0 && !self.applying;
+            let can_review = (!pending.is_empty() || !self.new_listings.is_empty()) && invalid == 0 && !self.applying;
             if ui.add_enabled(can_review, egui::Button::new("Review & apply…")).clicked() {
                 self.reviewing = true;
             }
             if ui.add_enabled(!self.applying, egui::Button::new("Discard edits")).clicked() {
                 self.edits.clear();
+                self.new_listings.clear();
                 self.import_note = None;
                 self.view_stale = true;
             }
@@ -860,7 +1086,7 @@ impl InventoryTab {
 
     fn review_window(&mut self, ctx: &egui::Context) {
         let (pending, invalid) = self.pending();
-        if pending.is_empty() || invalid > 0 {
+        if (pending.is_empty() && self.new_listings.is_empty()) || invalid > 0 {
             self.reviewing = false;
             return;
         }
@@ -874,11 +1100,16 @@ impl InventoryTab {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "{} listing{} will change on your LIVE store.",
-                    pending.len(),
-                    if pending.len() == 1 { "" } else { "s" }
-                ));
+                let new_n = self.new_listings.len();
+                ui.label(match (pending.len(), new_n) {
+                    (p, 0) => format!("{p} listing{} will change on your LIVE store.", if p == 1 { "" } else { "s" }),
+                    (0, n) => format!("{n} new listing{} will go on sale on your LIVE store.", if n == 1 { "" } else { "s" }),
+                    (p, n) => format!(
+                        "{p} listing{} will change, and {n} new listing{} will go on sale, on your LIVE store.",
+                        if p == 1 { "" } else { "s" },
+                        if n == 1 { "" } else { "s" }
+                    ),
+                });
                 if let Load::Loaded(at) = self.load {
                     let mins = at.elapsed().as_secs() / 60;
                     if mins >= 5 {
@@ -938,6 +1169,30 @@ impl InventoryTab {
                             ui.end_row();
                         }
                     });
+                    if !self.new_listings.is_empty() {
+                        ui.add_space(8.0);
+                        ui.strong("New listings, at Mana Pool's market price");
+                        egui::Grid::new("review-new").striped(true).num_columns(4).show(ui, |ui| {
+                            ui.strong("Listing");
+                            ui.strong("Quantity");
+                            ui.strong("Price");
+                            ui.strong("Value");
+                            ui.end_row();
+                            for l in &self.new_listings {
+                                let resp = ui.label(l.describe());
+                                let url = scryfall::image_url_for_id(&l.scryfall_id);
+                                resp.on_hover_ui(move |ui| {
+                                    ui.add(egui::Image::new(url.as_str()).max_width(240.0));
+                                });
+                                ui.label(RichText::new(l.quantity.to_string()).strong());
+                                ui.label(RichText::new(manapool::format_price(l.price_cents)).strong());
+                                ui.label(RichText::new(manapool::format_price(l.price_cents * l.quantity)).weak());
+                                ui.end_row();
+                            }
+                        });
+                        let total: i64 = self.new_listings.iter().map(|l| l.price_cents * l.quantity).sum();
+                        ui.label(RichText::new(format!("New listings total {}", manapool::format_price(total))).weak());
+                    }
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -945,7 +1200,8 @@ impl InventoryTab {
                         ui.spinner();
                         ui.label("Sending to Mana Pool…");
                     } else {
-                        let label = format!("Apply {} change{} to Mana Pool", pending.len(), if pending.len() == 1 { "" } else { "s" });
+                        let n = pending.len() + new_n;
+                        let label = format!("Apply {n} change{} to Mana Pool", if n == 1 { "" } else { "s" });
                         if ui.button(RichText::new(label).strong()).clicked() {
                             apply = true;
                         }
@@ -969,7 +1225,8 @@ impl InventoryTab {
                     }
                 })
                 .collect();
-            self.start_apply(changes, ctx);
+            let new = self.new_listings.clone();
+            self.start_apply(changes, new, ctx);
         }
         if (cancel || !open) && !self.applying {
             self.reviewing = false;
@@ -1004,6 +1261,10 @@ fn suggest(names_lower: &[String], typed: &str, max: usize) -> Vec<usize> {
         return Vec::new();
     }
     out
+}
+
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
 fn plain_price(cents: i64) -> String {

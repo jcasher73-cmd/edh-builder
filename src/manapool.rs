@@ -234,6 +234,157 @@ pub fn apply_changes(creds: &Creds, changes: &[Change]) -> Result<UpdateResult, 
     Ok(result)
 }
 
+/// Mana Pool's market price for a card, in cents, by finish.
+#[derive(Debug, Clone, Default)]
+pub struct Market {
+    pub normal: Option<i64>,
+    pub foil: Option<i64>,
+    pub etched: Option<i64>,
+}
+
+impl Market {
+    /// For a finish code ("NF", "FO", "EF").
+    pub fn for_finish(&self, finish: &str) -> Option<i64> {
+        match finish {
+            "FO" => self.foil,
+            "EF" => self.etched,
+            _ => self.normal,
+        }
+        .filter(|&c| c >= 1)
+    }
+}
+
+/// `GET /products/singles` takes at most 100 Scryfall IDs.
+const LOOKUP_MAX: usize = 100;
+
+/// Market prices by Scryfall ID. IDs Mana Pool doesn't sell are left out.
+/// It has no etched market price, so etched uses the lowest near-mint
+/// etched listing.
+pub fn market_prices(creds: &Creds, ids: &[String]) -> Result<std::collections::HashMap<String, Market>, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        data: Vec<Found>,
+    }
+    #[derive(Deserialize)]
+    struct Found {
+        scryfall_id: Option<String>,
+        price_market: Option<i64>,
+        price_market_foil: Option<i64>,
+        price_cents_nm_etched: Option<i64>,
+    }
+    let mut unique: Vec<&String> = ids.iter().collect();
+    unique.sort();
+    unique.dedup();
+    let mut out = std::collections::HashMap::new();
+    for chunk in unique.chunks(LOOKUP_MAX) {
+        // Repeated, not comma-separated: Mana Pool answers 400 to "a,b".
+        let query: Vec<String> = chunk.iter().map(|id| format!("scryfall_ids={}", urlencoding::encode(id))).collect();
+        let url = format!("{API}/products/singles?{}", query.join("&"));
+        let reply: Reply = net::send_json("GET", &url, &creds.headers(), None).map_err(describe)?;
+        for f in reply.data {
+            if let Some(id) = f.scryfall_id {
+                let m = Market { normal: f.price_market, foil: f.price_market_foil, etched: f.price_cents_nm_etched };
+                out.insert(id.to_lowercase(), m);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A listing to create (or, if Mana Pool turns out to have it after all, to
+/// set): `POST /seller/inventory/scryfall_id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewListing {
+    pub scryfall_id: String,
+    pub name: String,
+    pub set: String,
+    pub number: String,
+    pub finish: String,
+    pub condition: String,
+    pub language: String,
+    pub quantity: i64,
+    pub price_cents: i64,
+}
+
+impl NewListing {
+    /// "Sol Ring — C21 #263 · NM · Foil · EN"
+    pub fn describe(&self) -> String {
+        let finish = match self.finish.as_str() {
+            "FO" => " · Foil",
+            "EF" => " · Etched",
+            _ => "",
+        };
+        format!("{} — {} #{} · {}{finish} · {}", self.name, self.set, self.number, self.condition, self.language)
+    }
+}
+
+pub struct AddResult {
+    pub created: Vec<InventoryItem>,
+    /// (the listing, Mana Pool's reason) for each it refused.
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Creates the listings, in batches of up to 2,000. Quantity and price are
+/// SET: on a listing that already exists, they replace what is there.
+pub fn add_listings(creds: &Creds, listings: &[NewListing]) -> Result<AddResult, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        inventory: Vec<InventoryItem>,
+        skipped: Vec<Refused>,
+    }
+    #[derive(Deserialize)]
+    struct Refused {
+        scryfall_id: String,
+        finish_id: String,
+        condition_id: String,
+        language_id: String,
+        reason: String,
+    }
+    let mut result = AddResult { created: Vec::new(), skipped: Vec::new() };
+    for (i, chunk) in listings.chunks(BULK_MAX).enumerate() {
+        let body = serde_json::Value::Array(
+            chunk
+                .iter()
+                .map(|l| {
+                    serde_json::json!({
+                        "scryfall_id": l.scryfall_id,
+                        "language_id": l.language,
+                        "finish_id": l.finish,
+                        "condition_id": l.condition,
+                        "price_cents": l.price_cents,
+                        "quantity": l.quantity,
+                    })
+                })
+                .collect(),
+        );
+        let reply: Reply = net::send_json("POST", &format!("{API}/seller/inventory/scryfall_id"), &creds.headers(), Some(&body))
+            .map_err(|e| {
+                let done = i * BULK_MAX;
+                let msg = describe(e);
+                if done == 0 {
+                    msg
+                } else {
+                    format!("{msg}\n({done} new listings in earlier batches were already created.)")
+                }
+            })?;
+        result.created.extend(reply.inventory);
+        for s in reply.skipped {
+            let which = chunk
+                .iter()
+                .find(|l| {
+                    l.scryfall_id.eq_ignore_ascii_case(&s.scryfall_id)
+                        && l.finish == s.finish_id
+                        && l.condition == s.condition_id
+                        && l.language == s.language_id
+                })
+                .map(|l| l.describe())
+                .unwrap_or(s.scryfall_id);
+            result.skipped.push((which, s.reason));
+        }
+    }
+    Ok(result)
+}
+
 /// "5.25", "$5.25", "5" or "5.2" as cents. Parsed as text, not as a float,
 /// so 0.29 can never become 28 cents.
 pub fn parse_price(s: &str) -> Option<i64> {

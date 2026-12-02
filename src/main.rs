@@ -1,5 +1,11 @@
 //! EDH Builder: pick a legal Commander, then see the cards that work best with it.
 //!
+//! Two builds of one crate: the website (wasm32) is the deck builder; the
+//! desktop app is only the Mana Pool inventory tool (`InventoryApp`, at the
+//! bottom). On the desktop the builder is compiled but unused, hence the
+//! dead-code allowance; the wasm build still checks it.
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+//!
 //! Threading in one paragraph: egui redraws the window many times a second, so
 //! a slow web request must never run on that thread. Each request runs on its
 //! own short-lived background thread and posts its result back through a
@@ -24,7 +30,7 @@ mod manapool;
 mod net;
 mod prices;
 #[cfg(not(target_arch = "wasm32"))]
-mod pull_list;
+mod sheet;
 mod scryfall;
 mod share;
 mod storage;
@@ -136,8 +142,6 @@ enum SuggestState {
 enum Tab {
     Builder,
     DeckView,
-    #[cfg(not(target_arch = "wasm32"))]
-    Inventory,
 }
 
 /// On a narrow screen (a phone) the Deck builder shows one of its three
@@ -221,8 +225,6 @@ struct App {
     tab: Tab,
     /// Which Deck builder panel a phone is showing.
     pane: Pane,
-    #[cfg(not(target_arch = "wasm32"))]
-    inventory: inventory_ui::InventoryTab,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 
@@ -342,8 +344,6 @@ impl App {
         let mut app = Self {
             tab: Tab::Builder,
             pane: Pane::Commanders,
-            #[cfg(not(target_arch = "wasm32"))]
-            inventory: inventory_ui::InventoryTab::new(),
             tx,
             rx,
             search_text: String::new(),
@@ -2467,11 +2467,6 @@ impl eframe::App for App {
         self.shared_strip(ctx);
         self.import_window(ctx);
         self.account_windows(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.tab == Tab::Inventory {
-            self.inventory.show(ctx);
-            return;
-        }
         if self.tab == Tab::DeckView {
             self.view_cards_by_type(ctx);
             egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
@@ -2528,15 +2523,6 @@ impl App {
         if self.tab == Tab::DeckView && self.deck.is_some() {
             ui.toggle_value(&mut self.view_cards, tab("+ Cards by type"))
                 .on_hover_text("Every suggested card by type, with synergy and price, beside the deck");
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.separator();
-            ui.selectable_value(&mut self.tab, Tab::Inventory, tab("My inventory"));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.tab == Tab::Inventory {
-            return;
         }
         // The Deck builder's step bar has these (Fix your mana base, Build
         // your deck, and step 5's Share): only Deck view needs them here.
@@ -2794,8 +2780,6 @@ impl App {
         let place = match self.tab {
             Tab::Builder => "Deck builder",
             Tab::DeckView => "Deck view",
-            #[cfg(not(target_arch = "wasm32"))]
-            Tab::Inventory => "My inventory",
         };
         match (&self.commander, &self.deck) {
             (Some(c), Some(d)) => format!("{place}, deck for {} ({} cards)", c.name, d.count()),
@@ -3333,11 +3317,37 @@ fn main() {
     });
 }
 
+/// The desktop app is the Mana Pool inventory tool and nothing else (James,
+/// 2026-12-02): deck building is the website's job. The builder's code is
+/// still compiled here, since it's the same crate, but never shown; the
+/// inventory module and what it uses are desktop-only.
+#[cfg(not(target_arch = "wasm32"))]
+struct InventoryApp {
+    inventory: inventory_ui::InventoryTab,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl eframe::App for InventoryApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(LOGO_HEIGHT);
+                ui.label(RichText::new("MTG Jim · Mana Pool inventory").size(18.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    logo(ui, LOGO_HEIGHT);
+                    theme::menu(ui);
+                });
+            });
+        });
+        self.inventory.show(ctx);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("EDH Builder")
+            .with_title("Mana Pool inventory")
             .with_inner_size([1200.0, 800.0])
             // The MTG Jim logo in the title bar and taskbar.
             .with_icon(
@@ -3351,7 +3361,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(App::new(&cc.egui_ctx)))
+            theme::apply(&cc.egui_ctx, theme::saved());
+            Ok(Box::new(InventoryApp { inventory: inventory_ui::InventoryTab::new() }))
         }),
     )
 }

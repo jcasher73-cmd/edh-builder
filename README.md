@@ -4,10 +4,12 @@ A deck-building tool for Magic: The Gathering Commander, in Rust + egui, for
 the browser: **https://mtgjim.com/edh/**, made for a Discord server and
 friends, with accounts, share links and phone support.
 
-**Only the web app is developed now** (decided 2026-11-29). The code still
-builds as a desktop app, which `cargo test` needs, but desktop-only features
-(My inventory, the store price lists) are no longer worked on, and new
-features are built and checked in the browser only.
+**The website is the deck builder; the desktop app is only the Mana Pool
+inventory tool** (decided 2026-12-02; before that, from 2026-11-29, the
+desktop app had both but only the web was worked on). Both build from this
+one crate: on the desktop the builder is compiled (and tested by
+`cargo test`) but never shown, so the desktop window opens straight onto your
+inventory.
 
 ## Run it
 
@@ -36,9 +38,10 @@ What differs between the two (everything else is shared):
 - *Saving*: `storage.rs` keeps decks and settings as files under
   `%APPDATA%\EDH Builder\` on the desktop, and in the browser's local storage
   on the web.
-- *Desktop only*: the **My inventory** tab (it uses your Mana Pool seller
-  login, which must never be in a web page) and downloading the 68 MB store
-  price lists (the web version will get boiled-down copies from its server).
+- *What each shows*: the website is the deck builder; the desktop app is
+  **My inventory** and nothing else (it uses your Mana Pool seller login,
+  which must never be in a web page). `InventoryApp` at the bottom of
+  `main.rs` is the whole desktop window.
 
 ### Giving someone a copy of the desktop app
 
@@ -53,14 +56,14 @@ Written 2026-12-01 for handing it to a friend who sells on Mana Pool.
 3. The one thing it needs from outside is `VCRUNTIME140.dll` (Microsoft's
    C runtime), which nearly every Windows 10/11 PC already has. If it says
    that DLL is missing: install the "Visual C++ Redistributable (x64)".
-4. Their decks and settings go to their own `%APPDATA%\EDH Builder\`;
-   nothing of yours goes with the file.
+4. Its settings go to their own `%APPDATA%\EDH Builder\`; nothing of yours
+   goes with the file.
 
-**Connecting their Mana Pool store** (the My inventory tab):
+**Connecting their Mana Pool store**:
 
 1. On manapool.com: **Seller → Integrations → Mana Pool API** → create an
    access token (`mpat_…`).
-2. Either type their Mana Pool email and the token into the My inventory tab
+2. Either type their Mana Pool email and the token into the app
    (kept in memory only, so again each time the app opens), or set them once
    in PowerShell and the tab connects by itself (close and reopen the app
    first; `setx` reaches only programs started afterwards):
@@ -72,11 +75,11 @@ Written 2026-12-01 for handing it to a friend who sells on Mana Pool.
    and if it leaks, delete it in Mana Pool and make a new one.
 
 **Pull lists from the stock bot** can mix shops (every connected shop's
-listings are in `/deck`). The same CSV works in both copies: **Remove a pull
-list…** takes off the rows that match the store it's logged into and lists
-the others as "Not in your inventory", leaving them alone.
+listings are in `/deck`). The same CSV works in both copies: **Add or remove
+cards… → Remove** takes off the rows that match the store it's logged into
+and lists the others as "Not in your inventory", leaving them alone.
 
-An EDH Builder account is optional; My inventory doesn't use it.
+The desktop app doesn't use EDH Builder accounts.
 
 ## Accounts and saved decks
 
@@ -162,7 +165,7 @@ isn't needed, it's in the home folder).
 
 The **menu bar** across the top holds the major options: *Deck builder*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
-Deck view in that layout); *My inventory* (desktop); the deck's tools
+Deck view in that layout); the deck's tools
 *Mana base…*, *Building the Deck…* and *Share…* (greyed out until a
 commander is picked; they work from the builder and the deck view); and
 *📥 Import* and *🎨 Colours* at the right, then the MTG Jim logo
@@ -298,8 +301,9 @@ bar's tools still work at any time.
    Mana Pool and Card Kingdom each publish one list of every card's price
    (about 68 MB, roughly 20 s to download). It's fetched the first time that
    store is picked and kept for a day in `%APPDATA%\EDH Builder\prices\`.
-   Desktop only for now: the web version greys these two out (too big for a
-   browser, and Mana Pool's doesn't allow it). If a store's list can't be
+   The web version greys these two out (too big for a browser, and Mana
+   Pool's doesn't allow it); the code to use them dates from when the
+   desktop app had the builder, and is not reachable now. If a store's list can't be
    loaded, Budget judges cards by TCGplayer's prices instead and says so.
    Star City Games publishes no price list and bars automated searches, so
    instead each card's Version window has a **Look up on Star City Games**
@@ -433,7 +437,7 @@ bar's tools still work at any time.
    version or remove it. The view, grouping and sort are remembered between
    runs, in `%APPDATA%\EDH Builder\deck-view.json`.
 
-5. **My inventory** (tab at the top). Your Mana Pool store: search by name or set
+5. **My inventory** (the desktop app). Your Mana Pool store: search by name or set
    code (as you type a name, a dropdown suggests matching card names from your
    store: ↑/↓ and Enter or Tab to pick, Esc to close, or click one), filter
    singles/sealed, sort by price, quantity or value. Type a new
@@ -442,13 +446,35 @@ bar's tools still work at any time.
    old -> new and flags price cuts of 50%+ and listings going to zero. Only the
    fields you changed are sent.
 
-   **Remove a pull list or deck…** takes cards off in one go: a pull list
-   CSV from the Discord stock bot (exact listings), an Archidekt or Moxfield
-   deck link, an EDH Builder link (`#pub=` or `#deck=`), or a pasted deck
-   list. A deck's cards come from your copies of its exact printing and
-   finish first, then the cheapest other copy; basic lands and one-of-a-kind
-   listings are left alone. It reloads the inventory, then opens the same
-   Review. Details in `src/deck_link.rs`.
+   **Add or remove cards…** is the bulk tool. Choose a spreadsheet (.xlsx,
+   .xls, .ods or .csv; Excel's first sheet), drop one on the window, or paste
+   one, then press **Add to my stock** or **Remove from my stock**.
+
+   - *The sheet*: a header row (a title row or two above it is fine), with a
+     **Quantity** column (or Qty / Count) and either a **Scryfall ID** column
+     or **Set Code** + **Collector Number** columns (or Set / Edition and
+     Number / Card Number). **Finish** (or Foil / Printing), **Condition**
+     and **Language** are read if there, as names or codes ("Foil", "Yes",
+     "Lightly Played", "lightly_played", "LP", "Japanese", "ja"), and default
+     to non-foil, NM, English. The stock bot's pull list, Manabox's export
+     and TCGplayer-style "Near Mint Foil" conditions all read. A row Mana Pool
+     couldn't take (an unknown condition, say) stops the read and names the
+     row. Details in `src/sheet.rs`.
+   - *Add*: a card you have a listing for (same printing, finish, condition
+     and language, even at quantity 0) goes onto it at its price. Anything
+     else becomes a **new listing at Mana Pool's market price** (etched cards,
+     which have no market price there, use the lowest near-mint etched
+     listing). Cards with no market price, or a set + number Scryfall doesn't
+     know, are listed and left out. Review shows the new listings with their
+     prices and total before anything is sent.
+   - *Remove*: takes off exactly the listings on the sheet. A row asking for
+     more than you have is left alone and listed. Remove also takes a pasted
+     Archidekt or Moxfield deck link, an EDH Builder link (`#pub=` or
+     `#deck=`), or a deck list: a deck's cards come from your copies of its
+     exact printing and finish first, then the cheapest other copy; basic
+     lands and one-of-a-kind listings are left alone (`src/deck_link.rs`).
+
+   Either way the inventory is reloaded first, then the same Review opens.
 
    Log in with `MANAPOOL_EMAIL` and `MANAPOOL_ACCESS_TOKEN` environment
    variables, or type them into the tab (kept in memory only). Create the token
@@ -461,7 +487,10 @@ Hover any card name to see the card.
 - **Scryfall** (api.scryfall.com): card data and images. Requests are spaced 100 ms
   apart, per Scryfall's guidelines.
 - **Mana Pool** (manapool.com/api/v1): your seller inventory. Written against
-  API spec v0.65.0 (2026-11-23), which says it may change without notice.
+  API spec v0.65.0 (2026-11-23), which says it may change without notice; new
+  listings (`POST /seller/inventory/scryfall_id`) and market prices
+  (`GET /products/singles`) added 2026-12-02 from the spec at
+  `manapool.com/api/docs/v1/openapi.json`.
 - **EDHREC** (json.edhrec.com): synergy data, and each card's salt score (from
   the card's own page, one request per card added). Not an official API; if
   suggestions or salt break, run `cargo test -- --ignored` to check whether its

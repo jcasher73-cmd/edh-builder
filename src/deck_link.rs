@@ -1,8 +1,9 @@
-//! What "Remove a pull list or deck…" in My inventory accepts, and how a
-//! deck's cards are picked from your listings.
+//! What "Add or remove cards… → Remove" accepts when pasted (a chosen or
+//! dropped file is always a spreadsheet, `sheet`), and how a deck's cards
+//! are picked from your listings.
 //!
 //! Accepted (all read-only until you press Apply in Review):
-//! - a pull list CSV from the Discord stock bot: exact listings (`pull_list`);
+//! - a pull list CSV from the Discord stock bot: exact listings (`sheet`);
 //! - an Archidekt link (`archidekt.com/decks/<id>`), read from
 //!   `archidekt.com/api/decks/<id>/`; cards in categories the deck leaves out
 //!   (Maybeboard, Sideboard...) are left out here too;
@@ -26,14 +27,14 @@
 
 use crate::importer::{self, Ident, Wanted, WantedCard};
 use crate::manapool::InventoryItem;
-use crate::pull_list::{self, Outcome};
+use crate::sheet::{self, Outcome};
 use crate::{account, net};
 use serde_json::Value;
 use std::collections::HashSet;
 
 /// What was pasted.
 pub enum Source {
-    PullList(Vec<pull_list::Row>),
+    PullList(Vec<sheet::Row>),
     Deck(Link),
 }
 
@@ -77,7 +78,7 @@ pub fn read(text: &str) -> Result<Source, String> {
     }
     let first = t.lines().next().unwrap_or("");
     if first.contains("Set Code") && first.contains("Collector Number") {
-        return pull_list::parse(t).map(Source::PullList);
+        return sheet::parse(t).map(Source::PullList);
     }
     let id_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     if let Some(id) = after(t, "archidekt.com/decks/", |c| c.is_ascii_digit()) {
@@ -225,7 +226,7 @@ pub fn match_deck(d: &DeckWants, items: &[InventoryItem]) -> Outcome {
             basics += w.copies;
             continue;
         }
-        let code = pull_list::finish_code(w.finish);
+        let code = sheet::finish_code(w.finish);
         let name = front(&w.name);
         let usable = |i: usize| left[i] > 0 && items[i].product.unique.is_none();
         let single = |i: usize| items[i].product.single.as_ref();
