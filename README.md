@@ -40,6 +40,44 @@ What differs between the two (everything else is shared):
   login, which must never be in a web page) and downloading the 68 MB store
   price lists (the web version will get boiled-down copies from its server).
 
+### Giving someone a copy of the desktop app
+
+Written 2026-12-01 for handing it to a friend who sells on Mana Pool.
+
+1. `cargo build --release` here, then send them
+   `target\release\edh-builder.exe`, zipped (it's about 10 MB, right at
+   Discord's free upload limit). It's the whole app: the icon and logo are
+   built in, there's no installer, and they don't need Rust.
+2. They put it anywhere and double-click it. The file isn't signed, so the
+   first run shows "Windows protected your PC": **More info → Run anyway**.
+3. The one thing it needs from outside is `VCRUNTIME140.dll` (Microsoft's
+   C runtime), which nearly every Windows 10/11 PC already has. If it says
+   that DLL is missing: install the "Visual C++ Redistributable (x64)".
+4. Their decks and settings go to their own `%APPDATA%\EDH Builder\`;
+   nothing of yours goes with the file.
+
+**Connecting their Mana Pool store** (the My inventory tab):
+
+1. On manapool.com: **Seller → Integrations → Mana Pool API** → create an
+   access token (`mpat_…`).
+2. Either type their Mana Pool email and the token into the My inventory tab
+   (kept in memory only, so again each time the app opens), or set them once
+   in PowerShell and the tab connects by itself (close and reopen the app
+   first; `setx` reaches only programs started afterwards):
+
+       setx MANAPOOL_EMAIL "their@email.com"
+       setx MANAPOOL_ACCESS_TOKEN "mpat_..."
+
+3. The token can change their live prices and quantities: keep it private,
+   and if it leaks, delete it in Mana Pool and make a new one.
+
+**Pull lists from the stock bot** can mix shops (every connected shop's
+listings are in `/deck`). The same CSV works in both copies: **Remove a pull
+list…** takes off the rows that match the store it's logged into and lists
+the others as "Not in your inventory", leaving them alone.
+
+An EDH Builder account is optional; My inventory doesn't use it.
+
 ## Accounts and saved decks
 
 The **Sign in** button (top right) offers Discord, Google, or an email and
@@ -403,6 +441,14 @@ bar's tools still work at any time.
    Nothing is sent until you press **Review & apply**, which lists every change
    old -> new and flags price cuts of 50%+ and listings going to zero. Only the
    fields you changed are sent.
+
+   **Remove a pull list or deck…** takes cards off in one go: a pull list
+   CSV from the Discord stock bot (exact listings), an Archidekt or Moxfield
+   deck link, an EDH Builder link (`#pub=` or `#deck=`), or a pasted deck
+   list. A deck's cards come from your copies of its exact printing and
+   finish first, then the cheapest other copy; basic lands and one-of-a-kind
+   listings are left alone. It reloads the inventory, then opens the same
+   Review. Details in `src/deck_link.rs`.
 
    Log in with `MANAPOOL_EMAIL` and `MANAPOOL_ACCESS_TOKEN` environment
    variables, or type them into the tab (kept in memory only). Create the token

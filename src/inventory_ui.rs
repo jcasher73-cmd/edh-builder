@@ -6,12 +6,15 @@
 //! not adjusted, and only fields you actually changed are sent: a price-only
 //! edit leaves the live quantity alone even if a card sold in the meantime.
 //!
-//! "Remove a pull list…" takes a pull list CSV from the Discord stock bot,
-//! reloads the live inventory (so the old quantities are current, not
-//! however old the table is), and turns each matched row into an ordinary
-//! quantity edit, live − pulled, opening the same Review. Rows it can't
-//! place, or that want more than you have, are listed and left alone.
+//! "Remove a pull list or deck…" takes a pull list CSV from the Discord
+//! stock bot, an Archidekt / Moxfield / EDH Builder deck link, or a pasted
+//! deck list (what each accepts, and how a deck's copies are picked, is in
+//! `deck_link`). It reloads the live inventory (so the old quantities are
+//! current, not however old the table is) and turns what it matched into
+//! ordinary quantity edits, live − taken, opening the same Review. What it
+//! couldn't place is listed and left alone.
 
+use crate::deck_link::{self, DeckWants, Source};
 use crate::manapool::{self, Change, Creds, InventoryItem, UpdateResult};
 use crate::pull_list;
 use crate::scryfall;
@@ -27,6 +30,14 @@ enum Msg {
     Progress { done: usize, total: usize },
     Loaded(Result<Vec<InventoryItem>, String>),
     Applied { sent: Vec<Change>, result: Result<UpdateResult, String> },
+    /// A deck link or list, fetched and looked up.
+    DeckRead(Result<DeckWants, String>),
+}
+
+/// What to take off, waiting for the fresh inventory.
+enum Import {
+    PullList(Vec<pull_list::Row>),
+    Deck(DeckWants),
 }
 
 enum Load {
@@ -109,8 +120,10 @@ pub struct InventoryTab {
     import_open: bool,
     import_text: String,
     import_error: Option<String>,
-    /// A read pull list, waiting for the fresh inventory to match against.
-    import_rows: Option<Vec<pull_list::Row>>,
+    /// A deck link being fetched.
+    import_fetching: bool,
+    /// A read pull list or deck, waiting for the fresh inventory to match against.
+    import_rows: Option<Import>,
     /// (has_problems, text): what the pull list came to, until applied.
     import_note: Option<(bool, String)>,
 }
@@ -148,6 +161,7 @@ impl InventoryTab {
             import_open: false,
             import_text: String::new(),
             import_error: None,
+            import_fetching: false,
             import_rows: None,
             import_note: None,
         }
@@ -180,15 +194,15 @@ impl InventoryTab {
         });
     }
 
-    fn drain_messages(&mut self) {
+    fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Progress { done, total } => self.load = Load::Loading { done, total },
                 Msg::Loaded(Ok(items)) => {
                     self.set_items(items);
                     self.load = Load::Loaded(Instant::now());
-                    if let Some(rows) = self.import_rows.take() {
-                        self.apply_import(&rows);
+                    if let Some(import) = self.import_rows.take() {
+                        self.apply_import(import);
                     }
                 }
                 Msg::Loaded(Err(e)) => {
@@ -196,6 +210,13 @@ impl InventoryTab {
                         self.import_note = Some((true, "The pull list wasn't used: the inventory didn't load.".into()));
                     }
                     self.load = Load::Failed(e)
+                }
+                Msg::DeckRead(result) => {
+                    self.import_fetching = false;
+                    match result {
+                        Ok(deck) => self.import_ready(Import::Deck(deck), ctx),
+                        Err(e) => self.import_error = Some(e),
+                    }
                 }
                 Msg::Applied { sent, result } => {
                     self.applying = false;
@@ -254,8 +275,14 @@ impl InventoryTab {
 
     /// The pull list against the inventory just loaded: an edit per matched
     /// listing, a note of everything else, then straight to Review.
-    fn apply_import(&mut self, rows: &[pull_list::Row]) {
-        let out = pull_list::match_rows(rows, &self.items);
+    fn apply_import(&mut self, import: Import) {
+        let (source, out) = match &import {
+            Import::PullList(rows) => (
+                format!("Pull list ({} row{})", rows.len(), if rows.len() == 1 { "" } else { "s" }),
+                pull_list::match_rows(rows, &self.items),
+            ),
+            Import::Deck(d) => (d.label.clone(), deck_link::match_deck(d, &self.items)),
+        };
         let cards: i64 = out.take.iter().map(|(_, n)| n).sum();
         for &(i, take) in &out.take {
             let it = &self.items[i];
@@ -263,33 +290,26 @@ impl InventoryTab {
         }
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         let mut text = format!(
-            "Pull list: {} row{}; {cards} card{} from {} listing{} to take off.",
-            rows.len(),
-            plural(rows.len()),
+            "{source}: {cards} card{} from {} listing{} to take off.",
             plural(cards as usize),
             out.take.len(),
             plural(out.take.len())
         );
-        if !out.short.is_empty() {
-            text.push_str(&format!("\nLeft alone, the list wants more than you have ({}):", out.short.len()));
-            for &(i, want) in &out.short {
-                let it = &self.items[i];
-                text.push_str(&format!("\n  • {} — {} {}: wants {want}, you have {}", it.name(), it.set(), it.details(), it.quantity));
+        for (title, lines) in [
+            ("Taken from another printing or finish, the cheapest you had", &out.swapped),
+            ("You have fewer than it wants", &out.short),
+            ("Not in your inventory", &out.not_found),
+            ("Matches more than one listing, left alone", &out.ambiguous),
+            ("Skipped", &out.skipped),
+        ] {
+            if !lines.is_empty() {
+                text.push_str(&format!("\n{title} ({}):", lines.len()));
+                for l in lines {
+                    text.push_str(&format!("\n  • {l}"));
+                }
             }
         }
-        if !out.not_found.is_empty() {
-            text.push_str(&format!("\nNot in your inventory ({}):", out.not_found.len()));
-            for r in &out.not_found {
-                text.push_str(&format!("\n  • {} × {}", r.quantity, r.describe()));
-            }
-        }
-        if !out.ambiguous.is_empty() {
-            text.push_str(&format!("\nMatches more than one listing, left alone ({}):", out.ambiguous.len()));
-            for r in &out.ambiguous {
-                text.push_str(&format!("\n  • {} × {}", r.quantity, r.describe()));
-            }
-        }
-        let problems = !(out.short.is_empty() && out.not_found.is_empty() && out.ambiguous.is_empty());
+        let problems = !(out.short.is_empty() && out.not_found.is_empty() && out.ambiguous.is_empty() && out.swapped.is_empty());
         self.import_note = Some((problems, text));
         self.status = None;
         self.view_stale = true;
@@ -315,23 +335,27 @@ impl InventoryTab {
         }
         let mut open = true;
         let mut check = false;
-        egui::Window::new("Remove a pull list from your inventory")
+        egui::Window::new("Remove a pull list or deck from your inventory")
             .collapsible(false)
             .default_width(640.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    "Drop the pull list .csv from the Discord stock bot on this window, or paste its text. \
-                     Your inventory is reloaded first, then every change is shown for review: nothing \
-                     reaches Mana Pool until you press Apply.",
+                    "Paste one of these, or drop a .csv on this window:\n\
+                     • a pull list from the Discord stock bot (takes off exactly the listings on it)\n\
+                     • an Archidekt or Moxfield deck link, or an EDH Builder link (mtgjim.com/edh)\n\
+                     • a deck list (Moxfield, Archidekt, \"1 Sol Ring\"…)\n\
+                     For a deck, each card comes from your copies of its exact printing first, then the \
+                     cheapest other copy. Your inventory is reloaded, then every change is shown for \
+                     review: nothing reaches Mana Pool until you press Apply.",
                 );
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.import_text)
                             .font(egui::TextStyle::Monospace)
-                            .hint_text("Quantity,Card Name,Set Name,…,Scryfall ID")
+                            .hint_text("https://archidekt.com/decks/…  or a pull list CSV  or a deck list")
                             .desired_rows(10)
                             .desired_width(f32::INFINITY),
                     );
@@ -340,6 +364,11 @@ impl InventoryTab {
                     ui.colored_label(crate::theme::error(), e);
                 }
                 ui.horizontal(|ui| {
+                    if self.import_fetching {
+                        ui.spinner();
+                        ui.label("Reading the deck and looking its cards up…");
+                        return;
+                    }
                     let ready = !self.import_text.trim().is_empty();
                     if ui.add_enabled(ready, egui::Button::new(RichText::new("Check against my live inventory").strong())).clicked() {
                         check = true;
@@ -351,20 +380,33 @@ impl InventoryTab {
                 });
             });
         if check {
-            match pull_list::parse(&self.import_text) {
-                Ok(rows) => {
-                    self.import_rows = Some(rows);
-                    self.import_error = None;
-                    self.import_open = false;
-                    self.import_text.clear();
-                    self.start_load(ctx);
+            self.import_error = None;
+            match deck_link::read(&self.import_text) {
+                Ok(Source::PullList(rows)) => self.import_ready(Import::PullList(rows), ctx),
+                Ok(Source::Deck(link)) => {
+                    self.import_fetching = true;
+                    let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                    crate::net::spawn(async move {
+                        let result = deck_link::fetch(link).await;
+                        let _ = tx.send(Msg::DeckRead(result));
+                        ctx.request_repaint();
+                    });
                 }
                 Err(e) => self.import_error = Some(e),
             }
         }
-        if !open {
+        if !open && !self.import_fetching {
             self.import_open = false;
         }
+    }
+
+    /// Read: close the window and reload the inventory to match against.
+    fn import_ready(&mut self, import: Import, ctx: &egui::Context) {
+        self.import_rows = Some(import);
+        self.import_error = None;
+        self.import_open = false;
+        self.import_text.clear();
+        self.start_load(ctx);
     }
 
     fn rebuild_view(&mut self) {
@@ -427,7 +469,7 @@ impl InventoryTab {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
-        self.drain_messages();
+        self.drain_messages(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.creds.is_none() {
                 self.login(ui);
@@ -536,8 +578,11 @@ impl InventoryTab {
                 }
                 let loaded = matches!(self.load, Load::Loaded(_));
                 let import = ui
-                    .add_enabled(!busy && loaded && self.edits.is_empty(), egui::Button::new("Remove a pull list…"))
-                    .on_hover_text("Take the cards on a stock-bot pull list (.csv) off your quantities, after a review")
+                    .add_enabled(!busy && loaded && self.edits.is_empty(), egui::Button::new("Remove a pull list or deck…"))
+                    .on_hover_text(
+                        "Take a stock-bot pull list, an Archidekt / Moxfield / EDH Builder deck, or a deck list \
+                         off your quantities, after a review",
+                    )
                     .on_disabled_hover_text("Apply or discard your edits first");
                 if import.clicked() {
                     self.import_open = true;

@@ -10,6 +10,8 @@ mod budget;
 mod bytype;
 mod deck;
 mod deckimage;
+#[cfg(not(target_arch = "wasm32"))]
+mod deck_link;
 mod deckview;
 mod edhrec;
 mod guide;

@@ -33,20 +33,26 @@ impl Row {
     }
 }
 
-/// What the list comes to against the live inventory.
+/// What a pull list or a deck (`deck_link`) comes to against the live
+/// inventory. Everything but `take` is a line for the report.
 #[derive(Debug, Default)]
 pub struct Outcome {
     /// (index into the items, copies to take off), one per listing; rows for
     /// the same listing are added together.
     pub take: Vec<(usize, i64)>,
-    /// Rows that match no listing you have.
-    pub not_found: Vec<Row>,
-    /// Listings the list wants more of than you have: (index, wanted).
-    /// Left alone rather than guessed at.
-    pub short: Vec<(usize, i64)>,
-    /// Rows that match more than one listing (shouldn't happen: kept so it
-    /// can't happen silently).
-    pub ambiguous: Vec<Row>,
+    /// Nothing of yours to take.
+    pub not_found: Vec<String>,
+    /// Wants more than you have. A pull list's row is then left alone (it
+    /// named a listing, so the list and the store disagree); a deck takes
+    /// what there is.
+    pub short: Vec<String>,
+    /// A pull list row matching more than one listing (shouldn't happen:
+    /// kept so it can't happen silently). Left alone.
+    pub ambiguous: Vec<String>,
+    /// A deck's card taken from another printing or finish than its own.
+    pub swapped: Vec<String>,
+    /// Left alone on purpose (basic lands).
+    pub skipped: Vec<String>,
 }
 
 /// Reads the CSV text. Errors name what's missing, so a wrong file says so.
@@ -110,20 +116,27 @@ pub fn match_rows(rows: &[Row], items: &[InventoryItem]) -> Outcome {
             .map(|(i, _)| i)
             .collect();
         match hits[..] {
-            [] => out.not_found.push(row.clone()),
+            [] => out.not_found.push(format!("{} × {}", row.quantity, row.describe())),
             [i] => {
                 if !wanted.contains_key(&i) {
                     order.push(i);
                 }
                 *wanted.entry(i).or_default() += row.quantity;
             }
-            _ => out.ambiguous.push(row.clone()),
+            _ => out.ambiguous.push(format!("{} × {}", row.quantity, row.describe())),
         }
     }
     for i in order {
         let want = wanted[&i];
-        if want > items[i].quantity {
-            out.short.push((i, want));
+        let it = &items[i];
+        if want > it.quantity {
+            out.short.push(format!(
+                "{} — {} {}: the list wants {want}, you have {}; left alone",
+                it.name(),
+                it.set(),
+                it.details(),
+                it.quantity
+            ));
         } else {
             out.take.push((i, want));
         }
@@ -168,9 +181,9 @@ fn records(text: &str) -> Vec<Vec<String>> {
     out
 }
 
-/// The bot writes names ("Etched Foil"); Mana Pool uses codes. A code
-/// passes through, so a hand-edited "FO" works too.
-fn finish_code(s: &str) -> String {
+/// The bot writes names ("Etched Foil"), Scryfall "nonfoil"/"etched"; Mana
+/// Pool uses codes. A code passes through, so a hand-edited "FO" works too.
+pub(crate) fn finish_code(s: &str) -> String {
     match s.to_lowercase().as_str() {
         "" | "non foil" | "nonfoil" | "non-foil" | "normal" => "NF".into(),
         "foil" => "FO".into(),
@@ -285,9 +298,10 @@ mod tests {
         let out = match_rows(&parse(&text).unwrap(), &items);
         // Two rows for one listing add up; the foil asks for 2 of 1.
         assert_eq!(out.take, vec![(0, 3), (3, 1)]);
-        assert_eq!(out.short, vec![(1, 2)]);
+        assert_eq!(out.short.len(), 1);
+        assert!(out.short[0].contains("wants 2, you have 1"), "{:?}", out.short);
         assert_eq!(out.not_found.len(), 1);
-        assert_eq!(out.not_found[0].name, "Demonic Tutor");
+        assert!(out.not_found[0].starts_with("1 × Demonic Tutor"), "{:?}", out.not_found);
         assert!(out.ambiguous.is_empty());
     }
 
@@ -311,7 +325,7 @@ mod tests {
             out.ambiguous.len()
         );
         for r in &out.not_found {
-            println!("not found: {}", r.describe());
+            println!("not found: {r}");
         }
         assert!(out.ambiguous.is_empty());
     }
