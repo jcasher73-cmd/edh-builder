@@ -21,6 +21,8 @@ mod manabase;
 mod manapool;
 mod net;
 mod prices;
+#[cfg(not(target_arch = "wasm32"))]
+mod pull_list;
 mod scryfall;
 mod share;
 mod storage;

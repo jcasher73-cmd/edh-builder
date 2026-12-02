@@ -5,8 +5,15 @@
 //! and press Apply. Only then does anything reach Mana Pool. Quantities are SET,
 //! not adjusted, and only fields you actually changed are sent: a price-only
 //! edit leaves the live quantity alone even if a card sold in the meantime.
+//!
+//! "Remove a pull list…" takes a pull list CSV from the Discord stock bot,
+//! reloads the live inventory (so the old quantities are current, not
+//! however old the table is), and turns each matched row into an ordinary
+//! quantity edit, live − pulled, opening the same Review. Rows it can't
+//! place, or that want more than you have, are listed and left alone.
 
 use crate::manapool::{self, Change, Creds, InventoryItem, UpdateResult};
+use crate::pull_list;
 use crate::scryfall;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -96,6 +103,16 @@ pub struct InventoryTab {
     applying: bool,
     /// (is_error, text) from the last apply.
     status: Option<(bool, String)>,
+
+    /// The "Remove a pull list" window: open, the CSV text, and why it
+    /// didn't read.
+    import_open: bool,
+    import_text: String,
+    import_error: Option<String>,
+    /// A read pull list, waiting for the fresh inventory to match against.
+    import_rows: Option<Vec<pull_list::Row>>,
+    /// (has_problems, text): what the pull list came to, until applied.
+    import_note: Option<(bool, String)>,
 }
 
 impl InventoryTab {
@@ -128,6 +145,11 @@ impl InventoryTab {
             reviewing: false,
             applying: false,
             status: None,
+            import_open: false,
+            import_text: String::new(),
+            import_error: None,
+            import_rows: None,
+            import_note: None,
         }
     }
 
@@ -165,8 +187,16 @@ impl InventoryTab {
                 Msg::Loaded(Ok(items)) => {
                     self.set_items(items);
                     self.load = Load::Loaded(Instant::now());
+                    if let Some(rows) = self.import_rows.take() {
+                        self.apply_import(&rows);
+                    }
                 }
-                Msg::Loaded(Err(e)) => self.load = Load::Failed(e),
+                Msg::Loaded(Err(e)) => {
+                    if self.import_rows.take().is_some() {
+                        self.import_note = Some((true, "The pull list wasn't used: the inventory didn't load.".into()));
+                    }
+                    self.load = Load::Failed(e)
+                }
                 Msg::Applied { sent, result } => {
                     self.applying = false;
                     self.reviewing = false;
@@ -218,7 +248,123 @@ impl InventoryTab {
             }
         }
         self.status = Some((!skipped.is_empty(), text));
+        self.import_note = None;
         self.view_stale = true;
+    }
+
+    /// The pull list against the inventory just loaded: an edit per matched
+    /// listing, a note of everything else, then straight to Review.
+    fn apply_import(&mut self, rows: &[pull_list::Row]) {
+        let out = pull_list::match_rows(rows, &self.items);
+        let cards: i64 = out.take.iter().map(|(_, n)| n).sum();
+        for &(i, take) in &out.take {
+            let it = &self.items[i];
+            self.edits.insert(it.key(), Edit { price: plain_price(it.price_cents), qty: (it.quantity - take).to_string() });
+        }
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let mut text = format!(
+            "Pull list: {} row{}; {cards} card{} from {} listing{} to take off.",
+            rows.len(),
+            plural(rows.len()),
+            plural(cards as usize),
+            out.take.len(),
+            plural(out.take.len())
+        );
+        if !out.short.is_empty() {
+            text.push_str(&format!("\nLeft alone, the list wants more than you have ({}):", out.short.len()));
+            for &(i, want) in &out.short {
+                let it = &self.items[i];
+                text.push_str(&format!("\n  • {} — {} {}: wants {want}, you have {}", it.name(), it.set(), it.details(), it.quantity));
+            }
+        }
+        if !out.not_found.is_empty() {
+            text.push_str(&format!("\nNot in your inventory ({}):", out.not_found.len()));
+            for r in &out.not_found {
+                text.push_str(&format!("\n  • {} × {}", r.quantity, r.describe()));
+            }
+        }
+        if !out.ambiguous.is_empty() {
+            text.push_str(&format!("\nMatches more than one listing, left alone ({}):", out.ambiguous.len()));
+            for r in &out.ambiguous {
+                text.push_str(&format!("\n  • {} × {}", r.quantity, r.describe()));
+            }
+        }
+        let problems = !(out.short.is_empty() && out.not_found.is_empty() && out.ambiguous.is_empty());
+        self.import_note = Some((problems, text));
+        self.status = None;
+        self.view_stale = true;
+        self.reviewing = !out.take.is_empty();
+    }
+
+    /// Paste the CSV, or drop the file on the window.
+    fn import_window(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(f) = dropped.first() {
+            let text = match (&f.path, &f.bytes) {
+                (Some(p), _) => std::fs::read_to_string(p).map_err(|e| format!("Couldn't read {}: {e}", p.display())),
+                (None, Some(b)) => Ok(String::from_utf8_lossy(b).into_owned()),
+                _ => Err("Couldn't read the dropped file.".to_string()),
+            };
+            match text {
+                Ok(t) => {
+                    self.import_text = t;
+                    self.import_error = None;
+                }
+                Err(e) => self.import_error = Some(e),
+            }
+        }
+        let mut open = true;
+        let mut check = false;
+        egui::Window::new("Remove a pull list from your inventory")
+            .collapsible(false)
+            .default_width(640.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Drop the pull list .csv from the Discord stock bot on this window, or paste its text. \
+                     Your inventory is reloaded first, then every change is shown for review: nothing \
+                     reaches Mana Pool until you press Apply.",
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.import_text)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("Quantity,Card Name,Set Name,…,Scryfall ID")
+                            .desired_rows(10)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                if let Some(e) = &self.import_error {
+                    ui.colored_label(crate::theme::error(), e);
+                }
+                ui.horizontal(|ui| {
+                    let ready = !self.import_text.trim().is_empty();
+                    if ui.add_enabled(ready, egui::Button::new(RichText::new("Check against my live inventory").strong())).clicked() {
+                        check = true;
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.import_text.clear();
+                        self.import_error = None;
+                    }
+                });
+            });
+        if check {
+            match pull_list::parse(&self.import_text) {
+                Ok(rows) => {
+                    self.import_rows = Some(rows);
+                    self.import_error = None;
+                    self.import_open = false;
+                    self.import_text.clear();
+                    self.start_load(ctx);
+                }
+                Err(e) => self.import_error = Some(e),
+            }
+        }
+        if !open {
+            self.import_open = false;
+        }
     }
 
     fn rebuild_view(&mut self) {
@@ -321,6 +467,9 @@ impl InventoryTab {
         if self.reviewing {
             self.review_window(ctx);
         }
+        if self.import_open {
+            self.import_window(ctx);
+        }
     }
 
     fn forget_login(&mut self) {
@@ -384,6 +533,14 @@ impl InventoryTab {
                     .on_disabled_hover_text("Apply or discard your edits first");
                 if refresh.clicked() {
                     self.start_load(ui.ctx());
+                }
+                let loaded = matches!(self.load, Load::Loaded(_));
+                let import = ui
+                    .add_enabled(!busy && loaded && self.edits.is_empty(), egui::Button::new("Remove a pull list…"))
+                    .on_hover_text("Take the cards on a stock-bot pull list (.csv) off your quantities, after a review")
+                    .on_disabled_hover_text("Apply or discard your edits first");
+                if import.clicked() {
+                    self.import_open = true;
                 }
                 if let Load::Loaded(at) = self.load {
                     let mins = at.elapsed().as_secs() / 60;
@@ -508,6 +665,10 @@ impl InventoryTab {
             let colour = if *is_err { crate::theme::warn() } else { crate::theme::good() };
             ui.colored_label(colour, text);
         }
+        if let Some((problems, text)) = &self.import_note {
+            let colour = if *problems { crate::theme::warn() } else { crate::theme::info() };
+            ui.colored_label(colour, text);
+        }
 
         // Pending-changes bar.
         ui.horizontal(|ui| {
@@ -525,6 +686,7 @@ impl InventoryTab {
             }
             if ui.add_enabled(!self.applying, egui::Button::new("Discard edits")).clicked() {
                 self.edits.clear();
+                self.import_note = None;
                 self.view_stale = true;
             }
         });
@@ -683,6 +845,12 @@ impl InventoryTab {
                             ),
                         );
                     }
+                }
+                if let Some((problems, text)) = &self.import_note {
+                    let colour = if *problems { crate::theme::warn() } else { crate::theme::info() };
+                    egui::ScrollArea::vertical().id_salt("import-note").max_height(140.0).show(ui, |ui| {
+                        ui.colored_label(colour, text);
+                    });
                 }
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
