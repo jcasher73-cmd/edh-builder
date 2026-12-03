@@ -429,10 +429,15 @@ fn identifier(ident: &Ident) -> serde_json::Value {
 }
 
 /// Whether Scryfall's card is the one the list asked for. Names match on the
-/// front face too: lists often write "Bala Ged Recovery" for the MDFC.
+/// front face too: lists often write "Bala Ged Recovery" for the MDFC. And
+/// the other way: MTGJSON (the precons) writes a meld card as "Gisela, the
+/// Broken Blade // Brisela, Voice of Nightmares", Scryfall as its front alone.
 fn matches(ident: &Ident, card: &Card) -> bool {
+    let front = |s: &str| s.split(" // ").next().unwrap_or("").to_string();
     let name_ok = |n: &str| {
-        card.name.eq_ignore_ascii_case(n) || card.name.split(" // ").next().is_some_and(|f| f.eq_ignore_ascii_case(n))
+        card.name.eq_ignore_ascii_case(n)
+            || front(&card.name).eq_ignore_ascii_case(n)
+            || (n.contains(" // ") && card.name.eq_ignore_ascii_case(&front(n)))
     };
     match ident {
         Ident::Id(id) => card.id == *id,

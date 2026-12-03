@@ -163,7 +163,30 @@ isn't needed, it's in the home folder).
 
 ## What it does so far
 
-The **menu bar** across the top holds the major options: *Deck builder*;
+**The landing page** (`home.rs`, 2026-12-03) is what the site opens on
+(unless a share or public-deck link opens a deck): three big buttons,
+*Build an EDH deck* (the Deck builder), *Create a card list* (the Card list
+page) and *Import a deck* (the Import window). *🏠* at the left of the menu
+bar goes back to it.
+
+**The Card list page** (`cardlist.rs`, 2026-12-03): collect cards with no
+commander, for a wishlist, trade binder or shopping list.
+- *Find cards* takes any Scryfall search (`t:dragon c:r mv<=4`), with a
+  link to Scryfall's syntax page and a few example searches; results come
+  most played first, one page of up to 175, each with **+** and its price.
+- *🏔 Lands* opens every land type the Mana base window has (any-colour,
+  triomes, shocks, the seven two-colour cycles, fetches, Pathways, MDFCs),
+  in all colours since a list has no commander, each folded, with Add all
+  and a tick per land. (`manabase::land_types()` lists them from the same
+  constants the Mana base window uses.)
+- The list (right; a second tab on a phone): name it, − / + / × per card,
+  card count and price, *Copy as text* (`1 Sol Ring` lines), and *🛒 Mana
+  Pool* / *🛒 TCGplayer* carts (the same links as the Buy window).
+  Several lists can be kept (*Open…*, *New list*, *Delete*); they live in
+  this browser's storage (`lists/<time>.json`), not in the account.
+
+The **menu bar** across the top holds the major options: *🏠* (home),
+*Deck builder*, *Card list*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
 Deck view in that layout); the deck's tools
 *Mana base…*, *Building the Deck…* and *Share…* (greyed out until a
@@ -440,6 +463,19 @@ bar's tools still work at any time.
    any cards outside the commander's colours, and warns before replacing a
    saved deck for that commander. A list with basics keeps them as given
    (automatic basics off); one without has them filled in.
+
+   Its second tab, **📦 Commander precons**, searches every official
+   Commander precon (206 on 2026-12-03, 2011 to the Star Trek decks) by
+   deck, commander, set or year ("riku cmd", "atraxa 2025"); *Open* reads
+   that deck's list like a paste, with every card as the printing in the
+   box. The list is `assets/precons.json` (570 KB, 170 KB compressed),
+   served beside the page and fetched only when the tab is first opened;
+   `python tools/make_precons.py` rebuilds it from the Playground's
+   `precons/precons.json` (refresh that first with its `fetch_precons.py`
+   when new precons come out). `precons::tests::every_precon_parses_to_100`
+   checks the file; the ignored `live_every_precon_resolves` looks every
+   card up on Scryfall (all 206 resolved, 2026-12-03, after teaching the
+   importer MTGJSON's "Front // Back" names for meld cards).
 
 4. **Deck view** (List / Table / Stacks / Grid in the menu bar; Group by
    and Sort by above the deck). The whole deck, full width, shown the ways

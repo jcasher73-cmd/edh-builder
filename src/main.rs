@@ -14,6 +14,7 @@
 mod account;
 mod budget;
 mod bytype;
+mod cardlist;
 mod deck;
 mod deckimage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,6 +22,7 @@ mod deck_link;
 mod deckview;
 mod edhrec;
 mod guide;
+mod home;
 mod importer;
 #[cfg(not(target_arch = "wasm32"))]
 mod inventory_ui;
@@ -28,6 +30,7 @@ mod manabase;
 #[cfg(not(target_arch = "wasm32"))]
 mod manapool;
 mod net;
+mod precons;
 mod prices;
 #[cfg(not(target_arch = "wasm32"))]
 mod sheet;
@@ -100,6 +103,12 @@ enum Msg {
     Printings { name: String, result: Result<Vec<Card>, String> },
     /// From the app's own server: accounts and saved decks.
     Account(account::Msg),
+    /// The Card list page's Scryfall search.
+    ListSearch { generation: u64, result: Result<scryfall::SearchPage, String> },
+    /// Pathways and MDFCs in every colour, for the Card list's Lands window.
+    ListMdfcs(Result<Vec<Card>, String>),
+    /// Every Commander precon, for the Import window.
+    Precons(Result<Vec<precons::Precon>, String>),
 }
 
 /// Runs an account request in the background and posts its `account::Msg`.
@@ -140,8 +149,12 @@ enum SuggestState {
 
 #[derive(PartialEq)]
 enum Tab {
+    /// The landing page (`home.rs`): build, card list or import.
+    Home,
     Builder,
     DeckView,
+    /// The Card list page (`cardlist.rs`).
+    List,
 }
 
 /// On a narrow screen (a phone) the Deck builder shows one of its three
@@ -333,6 +346,15 @@ struct App {
     account_inbox: Vec<account::Msg>,
     /// The guided view's step bar.
     guide: guide::Guide,
+    /// The Card list page.
+    list: cardlist::State,
+    /// The Import window is showing the precons rather than the paste box;
+    /// the precons, and the text searching them.
+    import_precons: bool,
+    precons: precons::State,
+    precon_filter: String,
+    /// The precon being imported, shown above its commander choice.
+    import_title: Option<String>,
 }
 
 enum StoreList {
@@ -408,6 +430,11 @@ impl App {
             account: account::State::new(),
             account_inbox: Vec::new(),
             guide: guide::Guide::new(),
+            list: cardlist::State::new(),
+            import_precons: false,
+            precons: precons::State::NotLoaded,
+            precon_filter: String::new(),
+            import_title: None,
         };
         theme::apply(ctx, theme::saved());
         touch_keyboard::install();
@@ -424,6 +451,10 @@ impl App {
         // Who's signed in (in a browser, the cookie says).
         account_task!(app, ctx, async { account::Msg::Me(account::me().await) });
         let link = take_share_link();
+        // The landing page first, unless the link opens a deck.
+        if !link.as_deref().is_some_and(|l| l.starts_with("#deck=") || l.starts_with("#pub=")) {
+            app.tab = Tab::Home;
+        }
         // Opened plainly (not from a share, public-deck, reset or feedback
         // link): offer sign-in or guest once the server says who's in.
         app.account.welcome_wanted = link.is_none() && account::welcome_allowed();
@@ -487,8 +518,30 @@ impl App {
         let mut read = false;
         let mut back = false;
         let mut chosen: Option<(Card, deck::Deck)> = None;
+        let mut precon: Option<precons::Precon> = None;
+        if self.import_precons && matches!(self.precons, precons::State::NotLoaded) {
+            self.precons = precons::State::Loading;
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            net::spawn(async move {
+                let _ = tx.send(Msg::Precons(precons::load().await));
+                ctx.request_repaint();
+            });
+        }
         fit_window(ctx, egui::Window::new("Import a deck"), 460.0).open(&mut open).show(ctx, |ui| match &mut self.import {
             ImportState::Editing(error) => {
+                ui.horizontal(|ui| {
+                    let size = 16.0;
+                    ui.selectable_value(&mut self.import_precons, false, RichText::new("📋 Paste a list").size(size));
+                    ui.selectable_value(&mut self.import_precons, true, RichText::new("📦 Commander precons").size(size));
+                });
+                ui.separator();
+                if self.import_precons {
+                    precon = precons::show(ui, &self.precons, &mut self.precon_filter);
+                    if let Some(e) = error {
+                        ui.colored_label(theme::error(), e.as_str());
+                    }
+                    return;
+                }
                 ui.label(
                     RichText::new(
                         "Paste a deck list or a share link. Moxfield, Archidekt, MTGO/Arena and plain \
@@ -516,6 +569,9 @@ impl App {
                 });
             }
             ImportState::Ready { resolved, choices, pick } => {
+                if let Some(t) = &self.import_title {
+                    ui.label(RichText::new(t).strong().size(17.0));
+                }
                 if choices.is_empty() {
                     ui.colored_label(
                         theme::error(),
@@ -579,6 +635,12 @@ impl App {
             }
         });
         if read {
+            self.import_title = None;
+            self.read_import(ctx);
+        }
+        if let Some(p) = precon {
+            self.import_title = Some(format!("{} ({} {})", p.name, p.set, p.date.get(..4).unwrap_or("")));
+            self.import_text = p.list;
             self.read_import(ctx);
         }
         if back {
@@ -689,6 +751,11 @@ impl App {
     }
 
     fn choose_commander(&mut self, card: Card, ctx: &egui::Context) {
+        // A deck opened from Home or the Card list (My decks, a public
+        // deck) shows in the builder.
+        if matches!(self.tab, Tab::Home | Tab::List) {
+            self.tab = Tab::Builder;
+        }
         self.suggestions = SuggestState::Loading;
         self.category = 0;
         let (id, name, identity, tx, ctx) = (
@@ -879,6 +946,11 @@ impl App {
     /// Opens the Mana base window, looking its lands up the first time.
     fn open_mana_base(&mut self, ctx: &egui::Context) {
         self.mana_open = true;
+        self.load_mana_lands(ctx);
+    }
+
+    /// The fixed lands (shared by Mana base and the Card list's Lands), once.
+    fn load_mana_lands(&mut self, ctx: &egui::Context) {
         if matches!(self.mana_lands, manabase::Lands::NotLoaded | manabase::Lands::Failed(_)) {
             self.mana_lands = manabase::Lands::Loading;
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -1879,6 +1951,31 @@ impl App {
                 }
                 Msg::CommanderSalt { .. } => {}
                 Msg::Prices(list) => self.prices.extend(list),
+                Msg::ListSearch { generation, result } if generation == self.list.generation => {
+                    self.list.results = match result {
+                        Ok(page) => {
+                            self.keep_prices(&page.data);
+                            cardlist::Results::Done { total: page.total_cards, cards: page.data }
+                        }
+                        Err(e) => cardlist::Results::Failed(e),
+                    };
+                }
+                Msg::ListSearch { .. } => {} // a newer search is under way
+                Msg::ListMdfcs(result) => {
+                    self.list.mdfcs = match result {
+                        Ok(cards) => {
+                            self.keep_prices(&cards);
+                            manabase::Lands::Loaded(cards)
+                        }
+                        Err(e) => manabase::Lands::Failed(e),
+                    };
+                }
+                Msg::Precons(result) => {
+                    self.precons = match result {
+                        Ok(d) => precons::State::Loaded(d),
+                        Err(e) => precons::State::Failed(e),
+                    };
+                }
                 // Not saved: nothing about the deck's cards changes, and it's
                 // found again on every opening.
                 Msg::CopyLimits { commander_id, limits } => {
@@ -2539,6 +2636,11 @@ impl eframe::App for App {
         self.shared_strip(ctx);
         self.import_window(ctx);
         self.account_windows(ctx);
+        match self.tab {
+            Tab::Home => return self.home_page(ctx),
+            Tab::List => return self.list_page(ctx),
+            _ => {}
+        }
         if self.tab == Tab::DeckView {
             self.view_cards_by_type(ctx);
             egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
@@ -2581,7 +2683,10 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let size = if is_narrow(ui.ctx()) { 14.0 } else { 18.0 };
         let tab = |text: &str| RichText::new(text).size(size);
+        ui.selectable_value(&mut self.tab, Tab::Home, tab("🏠")).on_hover_text("Home: build, list or import");
         ui.selectable_value(&mut self.tab, Tab::Builder, tab("Deck builder"));
+        ui.selectable_value(&mut self.tab, Tab::List, tab("Card list"))
+            .on_hover_text("Collect cards from any Scryfall search into a list");
         ui.separator();
         if !is_narrow(ui.ctx()) {
             ui.label(RichText::new("Deck view:").weak());
@@ -2607,7 +2712,7 @@ impl App {
         }
         // The Deck builder's step bar has these (Fix your mana base, Build
         // your deck, and step 5's Share): only Deck view needs them here.
-        if self.tab == Tab::Builder {
+        if self.tab != Tab::DeckView {
             return;
         }
 
@@ -2862,6 +2967,8 @@ impl App {
         let place = match self.tab {
             Tab::Builder => "Deck builder",
             Tab::DeckView => "Deck view",
+            Tab::Home => "Home",
+            Tab::List => "Card list",
         };
         match (&self.commander, &self.deck) {
             (Some(c), Some(d)) => format!("{place}, deck for {} ({} cards)", c.name, d.count()),

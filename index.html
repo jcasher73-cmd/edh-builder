@@ -14,6 +14,8 @@
          data-wasm-opt="z": release builds are shrunk by wasm-opt (from
          binaryen), which Trunk downloads and caches on first use. -->
     <link data-trunk rel="rust" data-wasm-opt="z">
+    <!-- Every Commander precon, for Import (fetched on demand, not at start). -->
+    <link data-trunk rel="copy-file" href="assets/precons.json">
 
     <style>
         html, body {

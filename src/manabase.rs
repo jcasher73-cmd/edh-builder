@@ -229,6 +229,38 @@ pub const FETCHES: [(&str, [&str; 2]); 10] = [
     ("Misty Rainforest", ["G", "U"]),
 ];
 
+/// One of the fixed land types, for a list with no commander (the Card
+/// list's Lands window): every land, whatever its colours.
+pub struct LandType {
+    pub title: &'static str,
+    pub about: &'static str,
+    /// Each land, with a short note on what it does where there is one.
+    pub lands: Vec<(&'static str, Option<&'static str>)>,
+}
+
+/// The fixed land types in the Mana base window's order: any-colour,
+/// triomes, shocks, the other two-colour cycles, fetches. (Pathways and
+/// MDFCs come from a search; utility lands and rocks need a commander.)
+pub fn land_types() -> Vec<LandType> {
+    let plain = |names: &[&'static str]| names.iter().map(|n| (*n, None)).collect();
+    let mut out = vec![
+        LandType {
+            title: "Any-colour lands",
+            about: "Lands that make any colour, or several, and the creature-type lands.",
+            lands: ANY_COLOUR.iter().map(|(n, note, _)| (*n, Some(*note))).collect(),
+        },
+        LandType { title: "Triomes", about: "Three basic land types; enter tapped; cycling.", lands: plain(&TRIOMES) },
+        LandType { title: "Shock lands", about: "Enter untapped if you pay 2 life.", lands: plain(&SHOCKS) },
+    ];
+    out.extend(DUALS.iter().map(|(title, _, about, names)| LandType { title, about, lands: plain(names) }));
+    out.push(LandType {
+        title: "Fetch lands",
+        about: "Pay 1 life, sacrifice: find a land of either basic type.",
+        lands: FETCHES.iter().map(|(n, _)| (*n, None)).collect(),
+    });
+    out
+}
+
 const UTILITY_LIST: &str = "Utility Lands";
 const UTILITY_COUNT: usize = 10;
 
@@ -370,18 +402,18 @@ fn front_types(type_line: &str) -> &str {
 
 /// A land on both sides (the Pathways): its own section, apart from the
 /// spell // land MDFCs (James, 2026-12-03), and counted as a land.
-fn is_pathway(type_line: &str) -> bool {
+pub(crate) fn is_pathway(type_line: &str) -> bool {
     front_types(type_line) == "Land"
 }
 
 /// What a spell // land MDFC's front is: "Instant / land".
-fn front_kind(type_line: &str) -> String {
+pub(crate) fn front_kind(type_line: &str) -> String {
     format!("{} / land", front_types(type_line))
 }
 
 /// "Sea Gate Restoration" for "Sea Gate Restoration // Sea Gate, Reborn":
 /// the whole name doesn't fit a row (and once widened the window).
-fn front_name(name: &str) -> &str {
+pub(crate) fn front_name(name: &str) -> &str {
     name.split(" // ").next().unwrap_or(name)
 }
 
@@ -691,7 +723,7 @@ pub fn show(
 
 /// The window's scroll areas show no bar (James, 2026-12-03); the wheel, a
 /// drag or a swipe still scrolls them.
-const NO_BAR: egui::scroll_area::ScrollBarVisibility = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
+pub(crate) const NO_BAR: egui::scroll_area::ScrollBarVisibility = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
 
 /// The total-lands slider, how far the deck is from it, and the fill button.
 fn land_target(ui: &mut egui::Ui, deck: &Deck, identity: &[String], edits: &mut Vec<Edit>) {
