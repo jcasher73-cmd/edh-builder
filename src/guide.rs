@@ -132,7 +132,13 @@ impl App {
     pub(crate) fn go_to_step(&mut self, step: Step, ctx: &egui::Context) {
         self.guide.step = step;
         match step {
-            Step::Commander => self.pane = Pane::Commanders,
+            // Steps 1 and 5 have no page: going to one closes Mana base and
+            // Build your deck, which would otherwise hold the bar on theirs.
+            Step::Commander => {
+                self.mana_open = false;
+                self.template_open = false;
+                self.pane = Pane::Commanders;
+            }
             // The budget is set on the step's own line: nothing in the way.
             Step::Budget => {
                 self.mana_open = false;
@@ -150,7 +156,11 @@ impl App {
                 self.build_cards_pane = false;
                 self.guide.show_complete = false;
             }
-            Step::Complete => self.pane = Pane::Cards,
+            Step::Complete => {
+                self.mana_open = false;
+                self.template_open = false;
+                self.pane = Pane::Cards;
+            }
         }
     }
 
@@ -160,6 +170,14 @@ impl App {
         let has_commander = self.commander.is_some();
         if !has_commander {
             self.guide.step = Step::Commander;
+        } else if self.mana_open {
+            // A page open is its step, however it was opened (the menu
+            // bar's tools too): Build your deck showed under step 5's line,
+            // link, Stats, Share and Buy (James, 2026-12-03, a phone).
+            // Mana base first: it takes the screen when both are open.
+            self.guide.step = Step::ManaBase;
+        } else if self.template_open {
+            self.guide.step = Step::Template;
         }
         let mut go = None;
         // The bar takes on the current step's colour, and a strip along its
@@ -388,14 +406,17 @@ impl App {
                         self.pane = Pane::Cards;
                     }
                 }
-                // Full or not, the deck can be saved and linked from here.
-                let save = action(ui, "💾 Save your deck", theme::step(Step::Complete.number()))
-                    .on_hover_text("Saves it, and gives a link that opens it anywhere");
-                if save.clicked() {
-                    self.open_save();
+                // Full or not, the deck can be saved and linked from here;
+                // with the page open its own top has both, so not twice.
+                if !self.template_open {
+                    let save = action(ui, "💾 Save your deck", theme::step(Step::Complete.number()))
+                        .on_hover_text("Saves it, and gives a link that opens it anywhere");
+                    if save.clicked() {
+                        self.open_save();
+                    }
+                    let (game_changers, pending) = self.game_changers();
+                    crate::stats::game_changer_badge(ui, game_changers, pending);
                 }
-                let (game_changers, pending) = self.game_changers();
-                crate::stats::game_changer_badge(ui, game_changers, pending);
                 next_button(ui, go);
             }
             Step::Complete => {
