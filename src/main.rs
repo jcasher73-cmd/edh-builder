@@ -1009,7 +1009,11 @@ impl App {
         });
     }
 
-    fn mana_base_window(&mut self, ctx: &egui::Context) {
+    /// Mana base, as the page itself rather than a floating window (James,
+    /// 2026-12-03: "a normal window"): it fills the space under the step bar
+    /// until closed. Returns whether it drew, so the caller knows the
+    /// central panel is taken.
+    fn mana_base_page(&mut self, ctx: &egui::Context) -> bool {
         if self.commander.as_ref().is_some_and(|c| c.id != self.mana_mdfcs.0) {
             self.load_mdfcs(ctx);
         }
@@ -1019,11 +1023,11 @@ impl App {
         // Utility lands are EDHREC's: their prices, to show and for Budget.
         self.request_suggestion_prices(ctx, true);
         if self.deck.is_none() || self.commander.is_none() {
-            return;
+            return false;
         }
         let mut find = std::mem::take(&mut self.land_find);
         let before = find.clone();
-        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return false };
         let rule = self.budget_rule();
         let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
         let utility = match &self.suggestions {
@@ -1036,11 +1040,21 @@ impl App {
         });
         let mut open = self.mana_open;
         let mut edits = Vec::new();
-        // Wide enough for the lands added beside the lists.
-        fit_window(ctx, egui::Window::new(format!("Mana base: {}", cmd.name)), 640.0)
-            .open(&mut open)
-            .default_height(560.0)
-            .show(ctx, |ui| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+                // Close on the right first, so a long name is cut short
+                // rather than pushing it off a phone's screen.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("✕ Close").on_hover_text("Back to the deck").clicked() {
+                            open = false;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let title = RichText::new(format!("Mana base: {}", cmd.name)).heading();
+                            ui.add(egui::Label::new(title).truncate());
+                        });
+                    });
+                });
+                ui.separator();
                 theme::card_text(ui);
                 edits = manabase::show(
                     ui,
@@ -1075,6 +1089,7 @@ impl App {
                 manabase::Edit::Done => self.go_to_step(guide::Step::Template, ctx),
             }
         }
+        true
     }
 
     /// "Save your deck" (step 4, full or not: James, 2026-12-03): saves it
@@ -1290,8 +1305,8 @@ impl App {
         (cards + usize::from(commander), pending)
     }
 
-    /// The Budget switch and its settings: on the Cards page, and the guide's
-    /// Set your budget step. Saved when changed.
+    /// The Budget switch and its settings: the guide's Set your budget step
+    /// only. Saved when changed.
     fn budget_controls(&mut self, ui: &mut egui::Ui) {
         let before = self.budget;
         // The question first, big: Yes or No.
@@ -1365,6 +1380,31 @@ impl App {
                 ui.colored_label(theme::warn(), "Tick a card or deck price limit: with neither, nothing is limited.");
             }
         });
+        self.budget_status(ui);
+        if self.budget != before {
+            budget::save(&self.budget);
+        }
+    }
+
+    /// Off step 2 the budget's settings stay out of the way (James,
+    /// 2026-12-03: "only ever needs to show up on the budget step"): one
+    /// line says what it is, with a way back to change it.
+    fn budget_summary(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let text = match self.budget_rule() {
+                Some(rule) => format!("Budget: Yes, cards {}.", rule.describe(&self.budget)),
+                None => "Budget: No.".to_string(),
+            };
+            ui.label(RichText::new(text).weak());
+            if ui.small_button("Change").on_hover_text("Step 2, Set your budget").clicked() {
+                self.go_to_step(guide::Step::Budget, ui.ctx());
+            }
+        });
+        self.budget_status(ui);
+    }
+
+    /// Prices still loading or failed, while the budget is on.
+    fn budget_status(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if self.budget.on {
                 if self.budget_prices_loading {
@@ -1384,9 +1424,6 @@ impl App {
                 }
             }
         });
-        if self.budget != before {
-            budget::save(&self.budget);
-        }
     }
 
     /// What the Budget switch allows right now: `None` when it's off. For
@@ -2251,7 +2288,7 @@ impl App {
         ui.heading("Cards that work with it");
         ui.label(RichText::new("Step 4 by hand: click + to add a card to the deck.").weak());
 
-        self.budget_controls(ui);
+        self.budget_summary(ui);
         self.request_suggestion_prices(ui.ctx(), false);
         let rule = self.budget_rule();
         let rule_text = rule.map(|r| r.describe(&self.budget)).unwrap_or_default();
@@ -2643,7 +2680,9 @@ impl eframe::App for App {
         }
         if self.tab == Tab::DeckView {
             self.view_cards_by_type(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
+            if !(self.mana_open && self.mana_base_page(ctx)) {
+                egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
+            }
             self.deck_windows(ctx);
             return;
         }
@@ -2653,6 +2692,11 @@ impl eframe::App for App {
         // 2026-12-03: "I don't need the bottom pane at all").
         if self.guide.step == guide::Step::Budget && self.commander.is_some() {
             egui::CentralPanel::default().show(ctx, |_| {});
+            self.deck_windows(ctx);
+            self.guide_after_windows();
+            return;
+        }
+        if self.mana_open && self.mana_base_page(ctx) {
             self.deck_windows(ctx);
             self.guide_after_windows();
             return;
@@ -2871,9 +2915,6 @@ impl App {
     /// The deck's windows (Mana base, Version, Stats, Template, Share): on
     /// both the builder and the deck view.
     fn deck_windows(&mut self, ctx: &egui::Context) {
-        if self.mana_open {
-            self.mana_base_window(ctx);
-        }
         self.versions_window(ctx);
         if let (true, Some(deck), Some(cmd)) = (self.stats_open, &self.deck, &self.commander) {
             let (price, _, as_of, error) = self.deck_price(deck);
