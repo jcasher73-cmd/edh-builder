@@ -341,7 +341,13 @@ impl App {
                 ui.vertical(|ui| {
                     self.budget_controls(ui);
                     ui.add_space(4.0);
-                    next_button(ui, go);
+                    ui.horizontal(|ui| {
+                        let back = format!("‹ Previous: {}", Step::Commander.label(narrow));
+                        if action(ui, &back, theme::step(Step::Commander.number())).clicked() {
+                            *go = Some(Step::Commander);
+                        }
+                        next_button(ui, go);
+                    });
                 });
             }
             Step::ManaBase => {

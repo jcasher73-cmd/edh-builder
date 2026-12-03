@@ -2151,19 +2151,6 @@ impl App {
         }
 
         ui.separator();
-        // Step 2 is only the budget: the suggestions wait for it (James,
-        // 2026-12-03: "do not show cards on Budget tab").
-        if self.guide.step == guide::Step::Budget {
-            ui.add_space(24.0);
-            ui.vertical_centered(|ui| {
-                ui.heading("Pick your budget settings, then press Next.");
-                ui.label(
-                    RichText::new("The budget question is in the step bar above. Cards that work with this commander show from the next steps.")
-                        .weak(),
-                );
-            });
-            return;
-        }
         ui.heading("Cards that work with it");
         ui.label(RichText::new("Step 4 by hand: click + to add a card to the deck.").weak());
 
@@ -2559,6 +2546,15 @@ impl eframe::App for App {
             return;
         }
         self.guide_bar(ctx);
+        // Step 2 is the budget and nothing else: its settings and Previous /
+        // Next are all in the step bar, with no panels under it (James,
+        // 2026-12-03: "I don't need the bottom pane at all").
+        if self.guide.step == guide::Step::Budget && self.commander.is_some() {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            self.deck_windows(ctx);
+            self.guide_after_windows();
+            return;
+        }
         if is_narrow(ctx) {
             self.narrow_builder(ctx);
         } else {

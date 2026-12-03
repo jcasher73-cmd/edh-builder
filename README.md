@@ -233,8 +233,8 @@ bar's tools still work at any time.
    deck and the Mana base. The settings are remembered.
    The commander's picture above the list is a small thumbnail in the web
    version (full size on the desktop); click it to enlarge or shrink it.
-   On the guide's Budget step the list isn't shown, only a line saying to
-   pick the budget settings and press Next (2026-12-03).
+   On the guide's Budget step none of this is shown: only the step bar,
+   with the budget settings and ‹ Previous / Next › (2026-12-03).
    The screens where you pick cards (the commander list, this list,
    Building the Deck, Mana base) use larger text than the rest:
    `theme::card_text`, 15 px against egui's 12.5.
