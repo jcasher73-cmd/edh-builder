@@ -314,7 +314,7 @@ struct App {
     shared: Shared,
     /// How the Deck view tab is showing the deck.
     view: deckview::Settings,
-    /// The Building the Deck window (the Template and Cards by type).
+    /// The Build your deck page (the Template and Cards by type).
     template_open: bool,
     /// On a phone, that window shows one pane at a time: Cards by type?
     build_cards_pane: bool,
@@ -1666,9 +1666,14 @@ impl App {
         });
     }
 
-    fn template_window(&mut self, ctx: &egui::Context) {
+    /// Build your deck (step 4's name; it was "Building the Deck"), as the
+    /// page itself rather than a floating window (James, 2026-12-03, as
+    /// Mana base): it fills the space under the step
+    /// bar until closed. Returns whether it drew, so the caller knows the
+    /// central panel is taken.
+    fn template_page(&mut self, ctx: &egui::Context) -> bool {
         if !self.template_open {
-            return;
+            return false;
         }
         // The suggestions' prices: Cards by type shows them, and Budget
         // judges the plan cards by them.
@@ -1676,7 +1681,7 @@ impl App {
         if self.commander.as_ref().is_some_and(|c| c.id != self.template_suggest.0) {
             self.load_template_suggestions(ctx);
         }
-        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return false };
 
         // How this commander's decks play each card, and the plan-card pool:
         // every card EDHREC lists for the commander, best synergy first (not
@@ -1750,22 +1755,32 @@ impl App {
                 let _ = tx.send(Msg::PlanRoles { commander_id, result });
                 ctx.request_repaint();
             });
-            return; // drawn next frame, with the borrows released
+            // Drawn on, with the borrows taken afresh: a page that skipped
+            // a frame would flash the builder's panels in its place.
         }
-        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return false };
 
         let narrow = is_narrow(ctx);
         let mut open = true;
         let mut edits = Vec::new();
         let mut cards_pane = self.build_cards_pane;
         let mut save = false;
-        fit_window(ctx, egui::Window::new(format!("Building the Deck: {}", cmd.name)), 960.0)
-            .open(&mut open)
-            .default_height(640.0)
-            .show(ctx, |ui| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+                // Close on the right first, so a long name is cut short
+                // rather than pushing it off a phone's screen.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("✕ Close").on_hover_text("Back to the deck").clicked() {
+                            open = false;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let title = RichText::new(format!("Build your deck: {}", cmd.name)).heading();
+                            ui.add(egui::Label::new(title).truncate());
+                        });
+                    });
+                });
+                ui.separator();
                 theme::card_text(ui);
-                // Here too, not only on the step bar: on a phone this
-                // window lies over the bar.
                 ui.horizontal_wrapped(|ui| {
                     let button = egui::Button::new(RichText::new("💾 Save your deck").strong().color(egui::Color32::WHITE))
                         .fill(theme::step(5))
@@ -1843,6 +1858,7 @@ impl App {
                 template::Edit::ShownComplete => self.guide.show_complete = false,
             }
         }
+        true
     }
 
     /// Every change to the deck ends here: top the basics back up to the land
@@ -2680,7 +2696,8 @@ impl eframe::App for App {
         }
         if self.tab == Tab::DeckView {
             self.view_cards_by_type(ctx);
-            if !(self.mana_open && self.mana_base_page(ctx)) {
+            // Mana base, Build your deck or the deck itself: one at a time.
+            if !(self.mana_open && self.mana_base_page(ctx)) && !self.template_page(ctx) {
                 egui::CentralPanel::default().show(ctx, |ui| self.deck_view(ui));
             }
             self.deck_windows(ctx);
@@ -2696,7 +2713,7 @@ impl eframe::App for App {
             self.guide_after_windows();
             return;
         }
-        if self.mana_open && self.mana_base_page(ctx) {
+        if (self.mana_open && self.mana_base_page(ctx)) || self.template_page(ctx) {
             self.deck_windows(ctx);
             self.guide_after_windows();
             return;
@@ -2779,7 +2796,7 @@ impl App {
         if tool(ui, "Mana base…", "Land total, triomes, shock, fetch, MDFC and utility lands, mana rocks") {
             self.open_mana_base(ui.ctx());
         }
-        if tool(ui, "Building the Deck…", "The Command Zone's deckbuilding template, and every suggested card by type") {
+        if tool(ui, "Build your deck…", "The Command Zone's deckbuilding template, and every suggested card by type") {
             self.template_open = true;
         }
         if tool(ui, "Share…", "Moxfield, Archidekt, a share link, a deck image, buy lists") {
@@ -2912,8 +2929,9 @@ impl App {
         ));
     }
 
-    /// The deck's windows (Mana base, Version, Stats, Template, Share): on
-    /// both the builder and the deck view.
+    /// The deck's windows (Version, Stats, Save, Share): on both the builder
+    /// and the deck view. Mana base and Build your deck are pages instead
+    /// (`mana_base_page`, `template_page`), drawn by `update`.
     fn deck_windows(&mut self, ctx: &egui::Context) {
         self.versions_window(ctx);
         if let (true, Some(deck), Some(cmd)) = (self.stats_open, &self.deck, &self.commander) {
@@ -2930,7 +2948,6 @@ impl App {
                 .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &price, &note));
             self.stats_open = open;
         }
-        self.template_window(ctx);
         self.save_window(ctx);
         if let (true, Some(deck), Some(cmd)) = (self.share_open, &self.deck, &self.commander) {
             let mut open = true;
