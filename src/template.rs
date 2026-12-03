@@ -62,28 +62,76 @@ pub async fn look_up_roles(names: &[String]) -> Result<HashMap<String, Vec<Strin
 }
 
 /// The Scryfall search for popular cards of a category in these colours,
-/// most played first. `None` for lands and plan cards, which aren't tags.
+/// most played first. `None` for lands.
+///
+/// Plan cards are the cards with none of the four tags. EDHREC's list for
+/// the commander comes first; this search backs it up, because with Budget
+/// on few of EDHREC's cards are cheap enough, and Complete deck then filled
+/// the plan slots with more removal: 29 / 12 targeted, 9 / 30 plan (James,
+/// 2026-12-03, H.E.R.B.I.E.).
 pub fn suggestion_query(cat: Category, identity: &[String]) -> Option<String> {
     let tag = match cat {
         Category::Ramp => "otag:ramp",
         Category::Draw => "otag:card-advantage",
         Category::Targeted => "otag:removal -otag:board-wipe",
         Category::Mass => "otag:board-wipe",
-        Category::Lands | Category::Plan => return None,
+        Category::Plan => "-otag:ramp -otag:card-advantage -otag:removal -otag:board-wipe",
+        Category::Lands => return None,
     };
     let ci = if identity.is_empty() { "c".to_string() } else { identity.concat() };
     Some(format!("{tag} -t:land legal:commander id<={ci}"))
 }
 
-/// The four tag searches for a commander's colours: four requests.
-pub async fn load_suggestions(identity: &[String]) -> Result<HashMap<&'static str, Vec<Card>>, String> {
+/// The four tag searches and the plan search for a commander's colours:
+/// five requests. `plan_cap`: the Budget's card price limit, narrowing the
+/// plan search to cards under it (its most played are mostly dearer).
+pub async fn load_suggestions(identity: &[String], plan_cap: Option<f32>) -> Result<HashMap<&'static str, Vec<Card>>, String> {
     let mut out = HashMap::new();
     for cat in Category::ALL {
-        if let Some(q) = suggestion_query(cat, identity) {
+        if let Some(mut q) = suggestion_query(cat, identity) {
+            if let (Category::Plan, Some(cap)) = (cat, plan_cap) {
+                q.push_str(&format!(" usd<={cap:.2}"));
+            }
             out.insert(cat.label(), crate::scryfall::search(&q).await?.data);
         }
     }
     Ok(out)
+}
+
+/// The cards from the four role searches (ramp, draw, targeted, mass), not
+/// the plan search: a card in one of these counts toward that role.
+pub fn role_tagged<'a>(tagged: &'a HashMap<&'static str, Vec<Card>>) -> impl Iterator<Item = &'a Card> {
+    tagged.iter().filter(|(k, _)| **k != Category::Plan.label()).flat_map(|(_, v)| v)
+}
+
+/// Every plan card that could be suggested, best first: EDHREC's pool for
+/// the commander (by synergy), then the plan search (most played in these
+/// colours). Never one in the deck, a land, one `keep` turns down, or one
+/// in a role search or looked up to have a role (it would count there).
+pub fn plan_candidates(
+    pool: Vec<Pick>,
+    deck: &Deck,
+    tagged: &HashMap<&'static str, Vec<Card>>,
+    roles: &PlanRoles,
+    keep: Keep,
+) -> Vec<Pick> {
+    let in_tags: std::collections::HashSet<&str> = role_tagged(tagged).map(|c| c.name.as_str()).collect();
+    // Looked up and found to be ramp, draw or removal: not a plan card.
+    let other_job = |name: &str| roles.get(name).is_some_and(|r| !r.is_empty());
+    let searched = tagged.get(Category::Plan.label()).map(Vec::as_slice).unwrap_or(&[]).iter().map(|c| Pick {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        type_line: c.type_line.clone(),
+        image: c.image_url(),
+        note: "popular in these colours".into(),
+    });
+    let mut seen = std::collections::HashSet::new();
+    pool.into_iter()
+        .chain(searched)
+        .filter(|p| !deck.contains(&p.name) && !in_tags.contains(p.name.as_str()) && !other_job(&p.name) && keep(&p.id))
+        .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
+        .filter(|p| seen.insert(p.name.clone()))
+        .collect()
 }
 
 /// A card suggested for a category.
@@ -127,10 +175,7 @@ pub fn picks(candidates: &[Card], deck: &Deck, edhrec: &EdhrecPlay, keep: Keep) 
         .collect()
 }
 
-/// Plan-card suggestions: `pool` is EDHREC's best-synergy cards for the
-/// commander (or, with no EDHREC page, its most-played cards in colour),
-/// already ordered; anything that's a land or in one of the tag searches is
-/// left out, as it would count toward another category.
+/// Plan-card suggestions: the first 10 of `plan_candidates`.
 pub fn plan_picks(
     pool: Vec<Pick>,
     deck: &Deck,
@@ -138,14 +183,80 @@ pub fn plan_picks(
     roles: &PlanRoles,
     keep: Keep,
 ) -> Vec<Pick> {
-    let in_tags = |name: &str| tagged.values().flatten().any(|c| c.name == name);
-    // Looked up and found to be ramp, draw or removal: not a plan card.
-    let other_job = |name: &str| roles.get(name).is_some_and(|r| !r.is_empty());
-    pool.into_iter()
-        .filter(|p| !deck.contains(&p.name) && !in_tags(&p.name) && !other_job(&p.name) && keep(&p.id))
-        .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
-        .take(10)
-        .collect()
+    plan_candidates(pool, deck, tagged, roles, keep).into_iter().take(10).collect()
+}
+
+/// Swaps that move a deck over its other targets toward its plan target:
+/// each cuts a card whose every category stays at or above its target
+/// without it, and adds a plan card in its place. The deck is at 100 (or
+/// near), so Complete deck can't fix the balance by adding.
+///
+/// Cut first from the category furthest over, and in it the card this
+/// commander's EDHREC decks play least. Multiple-copy cards are never cut.
+/// With a deck value budget an add may cost no more than the money left
+/// plus what the cuts so far have freed.
+pub fn rebalance(
+    deck: &Deck,
+    f: &Fill,
+    targets: &Targets,
+    edhrec: &EdhrecPlay,
+    plan: Vec<Pick>,
+    money: Option<&Money>,
+) -> Vec<(String, Pick)> {
+    // Only what Complete deck can't add: the room it has goes first.
+    let lands_to_come = deck.land_target().saturating_sub(deck.land_count());
+    let room = DECK_SIZE.saturating_sub(deck.count() + lands_to_come);
+    let plan_short = targets.plan.saturating_sub(f.count(Category::Plan)).saturating_sub(room);
+    if plan_short == 0 {
+        return Vec::new();
+    }
+    let mut count: HashMap<Category, u32> = Category::ALL.into_iter().map(|c| (c, f.count(c))).collect();
+    // The deck's cards with a role (not plan cards, not lands), and theirs.
+    let mut cuttable: Vec<(&deck::DeckCard, Vec<Category>)> = deck
+        .cards
+        .iter()
+        .filter(|c| !c.is_land() && c.copies == 1)
+        .filter_map(|c| {
+            let cats = categories_for(c.roles.as_ref()?);
+            (cats != [Category::Plan]).then_some((c, cats))
+        })
+        .collect();
+    let mut left = money.map(|m| m.left);
+    let mut plan = plan.into_iter();
+    let mut swaps = Vec::new();
+    while (swaps.len() as u32) < plan_short {
+        // How far over its fullest category is, if every one of its
+        // categories stays at its target without it.
+        let over = |cats: &[Category], count: &HashMap<Category, u32>| -> Option<u32> {
+            let mut most = 0;
+            for k in cats {
+                most = most.max(count[k].checked_sub(k.target(targets) + 1)?);
+            }
+            Some(most)
+        };
+        let share = |name: &str| edhrec.get(name).map_or(0.0, |e| e.0);
+        let best = cuttable
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (c, cats))| over(cats, &count).map(|o| (i, o, share(&c.name))))
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)));
+        let Some((i, _, _)) = best else { break };
+        let (cut, cats) = cuttable.swap_remove(i);
+        let freed = money.and_then(|m| (m.price)(&cut.id)).unwrap_or(0.0);
+        let add = match (money, left) {
+            (Some(m), Some(l)) => plan.find(|p| (m.price)(&p.id).is_some_and(|p| p <= l + freed)),
+            _ => plan.next(),
+        };
+        let Some(add) = add else { break };
+        if let (Some(m), Some(l)) = (money, left.as_mut()) {
+            *l += freed - (m.price)(&add.id).unwrap_or(0.0);
+        }
+        for k in &cats {
+            *count.get_mut(k).expect("every category counted") -= 1;
+        }
+        swaps.push((cut.name.clone(), add));
+    }
+    swaps
 }
 
 /// What "Complete deck" would add, and what's left after it.
@@ -216,8 +327,7 @@ pub fn complete(
     let mut index: HashMap<String, usize> = HashMap::new();
     // Every tagged card, kept or not: one turned down for its price mustn't
     // come back in as a plan card.
-    let tagged_names: std::collections::HashSet<&str> =
-        tagged.values().flatten().map(|c| c.name.as_str()).collect();
+    let tagged_names: std::collections::HashSet<&str> = role_tagged(tagged).map(|c| c.name.as_str()).collect();
     for cat in [Category::Ramp, Category::Draw, Category::Targeted, Category::Mass] {
         for (pos, c) in tagged.get(cat.label()).map(Vec::as_slice).unwrap_or(&[]).iter().enumerate() {
             if deck.contains(&c.name) || !keep(&c.id) {
@@ -245,8 +355,24 @@ pub fn complete(
             });
         }
     }
+    // EDHREC's pool, then the plan search behind it (its cards have none of
+    // the four tags, so they're plan cards without a lookup).
+    let searched: Vec<Pick> = tagged
+        .get(Category::Plan.label())
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .map(|c| Pick {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            type_line: c.type_line.clone(),
+            image: c.image_url(),
+            note: String::new(),
+        })
+        .collect();
     let plan: Vec<&Pick> = plan_pool
         .iter()
+        .chain(&searched)
         .filter(|p| !deck.contains(&p.name) && !tagged_names.contains(p.name.as_str()) && keep(&p.id))
         .filter(|p| !p.type_line.as_deref().is_some_and(|t| t.contains("Land")))
         .collect();
@@ -426,7 +552,7 @@ pub enum Suggestions {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Category {
     Lands,
     Ramp,
@@ -594,6 +720,8 @@ pub enum Edit {
     Add { id: String, name: String, type_line: Option<String> },
     /// "Complete deck": add all of these at once, and this many basics.
     AddMany(Vec<Pick>, u32),
+    /// Take out each named card and add the plan card paired with it.
+    Swap(Vec<(String, Pick)>),
     OpenManaBase,
     RetrySuggestions,
     /// The guide's "Complete automatically" scrolled to Complete deck.
@@ -776,6 +904,11 @@ fn suggestions(
         }
     };
     if let (Some(tagged), Some(roles)) = (tagged, roles) {
+        if f.unknown == 0 {
+            let plan = plan_candidates(sugg.plan_pool.clone(), deck, tagged, roles, sugg.keep);
+            let swaps = rebalance(deck, f, targets, sugg.edhrec, plan, sugg.money.as_ref());
+            swap_button(ui, f, targets, swaps, edits);
+        }
         let budget_on = sugg.budget_note.is_some();
         let guide = (sugg.show_complete, sugg.highlight_complete);
         complete_button(ui, deck, f, targets, tagged, sugg.edhrec, &sugg.plan_pool, roles, sugg.keep, sugg.money, budget_on, guide, edits);
@@ -820,6 +953,42 @@ fn suggestions(
             }
         });
     }
+}
+
+/// "Swap for plan cards": short on plan cards while other categories are
+/// over, cut the extras and add plan cards in their place. The list of
+/// swaps opens under it, so a phone (no hover) can see what it would do.
+fn swap_button(ui: &mut egui::Ui, f: &Fill, targets: &Targets, swaps: Vec<(String, Pick)>, edits: &mut Vec<Edit>) {
+    if swaps.is_empty() {
+        return;
+    }
+    let short = targets.plan.saturating_sub(f.count(Category::Plan));
+    ui.label(format!(
+        // (A deck with room is filled by Complete deck instead; swaps are
+        // only for what it can't add.)
+        "Plan cards are {short} short while other categories are over their targets: {} card{} could be swapped \
+         for plan cards, keeping every category at its target.",
+        swaps.len(),
+        if swaps.len() == 1 { "" } else { "s" }
+    ));
+    let text = RichText::new(format!("Swap {} for plan cards", swaps.len())).strong().color(egui::Color32::WHITE);
+    let button = egui::Button::new(text).fill(crate::theme::step(4)).rounding(6.0);
+    if ui.add(button).on_hover_text("Takes out the cards below and adds the plan cards beside them").clicked() {
+        edits.push(Edit::Swap(swaps.clone()));
+    }
+    egui::CollapsingHeader::new("What it would swap").id_salt("plan-swaps").show(ui, |ui| {
+        for (cut, add) in &swaps {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("− {cut}")).color(crate::theme::warn()));
+                ui.label("→");
+                let image = add.image.clone();
+                ui.label(RichText::new(format!("+ {}", add.name)).color(crate::theme::good())).on_hover_ui(move |ui| {
+                    ui.add(egui::Image::new(image.as_str()).max_width(240.0));
+                });
+            });
+        }
+    });
+    ui.add_space(6.0);
 }
 
 /// The "Complete deck" button, its hover preview, and a line saying what it
@@ -1137,6 +1306,71 @@ mod tests {
         assert_eq!(c.picks.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Synergy Plan"]);
     }
 
+    /// A full deck with removal to spare and plan cards short (James's
+    /// H.E.R.B.I.E. deck, 2026-12-03, in miniature): the swaps cut the
+    /// removal past its target, least played first, and never a card whose
+    /// cut would leave a category short (the ramp spell that's also removal,
+    /// with ramp at its target).
+    #[test]
+    fn rebalance_swaps_extra_removal_for_plan_cards() {
+        let mut d = Deck::new("c", "Cmd");
+        d.set_land_target(36);
+        d.change_basic("Forest", 36);
+        card(&mut d, "Ramp Removal", "Artifact", &["ramp", "removal"]);
+        for i in 0..5 {
+            card(&mut d, &format!("Removal {i}"), "Instant", &["removal"]);
+        }
+        for i in 0..57 {
+            card(&mut d, &format!("Plan {i}"), "Creature", &[]);
+        }
+        assert_eq!(d.count(), 100);
+        // Targeted 6 / 3, plan 57 / 60, ramp 1 / 1.
+        let targets = Targets { lands: 36, ramp: 1, draw: 0, targeted: 3, mass: 0, plan: 60 };
+        let edhrec: EdhrecPlay = (0..5).map(|i| (format!("Removal {i}"), (i as f32 / 10.0, 0.0))).collect();
+        let pool = vec![plan("New A", None), plan("New B", None), plan("New C", None), plan("New D", None)];
+        let swaps = rebalance(&d, &fill(&d), &targets, &edhrec, pool, None);
+        let pairs: Vec<(&str, &str)> = swaps.iter().map(|(c, p)| (c.as_str(), p.name.as_str())).collect();
+        assert_eq!(pairs, [("Removal 0", "New A"), ("Removal 1", "New B"), ("Removal 2", "New C")]);
+    }
+
+    /// With room left, Complete deck adds the plan cards: no swaps.
+    #[test]
+    fn rebalance_leaves_room_to_complete_deck() {
+        let mut d = Deck::new("c", "Cmd");
+        d.set_land_target(36);
+        d.change_basic("Forest", 36);
+        for i in 0..5 {
+            card(&mut d, &format!("Removal {i}"), "Instant", &["removal"]);
+        }
+        let targets = Targets { lands: 36, ramp: 0, draw: 0, targeted: 1, mass: 0, plan: 30 };
+        let swaps = rebalance(&d, &fill(&d), &targets, &EdhrecPlay::new(), vec![plan("New A", None)], None);
+        assert!(swaps.is_empty());
+    }
+
+    /// The plan search backs EDHREC's pool up: Complete deck reaches for
+    /// it once the pool is spent, rather than overfilling removal.
+    #[test]
+    fn plan_search_backs_up_the_pool() {
+        let mut d = Deck::new("c", "Cmd");
+        d.set_land_target(36);
+        d.change_basic("Forest", 36);
+        for i in 0..61 {
+            card(&mut d, &format!("Plan {i}"), "Creature", &[]);
+        }
+        assert_eq!(d.count(), 98, "room for two");
+        let targets = Targets { lands: 36, ramp: 0, draw: 0, targeted: 0, mass: 0, plan: 63 };
+        let tagged: HashMap<&'static str, Vec<Card>> = [
+            (Category::Targeted.label(), vec![scry("More Removal", "Instant")]),
+            (Category::Plan.label(), vec![scry("Searched Plan", "Creature")]),
+        ]
+        .into();
+        let pool = vec![plan("Pool Plan", None)];
+        let c = complete(&d, &fill(&d), &targets, &tagged, &EdhrecPlay::new(), &pool, &PlanRoles::new(), &|_| true, None);
+        assert_eq!(c.picks.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pool Plan", "Searched Plan"]);
+        let shown = plan_picks(pool, &d, &tagged, &PlanRoles::new(), &|_| true);
+        assert_eq!(shown.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pool Plan", "Searched Plan"]);
+    }
+
     /// Deck value spreads the money: with $4 for 4 slots, the $3 favourite
     /// isn't the first pick (it would leave 33 cents a slot); once cheap
     /// cards have filled most slots, what's left can afford it.
@@ -1271,10 +1505,13 @@ mod tests {
     #[ignore]
     fn live_suggestion_searches() {
         let id: Vec<String> = ["G", "W"].iter().map(|s| s.to_string()).collect();
-        let s = crate::scryfall::block(load_suggestions(&id)).unwrap();
-        for cat in [Category::Ramp, Category::Draw, Category::Targeted, Category::Mass] {
+        let s = crate::scryfall::block(load_suggestions(&id, Some(1.0))).unwrap();
+        for cat in [Category::Ramp, Category::Draw, Category::Targeted, Category::Mass, Category::Plan] {
             let cards = &s[cat.label()];
             assert!(cards.len() >= 20, "{}: only {}", cat.label(), cards.len());
+            // How many a card cap of $1 leaves (what Budget would allow).
+            let cheap = cards.iter().filter(|c| c.prices.usd.as_deref().and_then(|p| p.parse::<f32>().ok()).is_some_and(|p| p < 1.0)).count();
+            println!("{}: {} cards, {cheap} under $1", cat.label(), cards.len());
             assert!(cards.iter().all(|c| c.color_identity.iter().all(|x| x == "G" || x == "W")));
             let top: Vec<&str> = cards.iter().take(4).map(|c| c.name.as_str()).collect();
             println!("{}: {top:?}", cat.label());

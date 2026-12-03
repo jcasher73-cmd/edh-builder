@@ -386,8 +386,24 @@ bar's tools still work at any time.
    the commander's colours, the ones this commander's EDHREC decks play put
    first (with how many of its decks run them). Plan cards come from EDHREC's
    best-synergy cards for the commander, leaving out lands and anything in the
-   other categories. Short on lands points to Mana base. Cards already in the
+   other categories, then (since 2026-12-03) a fifth Scryfall search: the
+   most-played cards in the commander's colours with none of the four tags.
+   That backs EDHREC up under a budget, when few of its cards are cheap
+   enough and Complete deck used to fill plan slots with more removal
+   (H.E.R.B.I.E.: 29 / 12 targeted, 9 / 30 plan). With a card price limit
+   on, the limit goes in that search (`usd<=`), as only 21 of its first 175
+   cards were under $1 without it; it is searched again when the limit
+   changes. Short on lands points to Mana base. Cards already in the
    deck are never suggested.
+
+   **Swap N for plan cards** shows when plan cards are short, other
+   categories are over their targets, and the deck has no room for Complete
+   deck to add them. Each swap takes out a card whose categories all stay at
+   their targets without it (from the category furthest over, the card this
+   commander's EDHREC decks play least first; never a multiple-copy card) and
+   adds a plan card in its place. *What it would swap* lists them. With a
+   deck value budget, an added card may cost no more than the money left
+   plus what the cuts free.
 
    **Complete deck (adds N)** fills the deck to 100. Its candidates are the
    full suggestion lists (not just the 10 shown) and, for plan cards, every

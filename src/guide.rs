@@ -223,8 +223,16 @@ impl App {
                     }
                 });
             }
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| self.step_line(ui, narrow, &mut go));
+            // With Build your deck open, its step line goes: the page has
+            // Complete deck, Save and Close itself, and on a phone the line
+            // took four rows above it (James, 2026-12-03).
+            // Step 5's likewise: the Finish page has all of it.
+            let page_has_it = (self.guide.step == Step::Template && self.template_open)
+                || (self.guide.step == Step::Complete && self.deck.is_some());
+            if !page_has_it {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| self.step_line(ui, narrow, &mut go));
+            }
             ui.add_space(5.0);
         });
         // The progress strip: as wide as the share of steps done.
@@ -529,6 +537,64 @@ impl App {
 /// A filled button for the guide's line: what to do now.
 fn action_button(text: &str, colour: egui::Color32) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).strong().color(egui::Color32::WHITE)).fill(colour).rounding(6.0)
+}
+
+impl App {
+    /// Step 5, Finish: the page in place of Cards that work with it (James,
+    /// 2026-12-03). How full the deck is, its Game Changers, its link, Share,
+    /// Buy and Save, the four ways to look at it, and its stats on the page.
+    pub(crate) fn finish_page(&mut self, ui: &mut egui::Ui) {
+        let Some(name) = self.commander.as_ref().map(|c| c.name.clone()) else { return };
+        let colour = theme::step(Step::Complete.number());
+        ui.add(egui::Label::new(RichText::new(format!("Finish: {name}")).heading()).truncate());
+        ui.separator();
+        let count = self.deck.as_ref().map_or(0, |d| d.count());
+        ui.horizontal_wrapped(|ui| {
+            if count == deck::DECK_SIZE {
+                ui.colored_label(theme::good(), format!("✔ {count} / {} cards. Done!", deck::DECK_SIZE));
+            } else if count > deck::DECK_SIZE {
+                ui.colored_label(theme::error(), format!("{count} / {} cards: take out {}.", deck::DECK_SIZE, count - deck::DECK_SIZE));
+            } else {
+                ui.label(format!("{count} / {} cards: fill the rest in Build your deck.", deck::DECK_SIZE));
+                if action(ui, "‹ Build your deck", theme::step(Step::Template.number())).clicked() {
+                    self.go_to_step(Step::Template, ui.ctx());
+                }
+            }
+            let (game_changers, pending) = self.game_changers();
+            crate::stats::game_changer_badge(ui, game_changers, pending);
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| self.deck_link(ui));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            self.share_buy_buttons(ui, true, None);
+            if action(ui, "💾 Save", colour).on_hover_text("Saves it, and gives a link that opens it anywhere").clicked() {
+                self.open_save();
+            }
+        });
+        ui.add_space(4.0);
+        // The deck's four views: each opens Deck view in that layout.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("See the deck:");
+            for (v, label, hint) in [
+                (crate::deckview::View::List, "List", "Grouped text, in columns"),
+                (crate::deckview::View::Table, "Table", "One row per card with every detail"),
+                (crate::deckview::View::Stacks, "Stacks", "Overlapping card pictures, a column per group"),
+                (crate::deckview::View::Grid, "Grid", "Every card's picture"),
+            ] {
+                if ui.button(label).on_hover_text(hint).clicked() {
+                    self.tab = crate::Tab::DeckView;
+                    if self.view.view != v {
+                        self.view.view = v;
+                        self.view.save();
+                    }
+                }
+            }
+        });
+        ui.separator();
+        ui.heading("Stats");
+        self.stats_inline(ui);
+    }
 }
 
 fn action(ui: &mut egui::Ui, text: &str, colour: egui::Color32) -> egui::Response {

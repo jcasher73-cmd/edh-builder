@@ -1217,7 +1217,9 @@ impl App {
                 ui.selectable_value(&mut self.pane, Pane::Commanders, "Commanders");
                 let has_commander = self.commander.is_some();
                 ui.add_enabled_ui(has_commander, |ui| {
-                    ui.selectable_value(&mut self.pane, Pane::Cards, "Cards");
+                    // Step 5 puts the Finish page in this pane.
+                    let label = if self.guide.step == guide::Step::Complete { "Finish" } else { "Cards" };
+                    ui.selectable_value(&mut self.pane, Pane::Cards, label);
                 });
                 let deck_label = match &self.deck {
                     Some(d) => format!("Deck {}/{}", d.count(), deck::DECK_SIZE),
@@ -1234,7 +1236,7 @@ impl App {
         }
         egui::CentralPanel::default().show(ctx, |ui| match self.pane {
             Pane::Commanders => self.commander_panel(ui),
-            Pane::Cards => self.main_panel(ui),
+            Pane::Cards => self.cards_or_finish(ui),
             Pane::Deck => self.deck_panel(ui),
         });
     }
@@ -1653,14 +1655,32 @@ impl App {
         }
     }
 
-    /// The four tag searches behind the template's suggestions, once per
-    /// commander (its colours decide them).
+    /// The card price limit the plan search is narrowed to: Budget on with
+    /// a card limit. Only 21 of the plan search's first 175 cards were under
+    /// $1 (green-white, 2026-12-03), so the limit goes in the search itself.
+    fn plan_search_cap(&self) -> Option<f32> {
+        (self.budget.on && self.budget.card_cap).then_some(self.budget.card_limit)
+    }
+
+    /// What the loaded suggestions are for: the commander (its colours
+    /// decide the searches) and the plan search's price limit.
+    fn suggest_key(&self) -> Option<String> {
+        let cmd = self.commander.as_ref()?;
+        Some(match self.plan_search_cap() {
+            Some(cap) => format!("{}|{cap:.2}", cmd.id),
+            None => cmd.id.clone(),
+        })
+    }
+
+    /// The tag searches and the plan search behind the template's
+    /// suggestions, once per commander and card price limit.
     fn load_template_suggestions(&mut self, ctx: &egui::Context) {
-        let Some(cmd) = &self.commander else { return };
-        self.template_suggest = (cmd.id.clone(), template::Suggestions::Loading);
-        let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        let (Some(cmd), Some(key)) = (&self.commander, self.suggest_key()) else { return };
+        self.template_suggest = (key.clone(), template::Suggestions::Loading);
+        let cap = self.plan_search_cap();
+        let (commander_id, identity, tx, ctx) = (key, cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
-            let result = template::load_suggestions(&identity).await;
+            let result = template::load_suggestions(&identity, cap).await;
             let _ = tx.send(Msg::TemplateSuggestions { commander_id, result });
             ctx.request_repaint();
         });
@@ -1678,7 +1698,7 @@ impl App {
         // The suggestions' prices: Cards by type shows them, and Budget
         // judges the plan cards by them.
         self.request_suggestion_prices(ctx, true);
-        if self.commander.as_ref().is_some_and(|c| c.id != self.template_suggest.0) {
+        if self.suggest_key().is_some_and(|k| k != self.template_suggest.0) {
             self.load_template_suggestions(ctx);
         }
         let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return false };
@@ -1737,7 +1757,7 @@ impl App {
         if self.plan_roles.0 != cmd.id && !plan_pool.is_empty() {
             if let template::Suggestions::Loaded(tagged) = &self.template_suggest.1 {
                 let in_tags: std::collections::HashSet<&str> =
-                    tagged.values().flatten().map(|c| c.name.as_str()).collect();
+                    template::role_tagged(tagged).map(|c| c.name.as_str()).collect();
                 let names: Vec<String> = plan_pool
                     .iter()
                     .filter(|p| !in_tags.contains(p.name.as_str()) && !deck.contains(&p.name))
@@ -1853,6 +1873,13 @@ impl App {
                 template::Edit::MatchLands(n) => self.apply_deck_edit(DeckEdit::LandTarget(n)),
                 template::Edit::Add { id, name, type_line } => self.add_to_deck(id, name, type_line, ctx),
                 template::Edit::AddMany(picks, basics) => self.add_many_to_deck(picks, basics, ctx),
+                template::Edit::Swap(swaps) => {
+                    let (cuts, adds): (Vec<String>, Vec<template::Pick>) = swaps.into_iter().unzip();
+                    for name in cuts {
+                        self.apply_deck_edit(DeckEdit::Remove(name));
+                    }
+                    self.add_many_to_deck(adds, 0, ctx);
+                }
                 template::Edit::OpenManaBase => self.open_mana_base(ctx),
                 template::Edit::RetrySuggestions => self.load_template_suggestions(ctx),
                 template::Edit::ShownComplete => self.guide.show_complete = false,
@@ -2731,7 +2758,7 @@ impl eframe::App for App {
                     .resizable(true)
                     .show(ctx, |ui| self.deck_panel(ui));
             }
-            egui::CentralPanel::default().show(ctx, |ui| self.main_panel(ui));
+            egui::CentralPanel::default().show(ctx, |ui| self.cards_or_finish(ui));
         }
         self.deck_windows(ctx);
         self.guide_after_windows();
@@ -2929,23 +2956,39 @@ impl App {
         ));
     }
 
+    /// The deck's stats, drawn into `ui`: the Stats window, and the Finish
+    /// page.
+    fn stats_inline(&self, ui: &mut egui::Ui) {
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return };
+        let (price, _, as_of, error) = self.deck_price(deck);
+        let note = stats::PriceNote {
+            store: self.price_source.label(),
+            explain: self.price_source.explain(),
+            as_of: as_of.as_deref(),
+            error: error.as_deref(),
+        };
+        stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &price, &note);
+    }
+
+    /// Cards that work with it, or on step 5 the Finish page in its place.
+    fn cards_or_finish(&mut self, ui: &mut egui::Ui) {
+        if self.guide.step == guide::Step::Complete && self.deck.is_some() {
+            self.finish_page(ui);
+        } else {
+            self.main_panel(ui);
+        }
+    }
+
     /// The deck's windows (Version, Stats, Save, Share): on both the builder
     /// and the deck view. Mana base and Build your deck are pages instead
     /// (`mana_base_page`, `template_page`), drawn by `update`.
     fn deck_windows(&mut self, ctx: &egui::Context) {
         self.versions_window(ctx);
-        if let (true, Some(deck), Some(cmd)) = (self.stats_open, &self.deck, &self.commander) {
-            let (price, _, as_of, error) = self.deck_price(deck);
-            let note = stats::PriceNote {
-                store: self.price_source.label(),
-                explain: self.price_source.explain(),
-                as_of: as_of.as_deref(),
-                error: error.as_deref(),
-            };
+        if let (true, Some(cmd)) = (self.stats_open, &self.commander) {
             let mut open = true;
             fit_window(ctx, egui::Window::new(format!("Deck stats: {}", cmd.name)), 420.0)
                 .open(&mut open)
-                .show(ctx, |ui| stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &price, &note));
+                .show(ctx, |ui| self.stats_inline(ui));
             self.stats_open = open;
         }
         self.save_window(ctx);
