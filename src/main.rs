@@ -1883,6 +1883,7 @@ impl App {
                 template::Edit::OpenManaBase => self.open_mana_base(ctx),
                 template::Edit::RetrySuggestions => self.load_template_suggestions(ctx),
                 template::Edit::ShownComplete => self.guide.show_complete = false,
+                template::Edit::Finish => self.go_to_step(guide::Step::Complete, ctx),
             }
         }
         true

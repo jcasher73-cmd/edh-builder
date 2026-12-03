@@ -726,6 +726,8 @@ pub enum Edit {
     RetrySuggestions,
     /// The guide's "Complete automatically" scrolled to Complete deck.
     ShownComplete,
+    /// Go on to the Finish step.
+    Finish,
 }
 
 /// What the window needs for suggestions: the tag searches, how this
@@ -760,13 +762,6 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
     let mut targets = deck.template.unwrap_or_default();
     let before = targets;
 
-    ui.label(
-        RichText::new(
-            "The Command Zone's deckbuilding template (episode 658, 2025). Targets add up to more than 99 on \
-             purpose: a card that does two jobs counts for both. Change any target to suit the deck.",
-        )
-        .weak(),
-    );
     if f.unknown > 0 {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -812,6 +807,13 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
                 edits.push(Edit::MatchLands(lands));
             }
         });
+        ui.add_space(6.0);
+        let finish = egui::Button::new(RichText::new("Finish ›").strong().color(egui::Color32::WHITE))
+            .fill(crate::theme::step(5))
+            .rounding(6.0);
+        if ui.add(finish).on_hover_text("Stats, views, Share and Buy for the deck").clicked() {
+            edits.push(Edit::Finish);
+        }
         ui.separator();
 
         let short: Vec<Category> = Category::ALL.into_iter().filter(|c| f.count(*c) < c.target(&targets)).collect();
