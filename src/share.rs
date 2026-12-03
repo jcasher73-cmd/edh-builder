@@ -85,13 +85,13 @@ impl Format {
                  Takes 10-15 s to download the card images."
             }
             Format::TcgPlayer => {
-                "Paste into TCGplayer's Mass Entry (tcgplayer.com/massentry) to buy the deck; \
+                "Opens TCGplayer's Mass Entry with the deck filled in, to add to your cart; \
                  it picks the cheapest printing of each card."
             }
             Format::CardKingdom => {
                 "Paste into Card Kingdom's Deck Builder (cardkingdom.com/builder), then Add Items to Cart."
             }
-            Format::ManaPool => "Paste into Mana Pool's mass entry (manapool.com, Buy > Mass Entry).",
+            Format::ManaPool => "Opens Mana Pool with the deck ready to add to your cart.",
         }
     }
 
@@ -240,6 +240,43 @@ pub fn render(format: Format, deck: &Deck, commander: &Card, skip_basics: bool) 
     out
 }
 
+/// A link that opens the list in the store's cart, for the buying formats
+/// that take one (James, 2026-12-03). Card Kingdom has no such link.
+/// - Mana Pool: `manapool.com/add-deck?deck=` + the list in base64, the
+///   link its own API hands out (`buy_url` in its OpenAPI spec's
+///   deckCreateResponse, read 2026-12-02).
+/// - TCGplayer: Mass Entry with the list in `c`, lines joined by `||`.
+pub fn cart_url(format: Format, text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    match format {
+        Format::ManaPool => {
+            Some(format!("https://manapool.com/add-deck?deck={}", urlencoding::encode(&base64(lines.join("\n").as_bytes()))))
+        }
+        Format::TcgPlayer => {
+            Some(format!("https://www.tcgplayer.com/massentry?productline=Magic&c={}", urlencoding::encode(&lines.join("||"))))
+        }
+        _ => None,
+    }
+}
+
+/// Standard base64 with padding (not the share link's URL-safe kind).
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// "atraxa-praetors-voice-moxfield.csv"
 pub fn file_name(format: Format, commander: &str) -> String {
     let mut slug = String::new();
@@ -361,6 +398,19 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, deck: &Deck, commander: &Card)
 
     let text = render(state.format, deck, commander, state.skip_basics);
     let name = file_name(state.format, &commander.name);
+    if let Some(url) = cart_url(state.format, &text) {
+        let store = state.format.label();
+        let button = egui::Button::new(
+            RichText::new(format!("🛒 Open a cart on {store}")).size(16.0).strong().color(egui::Color32::WHITE),
+        )
+        .fill(crate::theme::step(5))
+        .rounding(6.0);
+        let hint = format!("Opens {store} in a new tab with this list ready to add to your cart");
+        if ui.add(button).on_hover_text(hint).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        ui.label(RichText::new("Or copy the list below and paste it in yourself.").weak());
+    }
     ui.horizontal(|ui| {
         if ui.button("📋 Copy").clicked() {
             ui.ctx().copy_text(text.clone());
@@ -510,6 +560,23 @@ mod tests {
         // Every row has as many fields as the header (no stray commas).
         let cols = lines[0].split(',').count();
         assert!(lines[2..].iter().all(|l| l.split(',').count() == cols));
+    }
+
+    /// Mana Pool's own example `buy_url` decodes to this list.
+    #[test]
+    fn cart_links() {
+        let list = "1 Fireball\n1 Lightning Bolt\n7 Forest\n";
+        assert_eq!(
+            cart_url(Format::ManaPool, list).unwrap(),
+            "https://manapool.com/add-deck?deck=MSBGaXJlYmFsbAoxIExpZ2h0bmluZyBCb2x0CjcgRm9yZXN0"
+        );
+        assert_eq!(base64(b"a"), "YQ==");
+        assert_eq!(base64(b"ab"), "YWI=");
+        assert_eq!(
+            cart_url(Format::TcgPlayer, "1 Sol Ring\n1 Lim-Dûl's Vault\n").unwrap(),
+            "https://www.tcgplayer.com/massentry?productline=Magic&c=1%20Sol%20Ring%7C%7C1%20Lim-D%C3%BBl%27s%20Vault"
+        );
+        assert_eq!(cart_url(Format::CardKingdom, list), None);
     }
 
     #[test]

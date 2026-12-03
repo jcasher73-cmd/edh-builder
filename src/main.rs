@@ -282,6 +282,9 @@ struct App {
     land_found: (String, manabase::Lands),
 
     stats_open: bool,
+    /// The Save your deck window (step 4), and whether its link was just copied.
+    save_open: bool,
+    save_copied: bool,
     /// The Share window: open, and its format and options.
     share_open: bool,
     share: share::State,
@@ -380,6 +383,8 @@ impl App {
             land_find_at: 0.0,
             land_found: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
+            save_open: false,
+            save_copied: false,
             share_open: false,
             share: share::State::default(),
             import_open: false,
@@ -964,6 +969,7 @@ impl App {
             .open(&mut open)
             .default_height(560.0)
             .show(ctx, |ui| {
+                theme::card_text(ui);
                 edits = manabase::show(
                     ui,
                     deck,
@@ -997,6 +1003,56 @@ impl App {
                 manabase::Edit::Done => self.go_to_step(guide::Step::Template, ctx),
             }
         }
+    }
+
+    /// "Save your deck" (step 4, full or not: James, 2026-12-03): saves it
+    /// in this browser and gives its link. A member gets the short public
+    /// link to the copy in their account (`deck_link`, as on step 5);
+    /// everyone gets the share link, which holds the whole deck and needs
+    /// no account.
+    pub(crate) fn open_save(&mut self) {
+        if let Some(d) = &mut self.deck {
+            let _ = d.save();
+        }
+        self.save_open = true;
+        self.save_copied = false;
+    }
+
+    fn save_window(&mut self, ctx: &egui::Context) {
+        if !self.save_open {
+            return;
+        }
+        let Some(deck) = &self.deck else { return };
+        let (link, count) = (importer::share_link(deck), deck.count());
+        let mut open = true;
+        let mut copy = false;
+        fit_window(ctx, egui::Window::new("Save your deck"), 480.0).open(&mut open).show(ctx, |ui| {
+            ui.label(format!(
+                "Saved in this browser ({count} / {} cards). It's kept here as you build, full or not.",
+                deck::DECK_SIZE
+            ));
+            ui.add_space(6.0);
+            ui.strong("Your deck's link");
+            ui.horizontal_wrapped(|ui| self.deck_link(ui));
+            ui.add_space(6.0);
+            ui.strong("Share link");
+            ui.label(
+                RichText::new("The whole deck is in the link itself: it works without an account, but it's long.")
+                    .weak(),
+            );
+            ui.horizontal(|ui| {
+                copy = ui.button(RichText::new("📋 Copy the share link").strong()).clicked();
+                ui.hyperlink_to("Open it", &link);
+                if self.save_copied {
+                    ui.colored_label(theme::good(), "Copied");
+                }
+            });
+        });
+        if copy {
+            ctx.copy_text(link);
+            self.save_copied = true;
+        }
+        self.save_open = open;
     }
 
     /// Opens the Version window for a deck card, fetching its printings
@@ -1401,6 +1457,7 @@ impl App {
     /// The Cards by type pane (Building the Deck, and beside the deck view):
     /// returns the card whose + was clicked.
     fn cards_by_type(&self, ui: &mut egui::Ui) -> Option<bytype::Row> {
+        theme::card_text(ui);
         let deck = self.deck.as_ref()?;
         let groups = match &self.suggestions {
             SuggestState::Edhrec { lists, .. } => {
@@ -1592,12 +1649,22 @@ impl App {
         let mut open = true;
         let mut edits = Vec::new();
         let mut cards_pane = self.build_cards_pane;
+        let mut save = false;
         fit_window(ctx, egui::Window::new(format!("Building the Deck: {}", cmd.name)), 960.0)
             .open(&mut open)
             .default_height(640.0)
             .show(ctx, |ui| {
-                let (game_changers, pending) = self.game_changers();
-                stats::game_changer_badge(ui, game_changers, pending);
+                theme::card_text(ui);
+                // Here too, not only on the step bar: on a phone this
+                // window lies over the bar.
+                ui.horizontal_wrapped(|ui| {
+                    let button = egui::Button::new(RichText::new("💾 Save your deck").strong().color(egui::Color32::WHITE))
+                        .fill(theme::step(5))
+                        .rounding(6.0);
+                    save = ui.add(button).on_hover_text("Saves it, and gives a link that opens it anywhere").clicked();
+                    let (game_changers, pending) = self.game_changers();
+                    stats::game_changer_badge(ui, game_changers, pending);
+                });
                 ui.add_space(2.0);
                 let rule = self.budget_rule();
                 let keep = |id: &str| rule.is_none_or(|r| r.allows(self.budget_price(id)));
@@ -1648,6 +1715,9 @@ impl App {
             });
         self.template_open = open;
         self.build_cards_pane = cards_pane;
+        if save {
+            self.open_save();
+        }
         for edit in edits {
             match edit {
                 template::Edit::Targets(t) => {
@@ -1931,6 +2001,7 @@ impl App {
     }
 
     fn commander_panel(&mut self, ui: &mut egui::Ui) {
+        theme::card_text(ui);
         ui.heading("1. Pick a commander");
         ui.add_space(4.0);
 
@@ -2034,6 +2105,7 @@ impl App {
     }
 
     fn main_panel(&mut self, ui: &mut egui::Ui) {
+        theme::card_text(ui);
         let Some(cmd) = &self.commander else {
             ui.vertical_centered(|ui| {
                 ui.add_space(120.0);
@@ -2079,6 +2151,19 @@ impl App {
         }
 
         ui.separator();
+        // Step 2 is only the budget: the suggestions wait for it (James,
+        // 2026-12-03: "do not show cards on Budget tab").
+        if self.guide.step == guide::Step::Budget {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.heading("Pick your budget settings, then press Next.");
+                ui.label(
+                    RichText::new("The budget question is in the step bar above. Cards that work with this commander show from the next steps.")
+                        .weak(),
+                );
+            });
+            return;
+        }
         ui.heading("Cards that work with it");
         ui.label(RichText::new("Step 4 by hand: click + to add a card to the deck.").weak());
 
@@ -2704,6 +2789,7 @@ impl App {
             self.stats_open = open;
         }
         self.template_window(ctx);
+        self.save_window(ctx);
         if let (true, Some(deck), Some(cmd)) = (self.share_open, &self.deck, &self.commander) {
             let mut open = true;
             fit_window(ctx, egui::Window::new(format!("Share: {}", cmd.name)), 460.0)

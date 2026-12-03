@@ -362,15 +362,27 @@ pub async fn load_rocks(identity: &[String]) -> Result<Vec<Card>, String> {
     scryfall::search(&rocks_query(identity)).await.map(|p| p.data)
 }
 
-/// What an MDFC's front is: "Instant", "Creature", or "Land" for a Pathway.
-fn front_kind(type_line: &str) -> String {
+/// The front face's card types: "Instant", "Creature", "Land".
+fn front_types(type_line: &str) -> &str {
     let front = type_line.split(" // ").next().unwrap_or(type_line);
-    let types = front.split(" — ").next().unwrap_or(front).trim();
-    if types == "Land" {
-        "Land on both sides".to_string()
-    } else {
-        format!("{types} / land")
-    }
+    front.split(" — ").next().unwrap_or(front).trim()
+}
+
+/// A land on both sides (the Pathways): its own section, apart from the
+/// spell // land MDFCs (James, 2026-12-03), and counted as a land.
+fn is_pathway(type_line: &str) -> bool {
+    front_types(type_line) == "Land"
+}
+
+/// What a spell // land MDFC's front is: "Instant / land".
+fn front_kind(type_line: &str) -> String {
+    format!("{} / land", front_types(type_line))
+}
+
+/// "Sea Gate Restoration" for "Sea Gate Restoration // Sea Gate, Reborn":
+/// the whole name doesn't fit a row (and once widened the window).
+fn front_name(name: &str) -> &str {
+    name.split(" // ").next().unwrap_or(name)
 }
 
 /// Every colour of the card is one of the commander's.
@@ -487,14 +499,17 @@ pub fn show(
             .exact_width(200.0)
             .show_inside(ui, |ui| {
                 ui.strong(added_title(deck));
-                egui::ScrollArea::vertical().id_salt("mana-base-added").show(ui, |ui| added(ui, deck, &mut edits));
+                egui::ScrollArea::vertical()
+                    .id_salt("mana-base-added")
+                    .scroll_bar_visibility(NO_BAR)
+                    .show(ui, |ui| added(ui, deck, &mut edits));
             });
     } else {
-        egui::CollapsingHeader::new(added_title(deck))
-            .id_salt("mana-base-added")
-            .show(ui, |ui| egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| added(ui, deck, &mut edits)));
+        egui::CollapsingHeader::new(added_title(deck)).id_salt("mana-base-added").show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(160.0).scroll_bar_visibility(NO_BAR).show(ui, |ui| added(ui, deck, &mut edits))
+        });
     }
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    egui::ScrollArea::vertical().scroll_bar_visibility(NO_BAR).show(ui, |ui| {
         if find.on() {
             found_lands(ui, deck, &mut edits, found, &keep, price);
             ui.separator();
@@ -575,42 +590,41 @@ pub fn show(
             }
         }
 
-        // (Each heading is drawn inside its arm: a list the filter empties
-        // leaves out its heading too.)
+        // Pathways and MDFCs come from one search, so they load together.
         match mdfcs {
             Lands::NotLoaded | Lands::Loading => {
-                ui.strong("MDFCs");
+                ui.strong("Pathways and MDFCs");
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Finding MDFCs in your colours…");
+                    ui.label("Finding Pathways and MDFCs in your colours…");
                 });
                 ui.add_space(10.0);
             }
             Lands::Failed(e) => {
-                ui.strong("MDFCs");
-                ui.colored_label(crate::theme::error(), format!("Couldn't find MDFCs: {e}"));
+                ui.strong("Pathways and MDFCs");
+                ui.colored_label(crate::theme::error(), format!("Couldn't find Pathways and MDFCs: {e}"));
                 if ui.button("Try again").clicked() {
                     edits.push(Edit::ReloadMdfcs);
                 }
                 ui.add_space(10.0);
             }
             Lands::Loaded(cards) => {
-                let items: Vec<Item> = cards
+                let (paths, spells): (Vec<&Card>, Vec<&Card>) = cards
                     .iter()
                     .filter(|c| keep(&c.id))
+                    .partition(|c| c.type_line.as_deref().is_some_and(is_pathway));
+                let paths: Vec<Item> = paths.into_iter().map(Item::from_card).collect();
+                let spells: Vec<Item> = spells
+                    .into_iter()
                     .map(|c| Item { detail: c.type_line.as_deref().map(front_kind), ..Item::from_card(c) })
                     .collect();
-                if !find.hides(&items) {
-                    ui.strong("MDFCs");
-                    if cards.is_empty() {
-                        ui.label(RichText::new("None fit: every MDFC with a land side has a colour.").weak());
-                    } else {
-                        let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                        let title = format!("{} in your colours, most played first ({in_deck} in deck)", items.len());
-                        collapsing(ui, deck, &mut edits, &find, "mdfcs", title, &items, price);
-                    }
-                    ui.add_space(10.0);
-                }
+                let about = "A land on both sides: choose its colour as you play it. Counted as lands. Most played first.";
+                let none = "None fit: every Pathway has two colours, both needed in your commander's.";
+                section(ui, deck, &mut edits, &find, "Pathways", about, &paths, None, none, price);
+                let about = "A spell on the front, a land on the back. Not counted as lands, since you'll often \
+                             cast the spell. Most played first.";
+                let none = "None fit: every MDFC with a land side has a colour.";
+                section(ui, deck, &mut edits, &find, "MDFCs", about, &spells, None, none, price);
             }
         }
 
@@ -640,13 +654,8 @@ pub fn show(
                         detail: Some(format!("in {:.0}% of decks", cv.inclusion() * 100.0)),
                     })
                     .collect();
-                if !find.hides(&items) {
-                    ui.strong("Utility lands");
-                    let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                    let title = format!("Top {} for this commander on EDHREC ({in_deck} in deck)", items.len());
-                    collapsing(ui, deck, &mut edits, &find, "utility-lands", title, &items, price);
-                    ui.add_space(10.0);
-                }
+                let about = format!("The top {} for this commander on EDHREC.", items.len());
+                section(ui, deck, &mut edits, &find, "Utility lands", &about, &items, None, "", price);
             }
         }
 
@@ -668,23 +677,21 @@ pub fn show(
             Lands::Loaded(cards) => {
                 let items: Vec<Item> =
                     cards.iter().filter(|c| keep(&c.id)).take(ROCK_COUNT).map(Item::from_card).collect();
-                if !find.hides(&items) {
-                    ui.strong("Mana rocks");
-                    let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
-                    let title = format!("Top {} for your colours, most played first ({in_deck} in deck)", items.len());
-                    if let Some(header) =
-                        collapsing(ui, deck, &mut edits, &find, "mana-rocks", title, &items, price)
-                    {
-                        header.on_hover_text(
-                            "Most played across all Commander decks that can use these colours, not just this commander's.",
-                        );
-                    }
-                }
+                let about = format!(
+                    "The top {} for your colours: most played across all Commander decks that can use them, \
+                     not just this commander's.",
+                    items.len()
+                );
+                section(ui, deck, &mut edits, &find, "Mana rocks", &about, &items, None, "", price);
             }
         }
     });
     edits
 }
+
+/// The window's scroll areas show no bar (James, 2026-12-03); the wheel, a
+/// drag or a swipe still scrolls them.
+const NO_BAR: egui::scroll_area::ScrollBarVisibility = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
 
 /// The total-lands slider, how far the deck is from it, and the fill button.
 fn land_target(ui: &mut egui::Ui, deck: &Deck, identity: &[String], edits: &mut Vec<Edit>) {
@@ -743,37 +750,52 @@ fn section(
         return;
     }
     let shown: Vec<&Item> = items.iter().filter(|i| find.hit(&i.name)).collect();
-    ui.strong(title);
-    if !about.is_empty() {
-        ui.label(RichText::new(about).weak());
-    }
-    if items.is_empty() {
-        ui.label(RichText::new(empty_note).weak());
-        ui.add_space(10.0);
-        return;
-    }
-    if let Some(label) = all_label.filter(|_| !find.on()) {
-        let mut all = items.iter().all(|i| deck.contains(&i.name));
-        if ui.checkbox(&mut all, format!("{label} ({})", items.len())).changed() {
-            for i in items {
-                match (all, deck.contains(&i.name)) {
-                    (true, false) => edits.push(add(i)),
-                    (false, true) => edits.push(Edit::Remove(i.name.clone())),
-                    _ => {}
+    // Each land type folds: click its name to see the cards (James,
+    // 2026-12-03). How many are in the deck shows on the closed header, and
+    // a search opens every type with a match.
+    let in_deck = items.iter().filter(|i| deck.contains(&i.name)).count();
+    let header = if items.is_empty() {
+        RichText::new(title).strong()
+    } else if in_deck > 0 {
+        RichText::new(format!("{title}   ({in_deck} of {} in deck)", items.len())).strong()
+    } else {
+        RichText::new(format!("{title}   ({})", items.len())).strong()
+    };
+    egui::CollapsingHeader::new(header).id_salt(title).open(find.on().then_some(true)).show(ui, |ui| {
+        if !about.is_empty() {
+            ui.label(RichText::new(about).weak());
+        }
+        if items.is_empty() {
+            ui.label(RichText::new(empty_note).weak());
+            return;
+        }
+        if let Some(label) = all_label.filter(|_| !find.on()) {
+            let mut all = items.iter().all(|i| deck.contains(&i.name));
+            if ui.checkbox(&mut all, format!("{label} ({})", items.len())).changed() {
+                for i in items {
+                    match (all, deck.contains(&i.name)) {
+                        (true, false) => edits.push(add(i)),
+                        (false, true) => edits.push(Edit::Remove(i.name.clone())),
+                        _ => {}
+                    }
                 }
             }
         }
-    }
-    ui.indent(title, |ui| rows(ui, deck, edits, &shown, price));
-    ui.add_space(10.0);
+        rows(ui, deck, edits, &shown, price);
+    });
+    ui.add_space(4.0);
 }
 
 fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[&Item], price: Price) {
     for &i in items {
-        ui.horizontal(|ui| {
+        // Wrapped, so a long row breaks onto a second line instead of
+        // widening the window.
+        ui.horizontal_wrapped(|ui| {
             let mut on = deck.contains(&i.name);
             let image = i.image.clone();
-            let resp = ui.checkbox(&mut on, &i.name).on_hover_ui(move |ui| {
+            let full = i.name.clone();
+            let resp = ui.checkbox(&mut on, front_name(&i.name)).on_hover_ui(move |ui| {
+                ui.label(&full);
                 ui.add(egui::Image::new(image.as_str()).max_width(240.0));
             });
             if resp.changed() {
@@ -807,7 +829,9 @@ fn added(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>) {
             if ui.small_button("×").on_hover_text("Take it out of the deck").clicked() {
                 edits.push(Edit::Remove(c.name.clone()));
             }
-            ui.label(&c.name);
+            // Front face only, and cut short to the column: a whole MDFC
+            // name here pushed the window wider (the bug of 2026-12-03).
+            ui.add(egui::Label::new(front_name(&c.name)).truncate()).on_hover_text(&c.name);
         });
     }
     let basics: u32 = deck.basics.values().sum();
@@ -818,29 +842,6 @@ fn added(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>) {
     if !any && basics == 0 {
         ui.label(RichText::new("None yet: tick lands to add them.").weak());
     }
-}
-
-/// A folded list (MDFCs, utility lands, rocks). While searching: only the
-/// matches, unfolded, or "No match" for none. The header, when drawn.
-#[allow(clippy::too_many_arguments)]
-fn collapsing(
-    ui: &mut egui::Ui,
-    deck: &Deck,
-    edits: &mut Vec<Edit>,
-    find: &Filter,
-    id: &str,
-    title: String,
-    items: &[Item],
-    price: Price,
-) -> Option<egui::Response> {
-    let shown: Vec<&Item> = items.iter().filter(|i| find.hit(&i.name)).collect();
-    if shown.is_empty() {
-        ui.label(RichText::new("No match").weak());
-        return None;
-    }
-    let open = find.on().then_some(true);
-    let resp = egui::CollapsingHeader::new(title).id_salt(id).open(open).show(ui, |ui| rows(ui, deck, edits, &shown, price));
-    Some(resp.header_response)
 }
 
 /// The search's own results: every land in the colours, from Scryfall.
@@ -957,7 +958,9 @@ mod tests {
         assert_eq!(mdfc_query(&[]), "is:mdfc t:land legal:commander id<=c");
         assert_eq!(front_kind("Sorcery // Land"), "Sorcery / land");
         assert_eq!(front_kind("Creature — Elf Druid // Land"), "Creature / land");
-        assert_eq!(front_kind("Land // Land"), "Land on both sides");
+        assert!(is_pathway("Land // Land") && !is_pathway("Sorcery // Land"));
+        assert_eq!(front_name("Hengegate Pathway // Mistgate Pathway"), "Hengegate Pathway");
+        assert_eq!(front_name("Command Tower"), "Command Tower");
     }
 
     /// Hits Scryfall: `cargo test -- --ignored`.
@@ -967,6 +970,66 @@ mod tests {
         let green = scryfall::block(load_mdfcs(&id("G"))).unwrap();
         assert!(green.len() >= 8, "only {}", green.len());
         assert!(green.iter().all(|c| fits(&c.color_identity, &id("G"))));
+    }
+
+    fn card(id: &str, name: &str, type_line: &str) -> Card {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "type_line": type_line, "color_identity": ["U"]
+        }))
+        .unwrap()
+    }
+
+    /// Lays the window out headless at its usual 640 px, with long MDFC
+    /// names in the deck and in an open list, and returns its width.
+    fn window_width(find: &str) -> f32 {
+        let mdfcs = Lands::Loaded(vec![
+            card("1", "Sea Gate Restoration // Sea Gate, Reborn", "Sorcery // Land"),
+            card("2", "Agadeem's Awakening // Agadeem, the Undercrypt", "Sorcery // Land"),
+            card("3", "Hengegate Pathway // Mistgate Pathway", "Land // Land"),
+        ]);
+        let mut deck = Deck::new("c", "Cmd");
+        deck.add("1", "Sea Gate Restoration // Sea Gate, Reborn", Some("Sorcery // Land".into()));
+        deck.add("2", "Agadeem's Awakening // Agadeem, the Undercrypt", Some("Sorcery // Land".into()));
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            ..Default::default()
+        };
+        let mut width = 0.0;
+        let mut text = find.to_string();
+        for _ in 0..4 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                let r = egui::Window::new("Mana base").default_width(640.0).default_height(560.0).show(ctx, |ui| {
+                    crate::theme::card_text(ui);
+                    show(
+                        ui,
+                        &deck,
+                        &id("WUBG"),
+                        &Lands::Loaded(Vec::new()),
+                        &mdfcs,
+                        &Lands::Loaded(Vec::new()),
+                        Some(&[]),
+                        None,
+                        &|_: &str| Some(1.25),
+                        &mut text,
+                        &Lands::Loaded(Vec::new()),
+                    )
+                });
+                width = r.map(|r| r.response.rect.width()).unwrap_or_default();
+            });
+        }
+        width
+    }
+
+    /// Adding an MDFC used to push the window wider than it was opened
+    /// (James, 2026-12-03): its long "front // back" name didn't fit the
+    /// 200 px list of lands in the deck, nor a row of the lists.
+    #[test]
+    fn long_mdfc_names_dont_widen_the_window() {
+        for find in ["", "gate"] {
+            let w = window_width(find);
+            assert!(w <= 660.0, "window grew to {w} px (search {find:?})");
+        }
     }
 
     #[test]

@@ -382,6 +382,12 @@ impl App {
                         self.pane = Pane::Cards;
                     }
                 }
+                // Full or not, the deck can be saved and linked from here.
+                let save = action(ui, "💾 Save your deck", theme::step(Step::Complete.number()))
+                    .on_hover_text("Saves it, and gives a link that opens it anywhere");
+                if save.clicked() {
+                    self.open_save();
+                }
                 let (game_changers, pending) = self.game_changers();
                 crate::stats::game_changer_badge(ui, game_changers, pending);
                 next_button(ui, go);
@@ -424,7 +430,7 @@ impl App {
     /// gets a public link by itself, the first time step 5 shows it (with
     /// a button to make it private again); anyone else is told signing up
     /// would do that.
-    fn deck_link(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn deck_link(&mut self, ui: &mut egui::Ui) {
         let Some(slug) = self.deck.as_ref().map(|d| d.slug()) else { return };
         let ctx = ui.ctx().clone();
         if !self.account.signed_in() {

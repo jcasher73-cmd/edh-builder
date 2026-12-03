@@ -233,6 +233,11 @@ bar's tools still work at any time.
    deck and the Mana base. The settings are remembered.
    The commander's picture above the list is a small thumbnail in the web
    version (full size on the desktop); click it to enlarge or shrink it.
+   On the guide's Budget step the list isn't shown, only a line saying to
+   pick the budget settings and press Next (2026-12-03).
+   The screens where you pick cards (the commander list, this list,
+   Building the Deck, Mana base) use larger text than the rest:
+   `theme::card_text`, 15 px against egui's 12.5.
 3. **Your deck** (right-hand panel). Click **+** next to any suggestion to add
    it; a card already in shows ✓ (one copy of each, Commander's singleton
    rule). Cards whose text allows more (Relentless Rats, Tempest Hawk,
@@ -276,13 +281,21 @@ bar's tools still work at any time.
      lands)* and *Verge lands*.
    - *Fetch lands* that find at least one of the commander's colours, with an
      "Add all" box: mono-green gets all four that find a Forest.
-   - *MDFCs*: every modal double-faced card with a land side (spell // land,
-     and the land // land Pathways) inside the commander's colours, most
-     played first, in a drop-down.
-   - *Utility lands*: a drop-down of EDHREC's ten most played for this commander.
-   - *Mana rocks*: a drop-down of the 20 most played rocks in the commander's
+   - *Pathways*: the land // land modal double-faced cards (counted as
+     lands), apart from the MDFCs since 2026-12-03.
+   - *MDFCs*: the spell // land modal double-faced cards inside the
+     commander's colours, most played first (not counted as lands).
+   - *Utility lands*: EDHREC's ten most played for this commander.
+   - *Mana rocks*: the 20 most played rocks in the commander's
      colours (across all Commander decks, via Scryfall Tagger's `mana-rock`
      tag; sacrifice altars, which the tag also covers, are left out).
+   Every land type folds: click its name to open it (James, 2026-12-03).
+   A closed type shows how many it has and how many are in the deck, and a
+   search opens every type with a match. The window has no scroll bar (the
+   wheel or a swipe scrolls it), and double-faced cards show their front
+   name only, the whole name on hover: a long one in the "Lands in your
+   deck" column used to push the window to nearly the screen's width
+   (`long_mdfc_names_dont_widen_the_window` measures it).
    With **Budget: Yes**, every section shows only cards within budget, and
    the rocks and utility lands are the most played ones that are.
    Every land and rock shows its price beside it (non-foil, at the chosen
@@ -308,6 +321,11 @@ bar's tools still work at any time.
    Star City Games publishes no price list and bars automated searches, so
    instead each card's Version window has a **Look up on Star City Games**
    link that opens its search in your browser.
+
+   **💾 Save your deck** (step 4's line and the top of Building the Deck,
+   full deck or not; 2026-12-03) saves it and opens a window with its
+   link: a member's short public link (as on step 5) and, for anyone, the
+   share link that holds the whole deck.
 
    **Building the Deck…** (step 3 of the guide; it was *Template…*) is one
    window with two panes, side by side (one at a time, by tabs, on a phone):
@@ -404,7 +422,11 @@ bar's tools still work at any time.
    - *Deck image*: every card's picture in one JPEG, ten across, commander
      first, one of each basic type (about 1.5 MB, 10-15 s to make).
    - *TCGplayer*, *Card Kingdom* (Deck Builder), *Mana Pool* (mass entry):
-     `1 Sol Ring` lists to buy the deck, basics left out.
+     `1 Sol Ring` lists to buy the deck, basics left out. Mana Pool and
+     TCGplayer also get **🛒 Open a cart on …**, which opens the store in a
+     new tab with the list filled in: Mana Pool's `add-deck?deck=<base64>`
+     link (the one its API hands out) and TCGplayer's Mass Entry with the
+     list in `c=`, lines joined by `||`. Card Kingdom has no such link.
    Cards are written at the printing and finish picked for them; basics
    (which have no printing here) by name only.
 

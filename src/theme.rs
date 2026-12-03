@@ -75,6 +75,20 @@ pub fn apply(ctx: &egui::Context, scheme: Scheme) {
     ctx.set_theme(if scheme == Scheme::Light { egui::Theme::Light } else { egui::Theme::Dark });
 }
 
+/// Larger text for the screens where you pick cards (James, 2026-12-03:
+/// "increase font size for all card selection screens"): the commander
+/// list, Cards that work with it, Building the Deck (Template and Cards by
+/// type) and Mana base. Applies to `ui` and what's drawn inside it only.
+/// egui's own sizes are 12.5 body/button, 9 small, 18 heading.
+pub fn card_text(ui: &mut egui::Ui) {
+    use egui::{FontId, TextStyle};
+    let styles = &mut ui.style_mut().text_styles;
+    styles.insert(TextStyle::Body, FontId::proportional(15.0));
+    styles.insert(TextStyle::Button, FontId::proportional(15.0));
+    styles.insert(TextStyle::Small, FontId::proportional(11.5));
+    styles.insert(TextStyle::Heading, FontId::proportional(21.0));
+}
+
 fn save(scheme: Scheme) {
     if let Ok(json) = serde_json::to_vec(&scheme) {
         let _ = storage::write(KEY, &json);
