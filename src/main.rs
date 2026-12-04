@@ -2191,9 +2191,11 @@ impl App {
         }
     }
 
-    /// The Theme field: EDHREC's themes, most decks first, with a filter.
-    /// A button and a popup rather than a ComboBox: egui 0.29's ComboBox
-    /// closes on any click, so its filter box couldn't be typed in.
+    /// The Theme field: EDHREC's themes, most decks first, in a drop-down,
+    /// and a filter box for them on its own line under it. The filter was
+    /// inside the drop-down and took the focus as it opened, so on a phone
+    /// the keyboard came up over the list being picked from (James,
+    /// 2026-12-04: "separate the text search from the drop down").
     fn theme_field(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Theme:");
@@ -2222,19 +2224,13 @@ impl App {
                         ui.colored_label(theme::error(), format!("Couldn't load themes: {e}"));
                     }
                     Some(Ok(list)) => {
-                        let filter_box = touch_keyboard::note(ui.add(
-                            egui::TextEdit::singleline(&mut self.theme_filter)
-                                .hint_text("type to filter, e.g. tokens")
-                                .desired_width(210.0),
-                        ));
-                        // Ready to type as soon as the list opens.
-                        if !filter_box.has_focus() && self.theme_filter.is_empty() {
-                            filter_box.request_focus();
+                        let filter = self.theme_filter.trim().to_lowercase();
+                        if !filter.is_empty() {
+                            ui.label(RichText::new(format!("Themes with \u{201c}{}\u{201d}:", self.theme_filter.trim())).weak());
                         }
                         if ui.selectable_label(self.theme.is_none(), "Any theme").clicked() {
                             chosen = Some(None);
                         }
-                        let filter = self.theme_filter.to_lowercase();
                         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                             for t in list.iter().filter(|t| t.name.to_lowercase().contains(&filter)) {
                                 let on = self.theme.as_ref().is_some_and(|(_, s)| *s == t.slug);
@@ -2252,6 +2248,14 @@ impl App {
                 ui.memory_mut(|m| m.close_popup());
             }
         });
+        // The filter, apart from the list: type, then open Theme to pick.
+        if matches!(self.themes, Some(Ok(_))) {
+            touch_keyboard::note(ui.add(
+                egui::TextEdit::singleline(&mut self.theme_filter)
+                    .hint_text("filter themes, e.g. tokens")
+                    .desired_width(f32::INFINITY),
+            ));
+        }
     }
 
     fn commander_panel(&mut self, ui: &mut egui::Ui) {

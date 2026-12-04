@@ -89,10 +89,22 @@ mod imp {
 }
 
 /// Records a text field's place; returns the response for chaining.
+/// A field with something else on top of it (an open drop-down's list) isn't
+/// recorded: a tap on that list mustn't bring up the keyboard for the field
+/// underneath (James, 2026-12-04: the keyboard "interfering with the
+/// selection" of a theme on the commander screen).
 pub fn note(response: egui::Response) -> egui::Response {
     #[cfg(target_arch = "wasm32")]
-    imp::note(response.rect);
+    if !covered(&response) {
+        imp::note(response.rect);
+    }
     response
+}
+
+/// Whether another layer (a popup, a window) lies over the field's middle.
+#[cfg(target_arch = "wasm32")]
+fn covered(response: &egui::Response) -> bool {
+    response.ctx.layer_id_at(response.rect.center()).is_some_and(|top| top != response.layer_id)
 }
 
 /// Call at the start of every frame.
