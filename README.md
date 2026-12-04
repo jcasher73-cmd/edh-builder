@@ -233,6 +233,29 @@ step's button is filled with it, the bar is tinted with it, and a strip
 along the bar's bottom fills as steps get done. Only the step you're on is
 open.
 
+**Two commanders** (`partner.rs`, 2026-12-04): a commander with
+*Partner*, *Partner with X*, a *Partner—group* (Friends forever,
+Character select, Father & son, Survivors), *Choose a Background* or
+*Doctor's companion*, or that is a *Time Lord Doctor*, gets a section under
+its card: what it can pair with, and **Choose a partner / Background**, a
+list of the cards it may have (most played first, with a filter: any other
+commander with plain Partner, 57 on 2026-12-04; just X; another of the
+same group, which Scryfall also tags plain Partner, so the rules text
+decides; any of the 30 Backgrounds; any of the 17 Doctors for a companion,
+or the 27 companions for a Doctor), each with **+ Add**. The one chosen shows there with
+**Remove**, and is kept in the deck's file (`partner`). It sits in the
+command zone beside the commander everywhere: the deck panel, the deck
+view, the deck picture and every export (the second line, in Moxfield's and
+Archidekt's command zone). It counts toward the 100, its colours join the
+commander's (basics, Mana base, the Template's searches, the colour
+warnings), and its price and Game Changer status count too. EDHREC's
+suggestions come from the pair's own page (`commanders/<one>-<other>`:
+two partners in alphabetical order, a Background second; EDHREC redirects
+the other order), or the commander's own if the pair has none. An imported
+list's second commander becomes the partner: the commander's Partner with
+card wherever it is listed, or the one card that has Partner (or is a
+Background); with two candidates neither is guessed.
+
 **Step 3, Pick a theme** (2026-12-04) is a page of the commander's
 themes on EDHREC (its page's `panels.taglinks`: Syr Konrad has 76, from
 Mill in 440 decks down to themes of a single deck), most decks first, the

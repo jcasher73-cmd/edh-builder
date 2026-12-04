@@ -69,11 +69,12 @@ impl Format {
             }
             Format::MoxfieldText => {
                 "Paste into Moxfield's Bulk Edit (or a new deck's import box). Keeps set, number and foil. \
-                 The commander is the first line: in Bulk Edit, move it to the Commanders board."
+                 The commander is the first line (its partner or Background the second): in Bulk Edit, move \
+                 them to the Commanders board."
             }
             Format::Archidekt => {
                 "Paste into Archidekt's import. Keeps set, number, foil, and each card's template \
-                 category; the commander lands in the command zone."
+                 category; the commander (and any partner or Background) lands in the command zone."
             }
             Format::Plain => "Card names only, commander first. Works almost anywhere: EDHREC, TappedOut, MTGGoldfish, chat.",
             Format::Link => {
@@ -135,6 +136,17 @@ fn lines(deck: &Deck, commander: &Card, skip_basics: bool) -> Vec<Line> {
         finish: None,
         category: "Commander{top}".into(),
     }];
+    // A partner or Background: the second line, in the command zone too.
+    if let Some(p) = &deck.partner {
+        out.push(Line {
+            count: 1,
+            name: p.name.clone(),
+            set: p.set.clone(),
+            number: p.collector_number.clone(),
+            finish: None,
+            category: "Commander{top}".into(),
+        });
+    }
     for (_, cards) in deck.grouped() {
         for c in cards {
             let category = match crate::template::primary(c.roles.as_ref()) {

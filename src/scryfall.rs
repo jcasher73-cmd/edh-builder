@@ -44,6 +44,10 @@ pub struct Card {
     /// Scryfall keeps this current; 53 cards on 2026-11-29.
     #[serde(default)]
     pub game_changer: bool,
+    /// Its keyword abilities: "Flying", "Partner", "Partner with" (a card
+    /// with Partner with has both).
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -199,6 +203,32 @@ pub async fn search(query: &str) -> Result<SearchPage, String> {
     Ok(net::get_json(&url).await?.unwrap_or_default())
 }
 
+/// The commander search box's predictions: the query for commanders with a
+/// word in their name starting with what's typed ("konr" and "syr kon" both
+/// find Syr Konrad, the Grim). `None` for text that isn't a plain name (two
+/// letters at least; Scryfall syntax like `o:tokens` is left alone).
+pub fn commander_name_query(text: &str) -> Option<String> {
+    let text = text.trim().to_lowercase();
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, ' ' | ',' | '\'' | '-');
+    if text.chars().filter(|c| c.is_alphanumeric()).count() < 2 || !text.chars().all(plain) {
+        return None;
+    }
+    // A space in the name pattern would end it; any one character stands in.
+    let pattern: String = text.split_whitespace().collect::<Vec<_>>().join(".");
+    Some(format!("is:commander legal:commander name:/\\b{pattern}/"))
+}
+
+/// How many predictions the commander search box shows.
+pub const PREDICTIONS: usize = 8;
+
+/// The commander search box's predictions for `text`, most played first.
+pub async fn commander_predictions(text: &str) -> Result<Vec<Card>, String> {
+    let Some(q) = commander_name_query(text) else { return Ok(Vec::new()) };
+    let mut cards = search(&q).await?.data;
+    cards.truncate(PREDICTIONS);
+    Ok(cards)
+}
+
 /// One random card matching `query`, chosen by Scryfall from every match (not
 /// just the first page). `Ok(None)` if nothing matches.
 pub async fn random(query: &str) -> Result<Option<Card>, String> {
@@ -213,6 +243,27 @@ pub fn block<T>(f: impl std::future::Future<Output = T>) -> T {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn commander_name_queries() {
+        use super::commander_name_query as q;
+        assert_eq!(q("Konr").as_deref(), Some("is:commander legal:commander name:/\\bkonr/"));
+        assert_eq!(q("  syr   kon ").as_deref(), Some("is:commander legal:commander name:/\\bsyr.kon/"));
+        assert_eq!(q("Praetors' V").as_deref(), Some("is:commander legal:commander name:/\\bpraetors'.v/"));
+        assert_eq!(q("a"), None, "too short");
+        assert_eq!(q("o:tokens"), None, "Scryfall syntax");
+        assert_eq!(q("t:dragon c>=2"), None);
+    }
+
+    /// Hits Scryfall: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_commander_predictions() {
+        let found = super::block(super::commander_predictions("syr kon")).unwrap();
+        assert_eq!(found.first().map(|c| c.name.as_str()), Some("Syr Konrad, the Grim"));
+        let many = super::block(super::commander_predictions("at")).unwrap();
+        assert_eq!(many.len(), super::PREDICTIONS);
+    }
+
     /// Hits Scryfall: `cargo test -- --ignored`. The random pick obeys the
     /// query, and a query nothing matches gives `None`, not an error.
     #[test]

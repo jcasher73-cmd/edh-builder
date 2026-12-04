@@ -77,8 +77,9 @@ pub fn price(deck: &Deck, lookup: impl Fn(&str, &str) -> Lookup) -> Price {
     let mut p = Price::default();
     let mut priced: Vec<(String, f32)> = Vec::new();
     let commander = (deck.commander_name.as_str(), deck.commander_id.as_str(), "nonfoil", 1);
+    let partner = deck.partner.iter().map(|p| (p.name.as_str(), p.id.as_str(), "nonfoil", 1));
     let cards = deck.cards.iter().map(|c| (c.name.as_str(), c.id.as_str(), c.finish(), c.copies));
-    for (name, id, finish, copies) in std::iter::once(commander).chain(cards) {
+    for (name, id, finish, copies) in std::iter::once(commander).chain(partner).chain(cards) {
         match lookup(id, finish) {
             Lookup::Loading => p.loading += 1,
             Lookup::NoPrice => p.unpriced.push(name.to_string()),
@@ -162,6 +163,9 @@ pub fn compute(deck: &Deck, commander_gc: bool) -> Stats {
 
     if commander_gc {
         s.game_changers.push(deck.commander_name.clone());
+    }
+    if let Some(p) = deck.partner.as_ref().filter(|p| p.game_changer) {
+        s.game_changers.push(p.name.clone());
     }
     let mut salts: Vec<(String, f32)> = Vec::new();
     match deck.commander_salt {

@@ -28,6 +28,7 @@ pub struct Tile {
 /// The cards to put in the picture, in order.
 pub fn tiles(deck: &Deck, commander: &Card) -> Vec<Tile> {
     let mut out = vec![Tile { url: commander.image_url(), count: None }];
+    out.extend(deck.partner.iter().map(|p| Tile { url: scryfall::image_url_for_id(&p.id), count: None }));
     for (_, cards) in deck.grouped() {
         out.extend(cards.iter().map(|c| Tile { url: scryfall::image_url_for_id(&c.id), count: None }));
     }

@@ -140,12 +140,63 @@ pub struct CommanderPage {
 /// Both carry the commander's full list of themes. `Ok(None)` when EDHREC has
 /// no such page.
 pub async fn commander_page(name: &str, theme: Option<&str>) -> Result<Option<CommanderPage>, String> {
-    let url = match theme {
-        Some(t) => format!("https://json.edhrec.com/pages/commanders/{}/{t}.json", slug(name)),
-        None => format!("https://json.edhrec.com/pages/commanders/{}.json", slug(name)),
+    page_at(&slug(name), theme).await
+}
+
+/// The page at `commanders/<page>`, or `None` if EDHREC has none or it
+/// lists no cards. EDHREC answers some names with
+/// `{"redirect": "/commanders/<its page>"}` instead (a pair named in the
+/// other order, checked 2026-12-04), which is followed, once.
+async fn page_at(page: &str, theme: Option<&str>) -> Result<Option<CommanderPage>, String> {
+    let url = |path: &str| match theme {
+        Some(t) => format!("https://json.edhrec.com/pages{path}/{t}.json"),
+        None => format!("https://json.edhrec.com/pages{path}.json"),
     };
-    let Some(page) = net::get_json::<Page>(&url).await? else { return Ok(None) };
-    Ok(Some(CommanderPage { themes: taglinks(&page.panels), lists: page.container.json_dict.cardlists }))
+    let Some(mut json) = net::get_json::<serde_json::Value>(&url(&format!("/commanders/{page}"))).await? else {
+        return Ok(None);
+    };
+    if let Some(to) = json.get("redirect").and_then(|r| r.as_str()).map(str::to_string) {
+        let Some(again) = net::get_json::<serde_json::Value>(&url(&to)).await? else { return Ok(None) };
+        json = again;
+    }
+    let Ok(page) = serde_json::from_value::<Page>(json) else { return Ok(None) };
+    let lists = page.container.json_dict.cardlists;
+    if lists.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(CommanderPage { themes: taglinks(&page.panels), lists }))
+}
+
+/// The two ways a pair's page could be named, EDHREC's own first: two
+/// partners' names in alphabetical order ("thrasios-triton-hero-tymna-the-
+/// weaver"), a commander and its Background commander first
+/// ("wilson-refined-grizzly-raised-by-giants"). Checked 2026-12-04. The
+/// other order redirects to it, so it's only a fallback.
+pub fn pair_pages(commander: &str, partner: &str, background: bool) -> [String; 2] {
+    let (a, b) = (slug(commander), slug(partner));
+    if background || a <= b {
+        [format!("{a}-{b}"), format!("{b}-{a}")]
+    } else {
+        [format!("{b}-{a}"), format!("{a}-{b}")]
+    }
+}
+
+/// A deck's EDHREC page: with a partner (`background`: it's a Background),
+/// the pair's own page, from the decks that play those two together; failing
+/// that, or without one, the commander's own.
+pub async fn page_for(
+    commander: &str,
+    partner: Option<(&str, bool)>,
+    theme: Option<&str>,
+) -> Result<Option<CommanderPage>, String> {
+    if let Some((p, background)) = partner {
+        for page in pair_pages(commander, p, background) {
+            if let Some(found) = page_at(&page, theme).await? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    commander_page(commander, theme).await
 }
 
 /// `panels.taglinks`: `{"value": "Self-Mill", "slug": "self-mill", "count": 194}`.
@@ -286,6 +337,40 @@ mod tests {
         assert!(golgari.len() >= 10, "{golgari:?}");
         let any = crate::scryfall::block(theme_commanders("aristocrats", None)).unwrap();
         assert!(any.len() >= 20, "{any:?}");
+    }
+
+    #[test]
+    fn pair_page_names() {
+        use super::pair_pages;
+        let [first, _] = pair_pages("Tymna the Weaver", "Thrasios, Triton Hero", false);
+        assert_eq!(first, "thrasios-triton-hero-tymna-the-weaver", "partners: alphabetical");
+        let [first, second] = pair_pages("Wilson, Refined Grizzly", "Raised by Giants", true);
+        assert_eq!(first, "wilson-refined-grizzly-raised-by-giants", "a Background goes second");
+        assert_eq!(second, "raised-by-giants-wilson-refined-grizzly");
+    }
+
+    /// Hits EDHREC: `cargo test -- --ignored`. Both kinds of pair have a
+    /// page, whichever commander was picked first.
+    #[test]
+    #[ignore]
+    fn live_pair_pages() {
+        for (a, b, bg) in [
+            ("Tymna the Weaver", "Thrasios, Triton Hero", false),
+            ("Pir, Imaginative Rascal", "Toothy, Imaginary Friend", false),
+            ("Wilson, Refined Grizzly", "Raised by Giants", true),
+        ] {
+            // Both orders reach the page: EDHREC's own, and the other by its
+            // redirect. A theme of the pair's has a page in EDHREC's order
+            // (the other order's theme pages don't redirect, 2026-12-04).
+            let [first, second] = super::pair_pages(a, b, bg);
+            let pair = crate::scryfall::block(super::page_at(&first, None)).unwrap().expect(&first);
+            let other = crate::scryfall::block(super::page_at(&second, None)).unwrap().expect(&second);
+            assert_eq!(pair.lists.len(), other.lists.len());
+            let theme = &pair.themes[0].slug;
+            let themed = crate::scryfall::block(super::page_at(&first, Some(theme))).unwrap();
+            assert!(themed.is_some(), "{first}/{theme}");
+            println!("{first}: {} lists, {} themes", pair.lists.len(), pair.themes.len());
+        }
     }
 
     #[test]

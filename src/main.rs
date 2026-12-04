@@ -30,6 +30,7 @@ mod manabase;
 #[cfg(not(target_arch = "wasm32"))]
 mod manapool;
 mod net;
+mod partner;
 mod pick;
 mod precons;
 mod prices;
@@ -77,6 +78,10 @@ enum Msg {
         themes: Vec<edhrec::Theme>,
         result: Result<Suggestions, String>,
     },
+    /// The cards a commander may pair with (partners or Backgrounds).
+    PartnerChoices { commander_id: String, result: Result<Vec<Card>, String> },
+    /// The commander search box's predictions for the text `typed`.
+    Predictions { typed: String, result: Result<Vec<Card>, String> },
     /// A picture picked for the account's profile, as the file's bytes.
     AvatarPicked(Vec<u8>),
     /// A deck card's type line, looked up after it was added.
@@ -265,6 +270,14 @@ struct App {
     /// The chosen theme (name, slug), and the text filtering the list.
     theme: Option<(String, String)>,
     theme_filter: String,
+    /// The search box's predictions: for which text, and the commanders.
+    predictions: (String, Vec<Card>),
+    /// Text typed but not yet asked about, and when to ask (egui seconds):
+    /// a short pause after the last key, so not every key is a request.
+    prediction_due: Option<(String, f64)>,
+    /// The predictions list shows (typing opens it; picking, Enter or Find
+    /// commanders closes it).
+    predictions_open: bool,
     /// Bumped per search, so a slow old reply can't overwrite a newer one.
     search_generation: u64,
     results: Vec<Card>,
@@ -283,6 +296,10 @@ struct App {
     commander_themes: (String, Vec<edhrec::Theme>),
     /// Step 3 shows every theme, not just the most played.
     all_themes: bool,
+    /// What the commander may pair with, for its id; `None` while loading.
+    partner_choices: (String, Option<Result<Vec<Card>, String>>),
+    /// Filters the partner / Background list.
+    partner_filter: String,
     /// The account's profile picture as a texture, with the picture's
     /// base64 text it was made from (to notice it changing).
     avatar: Option<(String, egui::TextureHandle)>,
@@ -400,6 +417,9 @@ impl App {
             themes: None,
             theme: None,
             theme_filter: String::new(),
+            predictions: (String::new(), Vec::new()),
+            prediction_due: None,
+            predictions_open: false,
             search_generation: 0,
             results: Vec::new(),
             total_results: 0,
@@ -411,6 +431,8 @@ impl App {
             suggestions: SuggestState::Idle,
             commander_themes: (String::new(), Vec::new()),
             all_themes: false,
+            partner_choices: (String::new(), None),
+            partner_filter: String::new(),
             avatar: None,
             commander_art_big: ART_BIG_BY_DEFAULT,
             budget: budget::saved(),
@@ -614,25 +636,31 @@ impl App {
                     });
                     let cmd = &choices[*pick];
                     let deck = importer::build(resolved, cmd);
+                    if let Some(p) = &deck.partner {
+                        ui.label(format!("{}: {}", partner::role(p.type_line.as_deref()), p.name));
+                    }
                     let basics: u32 = deck.basics.values().sum();
                     ui.label(format!(
                         "{} cards and {basics} basic lands: {} in all.{}",
-                        deck.count() - 1 - basics,
+                        deck.count() - deck.commanders() - basics,
                         deck.count(),
                         if deck.auto_basics { " Basics will be filled in to the land total." } else { "" }
                     ));
+                    // The pair's colours together, with a partner.
+                    let identity = deck.identity(&cmd.color_identity);
                     let outside: Vec<&str> = resolved
                         .cards
                         .iter()
                         .map(|(c, _, _)| c)
-                        .filter(|c| c.name != cmd.name && !manabase::fits(&c.color_identity, &cmd.color_identity))
+                        .filter(|c| c.name != cmd.name && !manabase::fits(&c.color_identity, &identity))
                         .map(|c| c.name.as_str())
                         .collect();
                     if !outside.is_empty() {
-                        ui.colored_label(
-                            theme::warn(),
-                            format!("Outside {}'s colours: {}", cmd.name, outside.join(", ")),
-                        );
+                        let whose = match &deck.partner {
+                            Some(p) => format!("{} and {}", cmd.name, p.name),
+                            None => cmd.name.clone(),
+                        };
+                        ui.colored_label(theme::warn(), format!("Outside {whose}'s colours: {}", outside.join(", ")));
                     }
                     let saved = deck::Deck::load(&cmd.id, &cmd.name);
                     if !saved.cards.is_empty() {
@@ -791,14 +819,15 @@ impl App {
         }
         // A new deck starts with its basics already filled in. Not saved yet:
         // just looking at a commander shouldn't leave a deck file behind.
-        deck.rebalance_basics(&deck::basics_for(&card.color_identity));
+        deck.rebalance_basics(&deck::basics_for(&deck.identity(&card.color_identity)));
         let untyped: Vec<(String, String)> =
             deck.cards.iter().filter(|c| c.needs_details()).map(|c| (c.id.clone(), c.name.clone())).collect();
         let need_commander_salt = deck.commander_salt.is_none();
         // Prices change daily, so they're fetched fresh rather than saved: the
         // commander's came with the search, the rest in two requests at most.
         self.prices.insert(deck.commander_id.clone(), card.prices.clone());
-        let ids: Vec<String> = deck.cards.iter().map(|c| c.id.clone()).collect();
+        // The partner's price comes in with the cards'.
+        let ids: Vec<String> = deck.cards.iter().map(|c| c.id.clone()).chain(deck.partner.iter().map(|p| p.id.clone())).collect();
         if !ids.is_empty() {
             // The same lookup tells which cards may have several copies: by
             // id back to the deck's own name for it.
@@ -856,19 +885,26 @@ impl App {
         // The plan cards' roles were looked up for the old list.
         self.plan_roles = (String::new(), 0, None);
         let theme = self.deck.as_ref().and_then(|d| d.theme.as_ref().map(|(_, slug)| slug.clone()));
-        let (id, name, identity, tx, ctx) =
-            (card.id.clone(), card.name.clone(), card.color_identity.clone(), self.tx.clone(), ctx.clone());
+        // With a partner or Background: the pair's page (the commander's own
+        // if EDHREC has none for the pair).
+        let partner = self
+            .deck
+            .as_ref()
+            .and_then(|d| d.partner.as_ref())
+            .map(|p| (p.name.clone(), partner::is_background(p.type_line.as_deref())));
+        let (id, name, identity, tx, ctx) = (card.id.clone(), card.name.clone(), self.identity(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
+            let partner = partner.as_ref().map(|(n, bg)| (n.as_str(), *bg));
             // The theme's page carries the commander's themes as well, so
             // one request; the plain page only if the theme has none.
             let themed = match &theme {
-                Some(t) => edhrec::commander_page(&name, Some(t)).await.ok().flatten(),
+                Some(t) => edhrec::page_for(&name, partner, Some(t)).await.ok().flatten(),
                 None => None,
             };
             let theme_missing = theme.is_some() && themed.is_none();
             let page = match themed {
                 Some(p) => Ok(Some(p)),
-                None => edhrec::commander_page(&name, None).await,
+                None => edhrec::page_for(&name, partner, None).await,
             };
             let mut themes = Vec::new();
             let result = match page {
@@ -888,6 +924,42 @@ impl App {
             let _ = tx.send(Msg::Suggestions { commander_id: id, theme, theme_missing, themes, result });
             ctx.request_repaint();
         });
+    }
+
+    /// The deck's colour identity: the commander's, with its partner's.
+    pub(crate) fn identity(&self) -> Vec<String> {
+        match (&self.commander, &self.deck) {
+            (Some(c), Some(d)) => d.identity(&c.color_identity),
+            (Some(c), None) => c.color_identity.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What colour-dependent searches (MDFCs, rocks, the Template's tag
+    /// searches) were made for: the commander and the deck's colours, so a
+    /// partner joining or leaving makes them search again.
+    fn colour_key(&self) -> String {
+        match &self.commander {
+            Some(c) => format!("{}|{}", c.id, self.identity().concat()),
+            None => String::new(),
+        }
+    }
+
+    /// Sets or removes the deck's second commander, then refreshes what
+    /// depends on the deck's colours or the pair: basics, EDHREC's
+    /// suggestions (the pair's page).
+    pub(crate) fn set_partner(&mut self, partner: Option<deck::Partner>, ctx: &egui::Context) {
+        let Some(deck) = &mut self.deck else { return };
+        if deck.partner == partner {
+            return;
+        }
+        // A card in the 99 that becomes the partner leaves the 99.
+        if let Some(p) = &partner {
+            deck.remove(&p.name);
+        }
+        deck.partner = partner;
+        self.save_deck();
+        self.load_edhrec(ctx);
     }
 
     /// Step 3: the deck's theme, saved with it, and its suggestions reloaded.
@@ -924,12 +996,13 @@ impl App {
     /// their categories in one batch (4 requests per 30 cards) rather than
     /// 4 requests each.
     fn add_many_to_deck(&mut self, picks: Vec<template::Pick>, basics: u32, ctx: &egui::Context) {
-        let (Some(deck), Some(cmd)) = (&mut self.deck, &self.commander) else { return };
+        let identity = self.identity();
+        let (Some(deck), Some(_)) = (&mut self.deck, &self.commander) else { return };
         let added: Vec<template::Pick> =
             picks.into_iter().filter(|p| deck.add(&p.id, &p.name, p.type_line.clone())).collect();
         // Basics to reach the land total (automatic basics off), split
-        // evenly across the commander's colours.
-        let kinds = deck::basics_for(&cmd.color_identity);
+        // evenly across the deck's colours.
+        let kinds = deck::basics_for(&identity);
         for i in 0..basics as usize {
             if let Some(land) = kinds.get(i % kinds.len().max(1)) {
                 deck.change_basic(land, 1);
@@ -1026,9 +1099,12 @@ impl App {
     /// MDFCs depend on the commander's colours, so they're searched per
     /// commander: when the window first shows a commander, or on "Try again".
     fn load_mdfcs(&mut self, ctx: &egui::Context) {
-        let Some(cmd) = &self.commander else { return };
-        self.mana_mdfcs = (cmd.id.clone(), manabase::Lands::Loading);
-        let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        if self.commander.is_none() {
+            return;
+        }
+        let key = self.colour_key();
+        self.mana_mdfcs = (key.clone(), manabase::Lands::Loading);
+        let (commander_id, identity, tx, ctx) = (key, self.identity(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
             let result = manabase::load_mdfcs(&identity).await;
             let _ = tx.send(Msg::Mdfcs { commander_id, result });
@@ -1039,9 +1115,11 @@ impl App {
     /// The land search asks Scryfall once typing pauses (0.4 s), for two
     /// letters or more, and only for text it hasn't already asked about.
     fn search_lands(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(cmd) = &self.commander else { return };
+        if self.commander.is_none() {
+            return;
+        }
         let text = self.land_find.trim().to_lowercase();
-        let key = format!("{}|{text}", cmd.id);
+        let key = format!("{}|{text}", self.colour_key());
         if text.chars().count() < 2 || key == self.land_found.0 {
             return;
         }
@@ -1051,7 +1129,7 @@ impl App {
             return;
         }
         self.land_found = (key.clone(), manabase::Lands::Loading);
-        let (identity, tx, ctx) = (cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        let (identity, tx, ctx) = (self.identity(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
             let result = manabase::find_lands(&identity, &text).await;
             let _ = tx.send(Msg::LandSearch { key, result });
@@ -1061,9 +1139,12 @@ impl App {
 
     /// Mana rocks, like MDFCs, are searched per commander.
     fn load_rocks(&mut self, ctx: &egui::Context) {
-        let Some(cmd) = &self.commander else { return };
-        self.mana_rocks = (cmd.id.clone(), manabase::Lands::Loading);
-        let (commander_id, identity, tx, ctx) = (cmd.id.clone(), cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        if self.commander.is_none() {
+            return;
+        }
+        let key = self.colour_key();
+        self.mana_rocks = (key.clone(), manabase::Lands::Loading);
+        let (commander_id, identity, tx, ctx) = (key, self.identity(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
             let result = manabase::load_rocks(&identity).await;
             let _ = tx.send(Msg::Rocks { commander_id, result });
@@ -1076,12 +1157,13 @@ impl App {
     /// until closed. Returns whether it drew, so the caller knows the
     /// central panel is taken.
     fn mana_base_page(&mut self, ctx: &egui::Context) -> bool {
-        if self.commander.as_ref().is_some_and(|c| c.id != self.mana_mdfcs.0) {
+        if self.commander.is_some() && self.colour_key() != self.mana_mdfcs.0 {
             self.load_mdfcs(ctx);
         }
-        if self.commander.as_ref().is_some_and(|c| c.id != self.mana_rocks.0) {
+        if self.commander.is_some() && self.colour_key() != self.mana_rocks.0 {
             self.load_rocks(ctx);
         }
+        let identity = self.identity();
         // Utility lands are EDHREC's: their prices, to show and for Budget.
         self.request_suggestion_prices(ctx, true);
         if self.deck.is_none() || self.commander.is_none() {
@@ -1121,7 +1203,7 @@ impl App {
                 edits = manabase::show(
                     ui,
                     deck,
-                    &cmd.color_identity,
+                    &identity,
                     &self.mana_lands,
                     &self.mana_mdfcs.1,
                     &self.mana_rocks.1,
@@ -1365,8 +1447,9 @@ impl App {
         let Some(deck) = &self.deck else { return (0, 0) };
         let cards = deck.cards.iter().filter(|c| c.is_game_changer()).count();
         let commander = self.commander.as_ref().is_some_and(|c| c.game_changer);
+        let partner = deck.partner.as_ref().is_some_and(|p| p.game_changer);
         let pending = deck.cards.iter().filter(|c| c.game_changer.is_none()).count();
-        (cards + usize::from(commander), pending)
+        (cards + usize::from(commander) + usize::from(partner), pending)
     }
 
     /// The Budget switch and its settings: the guide's Set your budget step
@@ -1569,6 +1652,27 @@ impl App {
             salt: deck.commander_salt,
             category: None,
         }];
+        // The partner or Background: in the command zone too.
+        if let Some(p) = &deck.partner {
+            rows.push(deckview::Row {
+                name: p.name.clone(),
+                qty: 1,
+                max_copies: 1,
+                image: scryfall::image_url_for_id(&p.id),
+                type_line: p.type_line.clone().unwrap_or_default(),
+                mana_cost: p.mana_cost.clone().unwrap_or_default(),
+                cmc: p.cmc,
+                is_land: false,
+                is_commander: true,
+                is_basic: false,
+                price: self.card_price(&p.id, "nonfoil"),
+                printing: p.printing_label(),
+                finish: "Non-foil".into(),
+                game_changer: p.game_changer,
+                salt: None,
+                category: None,
+            });
+        }
         for c in &deck.cards {
             rows.push(deckview::Row {
                 name: c.name.clone(),
@@ -1589,7 +1693,7 @@ impl App {
                 category: template::primary(c.roles.as_ref()),
             });
         }
-        for land in deck::basics_for(&cmd.color_identity) {
+        for land in deck::basics_for(&deck.identity(&cmd.color_identity)) {
             let qty = deck.basic(land);
             if qty > 0 {
                 rows.push(deckview::Row {
@@ -1727,20 +1831,20 @@ impl App {
     /// What the loaded suggestions are for: the commander (its colours
     /// decide the searches) and the plan search's price limit.
     fn suggest_key(&self) -> Option<String> {
-        let cmd = self.commander.as_ref()?;
+        self.commander.as_ref()?;
         Some(match self.plan_search_cap() {
-            Some(cap) => format!("{}|{cap:.2}", cmd.id),
-            None => cmd.id.clone(),
+            Some(cap) => format!("{}|{cap:.2}", self.colour_key()),
+            None => self.colour_key(),
         })
     }
 
     /// The tag searches and the plan search behind the template's
     /// suggestions, once per commander and card price limit.
     fn load_template_suggestions(&mut self, ctx: &egui::Context) {
-        let (Some(cmd), Some(key)) = (&self.commander, self.suggest_key()) else { return };
+        let Some(key) = self.suggest_key() else { return };
         self.template_suggest = (key.clone(), template::Suggestions::Loading);
         let cap = self.plan_search_cap();
-        let (commander_id, identity, tx, ctx) = (key, cmd.color_identity.clone(), self.tx.clone(), ctx.clone());
+        let (commander_id, identity, tx, ctx) = (key, self.identity(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
             let result = template::load_suggestions(&identity, cap).await;
             let _ = tx.send(Msg::TemplateSuggestions { commander_id, result });
@@ -1954,7 +2058,7 @@ impl App {
     /// Every change to the deck ends here: top the basics back up to the land
     /// target (if that's switched on), then save.
     fn save_deck(&mut self) {
-        let basics = deck::basics_for(self.commander.as_ref().map(|c| c.color_identity.as_slice()).unwrap_or(&[]));
+        let basics = deck::basics_for(&self.identity());
         if let Some(deck) = &mut self.deck {
             deck.rebalance_basics(&basics);
             self.deck_error = deck.save().err();
@@ -1976,6 +2080,17 @@ impl App {
                 }
                 Msg::Commanders { .. } => {} // stale
                 Msg::Themes(result) => self.themes = Some(result),
+                // Only for what's in the box now (a slow reply for older text
+                // is dropped); a failure just shows no predictions.
+                Msg::PartnerChoices { commander_id, result } if commander_id == self.partner_choices.0 => {
+                    self.partner_choices.1 = Some(result);
+                }
+                Msg::PartnerChoices { .. } => {} // for a commander no longer shown
+                Msg::Predictions { typed, result } => {
+                    if typed == self.search_text.trim() {
+                        self.predictions = (typed, result.unwrap_or_default());
+                    }
+                }
                 Msg::AvatarPicked(bytes) => {
                     self.avatar_picked(bytes, ctx);
                 }
@@ -2258,6 +2373,67 @@ impl App {
         }
     }
 
+    /// Asks Scryfall for the search box's predictions once typing pauses.
+    /// `changed`: the text changed this frame.
+    fn predict(&mut self, ctx: &egui::Context, changed: bool) {
+        /// How long after the last key to ask (seconds).
+        const PAUSE: f64 = 0.3;
+        let now = ctx.input(|i| i.time);
+        let typed = self.search_text.trim().to_string();
+        if changed {
+            if scryfall::commander_name_query(&typed).is_some() {
+                self.prediction_due = Some((typed.clone(), now + PAUSE));
+            } else {
+                self.prediction_due = None;
+                self.predictions = (typed, Vec::new());
+            }
+        }
+        match &self.prediction_due {
+            Some((text, at)) if now >= *at => {
+                let (text, tx, ctx) = (text.clone(), self.tx.clone(), ctx.clone());
+                self.prediction_due = None;
+                net::spawn(async move {
+                    let result = scryfall::commander_predictions(&text).await;
+                    let _ = tx.send(Msg::Predictions { typed: text, result });
+                    ctx.request_repaint();
+                });
+            }
+            Some((_, at)) => ctx.request_repaint_after(std::time::Duration::from_secs_f64((at - now).max(0.0))),
+            None => {}
+        }
+    }
+
+    /// The predictions under the search box: commanders whose names start a
+    /// word with what's typed, most played first. Drawn in the panel rather
+    /// than a popup, so a tap on one isn't lost when the box loses focus.
+    /// The one tapped, if any.
+    fn predictions_list(&mut self, ui: &mut egui::Ui) -> Option<Card> {
+        let typed = self.search_text.trim();
+        if !self.predictions_open || typed.is_empty() || self.predictions.0 != typed || self.predictions.1.is_empty() {
+            return None;
+        }
+        let mut picked = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for card in &self.predictions.1 {
+                let row = ui.horizontal(|ui| {
+                    for letter in &card.color_identity {
+                        ui.label(RichText::new("●").color(pip_colour(letter)));
+                    }
+                    ui.add(egui::Button::new(RichText::new(&card.name).strong()).frame(false).truncate())
+                });
+                if row.inner.on_hover_text(card.type_line.clone().unwrap_or_default()).clicked() {
+                    picked = Some(card.clone());
+                }
+            }
+            if ui.small_button("Close").clicked() {
+                self.predictions_open = false;
+            }
+        });
+        picked
+    }
+
     fn commander_panel(&mut self, ui: &mut egui::Ui) {
         theme::card_text(ui);
         ui.heading("1. Pick a commander");
@@ -2269,6 +2445,19 @@ impl App {
                 .desired_width(f32::INFINITY),
         ));
         let mut go = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && self.has_criteria();
+        if resp.changed() {
+            self.predictions_open = true;
+        }
+        self.predict(ui.ctx(), resp.changed());
+        if go {
+            self.predictions_open = false;
+        }
+        if let Some(card) = self.predictions_list(ui) {
+            self.search_text = card.name.clone();
+            self.predictions_open = false;
+            self.prediction_due = None;
+            self.choose_commander(card, ui.ctx());
+        }
 
         ui.horizontal(|ui| {
             for (i, (letter, label)) in COLOURS.iter().enumerate() {
@@ -2298,6 +2487,7 @@ impl App {
                 .on_disabled_hover_text("Choose colours, a theme or a name first");
             if find.clicked() {
                 go = true;
+                self.predictions_open = false;
             }
             let random = ui
                 .add_enabled(!self.picking_random, egui::Button::new("Pick a random commander"))
@@ -2362,6 +2552,101 @@ impl App {
         }
     }
 
+    /// A second commander, under the commander's card: for one with Partner,
+    /// Partner with or Choose a Background. The one chosen, with Change and
+    /// Remove; or the cards it may pair with, most played first, each with
+    /// Add. (A deck with a partner whose commander can't have one, from an
+    /// import, still shows it, so it can be removed.)
+    fn partner_section(&mut self, ui: &mut egui::Ui) {
+        let Some(cmd) = self.commander.clone() else { return };
+        let Some(current) = self.deck.as_ref().map(|d| d.partner.clone()) else { return };
+        let pairing = partner::pairing(&cmd);
+        if pairing.is_none() && current.is_none() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        ui.add_space(4.0);
+        let mut set: Option<Option<deck::Partner>> = None;
+        if let Some(p) = &current {
+            let noun = partner::role(p.type_line.as_deref());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Image::new(scryfall::image_url_for_id(&p.id)).max_width(60.0)).on_hover_ui(|ui| {
+                    ui.add(egui::Image::new(scryfall::image_url_for_id(&p.id)).max_width(240.0));
+                });
+                ui.label(RichText::new(format!("{noun}: {}", p.name)).strong());
+                identity_pips(ui, &p.color_identity);
+                if ui.small_button("Remove").on_hover_text(format!("Back to {} alone", cmd.name)).clicked() {
+                    set = Some(None);
+                }
+            });
+        }
+        let Some(pairing) = pairing else {
+            if let Some(s) = set {
+                self.set_partner(s, &ctx);
+            }
+            return;
+        };
+        if current.is_none() {
+            ui.label(pairing.about(&cmd.name));
+        }
+        // What it may pair with: asked once per commander.
+        if self.partner_choices.0 != cmd.id {
+            self.partner_choices = (cmd.id.clone(), None);
+            self.partner_filter.clear();
+            let (commander_id, name, pairing, tx, ctx) = (cmd.id.clone(), cmd.name.clone(), pairing.clone(), self.tx.clone(), ctx.clone());
+            net::spawn(async move {
+                let result = partner::candidates(&name, &pairing).await;
+                let _ = tx.send(Msg::PartnerChoices { commander_id, result });
+                ctx.request_repaint();
+            });
+        }
+        let noun = pairing.noun();
+        let title = if current.is_some() { format!("Change the {noun}") } else { format!("Choose a {noun}") };
+        egui::CollapsingHeader::new(title)
+            .id_salt(("partner", &cmd.id))
+            .default_open(current.is_none())
+            .show(ui, |ui| match &self.partner_choices.1 {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Finding them on Scryfall…");
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(theme::error(), format!("Couldn't find them: {e}"));
+                }
+                Some(Ok(cards)) => {
+                    if cards.len() > 8 {
+                        touch_keyboard::note(ui.add(
+                            egui::TextEdit::singleline(&mut self.partner_filter)
+                                .hint_text(format!("filter the {} {noun}s", cards.len()))
+                                .desired_width(f32::INFINITY),
+                        ));
+                    }
+                    let filter = self.partner_filter.trim().to_lowercase();
+                    egui::ScrollArea::vertical().id_salt("partners").max_height(260.0).show(ui, |ui| {
+                        for c in cards.iter().filter(|c| c.name.to_lowercase().contains(&filter)) {
+                            let chosen = current.as_ref().is_some_and(|p| p.name == c.name);
+                            ui.horizontal(|ui| {
+                                let add = ui.add_enabled(!chosen, egui::Button::new(if chosen { "✔" } else { "+ Add" }));
+                                if add.clicked() {
+                                    self.prices.insert(c.id.clone(), c.prices.clone());
+                                    set = Some(Some(deck::Partner::from_card(c)));
+                                }
+                                identity_pips(ui, &c.color_identity);
+                                ui.label(&c.name).on_hover_ui(|ui| {
+                                    ui.add(egui::Image::new(c.image_url()).max_width(240.0));
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+        if let Some(s) = set {
+            self.set_partner(s, &ctx);
+        }
+    }
+
     fn main_panel(&mut self, ui: &mut egui::Ui) {
         theme::card_text(ui);
         let Some(cmd) = &self.commander else {
@@ -2393,6 +2678,13 @@ impl App {
                     ui.label("Colour identity:");
                     identity_pips(ui, &cmd.color_identity);
                 });
+                if let Some(p) = self.deck.as_ref().and_then(|d| d.partner.as_ref()) {
+                    let both = deck::identity_union(&cmd.color_identity, &p.color_identity);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("With {}:", p.name));
+                        identity_pips(ui, &both);
+                    });
+                }
                 ui.add_space(6.0);
                 ui.label(cmd.rules_text());
                 ui.add_space(6.0);
@@ -2407,6 +2699,7 @@ impl App {
         if toggle_art {
             self.commander_art_big = !self.commander_art_big;
         }
+        self.partner_section(ui);
 
         ui.separator();
         ui.heading("Cards that work with it");
@@ -2626,8 +2919,11 @@ impl App {
         ui.separator();
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.strong("Commander");
+            ui.strong(if deck.partner.is_some() { "Commanders" } else { "Commander" });
             card_name(ui, &cmd.name, &cmd.image_url());
+            if let Some(p) = &deck.partner {
+                card_name(ui, &p.name, &scryfall::image_url_for_id(&p.id));
+            }
             ui.add_space(6.0);
 
             for (group, cards) in deck.grouped() {
@@ -2681,7 +2977,7 @@ impl App {
                 ui.add_space(6.0);
             }
 
-            let basics = deck::basics_for(&cmd.color_identity);
+            let basics = deck::basics_for(&deck.identity(&cmd.color_identity));
             let total: u32 = basics.iter().map(|b| deck.basic(b)).sum();
             ui.horizontal(|ui| {
                 ui.strong(format!("Basic lands ({total})"));
@@ -3077,7 +3373,7 @@ impl App {
             as_of: as_of.as_deref(),
             error: error.as_deref(),
         };
-        stats::show(ui, deck, &cmd.color_identity, cmd.game_changer, &price, &note);
+        stats::show(ui, deck, &deck.identity(&cmd.color_identity), cmd.game_changer, &price, &note);
     }
 
     /// Cards that work with it, or on step 5 the Finish page in its place.
@@ -3364,7 +3660,7 @@ impl App {
                 account_task!(self, ctx, async move {
                     let result = async {
                         let deck = match local {
-                            Some(d) => d,
+                            Some(d) => *d,
                             None => account::get_deck(&slug).await?.ok_or("that deck isn't in your account any more")?,
                         };
                         let card = scryfall::card(&deck.commander_id)

@@ -539,6 +539,13 @@ pub fn build(r: &Resolved, commander: &Card) -> Deck {
     // A list with its own basics keeps them as they are; one without gets
     // them filled in to the land total.
     d.auto_basics = r.auto_basics.unwrap_or(r.basics.is_empty());
+    // A second commander in the list (Moxfield and Archidekt put both in
+    // the command zone; plain lists and share links just list it) becomes
+    // the deck's partner rather than one of its 99.
+    if let Some(p) = pick_partner(r, commander) {
+        d.remove(&p.name);
+        d.partner = Some(deck::Partner::from_card(p));
+    }
     if let Some(t) = r.land_target {
         d.set_land_target(t);
     } else if !d.auto_basics {
@@ -547,9 +554,90 @@ pub fn build(r: &Resolved, commander: &Card) -> Deck {
     d
 }
 
+/// The card in an imported list that is `commander`'s second commander: its
+/// Partner with card wherever it is; otherwise the one card it may pair
+/// with (another with Partner, or the same Partner— group, a Background, a
+/// Doctor or a Doctor's companion). Two or more such cards: none, as it
+/// can't be told which leads the deck.
+pub fn pick_partner<'a>(r: &'a Resolved, commander: &Card) -> Option<&'a Card> {
+    use crate::partner::{allows, is_background, pairing, Pairing};
+    let pairing = pairing(commander)?;
+    let fits = |c: &&Card| allows(&pairing, c) && (is_background(c.type_line.as_deref()) || can_be_commander(c));
+    let listed = r.commander.iter().map(|(c, _)| c).chain(r.cards.iter().map(|(c, _, _)| c));
+    let mut found = listed.filter(|c| c.name != commander.name).filter(fits);
+    let first = found.next()?;
+    (matches!(pairing, Pairing::PartnerWith(_)) || found.next().is_none()).then_some(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A looked-up card, as Scryfall would send it.
+    fn scry(name: &str, type_line: &str, keywords: &[&str], text: &str, identity: &[&str]) -> Card {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("id-{name}"), "name": name, "type_line": type_line, "keywords": keywords,
+            "oracle_text": text, "color_identity": identity,
+        }))
+        .unwrap()
+    }
+
+    fn resolved(commander: Card, cards: Vec<Card>) -> Resolved {
+        Resolved {
+            commander: Some((commander, "nonfoil")),
+            cards: cards.into_iter().map(|c| (c, "nonfoil", 1)).collect(),
+            basics: BTreeMap::new(),
+            land_target: None,
+            auto_basics: None,
+            not_found: Vec::new(),
+        }
+    }
+
+    /// An imported list's second commander becomes the deck's partner: it
+    /// leaves the 99, counts toward the 100, and adds its colours.
+    #[test]
+    fn imported_partner_leaves_the_99() {
+        let creature = "Legendary Creature — Human";
+        let tymna = scry("Tymna the Weaver", creature, &["Partner"], "Partner", &["W", "B"]);
+        let thrasios = scry("Thrasios, Triton Hero", creature, &["Partner"], "Partner", &["U", "G"]);
+        let ring = scry("Sol Ring", "Artifact", &[], "{T}: Add {C}{C}.", &[]);
+        let r = resolved(tymna.clone(), vec![thrasios, ring.clone()]);
+        let d = build(&r, &tymna);
+        assert_eq!(d.partner.as_ref().map(|p| p.name.as_str()), Some("Thrasios, Triton Hero"));
+        assert!(d.card("Thrasios, Triton Hero").is_none(), "not in the 99 as well");
+        assert!(d.contains("Thrasios, Triton Hero"), "but the deck has it, so it isn't suggested");
+        assert_eq!(d.count(), 3, "two commanders and Sol Ring");
+        assert_eq!(d.identity(&tymna.color_identity), ["W", "U", "B", "G"]);
+
+        // Two cards that could be its partner: neither is guessed.
+        let kraum = scry("Kraum, Ludevic's Opus", creature, &["Partner"], "Partner", &["U", "R"]);
+        let thrasios = scry("Thrasios, Triton Hero", creature, &["Partner"], "Partner", &["U", "G"]);
+        assert!(pick_partner(&resolved(tymna.clone(), vec![thrasios, kraum]), &tymna).is_none());
+
+        // A commander without Partner keeps a Partner card in the 99.
+        let atraxa = scry("Atraxa, Praetors' Voice", creature, &["Flying"], "Flying", &["W", "U", "B", "G"]);
+        let r = resolved(atraxa.clone(), vec![tymna, ring]);
+        assert!(build(&r, &atraxa).partner.is_none());
+    }
+
+    #[test]
+    fn imported_background_and_partner_with() {
+        let wilson = scry("Wilson, Refined Grizzly", "Legendary Creature — Bear", &["Ward"], "Choose a Background", &["G"]);
+        let giants = scry("Raised by Giants", "Legendary Enchantment — Background", &[], "", &["G"]);
+        let d = build(&resolved(wilson.clone(), vec![giants]), &wilson);
+        assert_eq!(d.partner.as_ref().map(|p| p.name.as_str()), Some("Raised by Giants"));
+
+        let pir = scry(
+            "Pir, Imaginative Rascal",
+            "Legendary Creature — Human",
+            &["Partner with", "Partner"],
+            "Partner with Toothy, Imaginary Friend (When this…)",
+            &["G"],
+        );
+        let toothy = scry("Toothy, Imaginary Friend", "Legendary Creature — Illusion", &["Partner with", "Partner"], "", &["U"]);
+        let d = build(&resolved(pir.clone(), vec![toothy]), &pir);
+        assert_eq!(d.partner.as_ref().map(|p| p.name.as_str()), Some("Toothy, Imaginary Friend"));
+    }
 
     fn card(name: &str) -> WantedCard {
         WantedCard { ident: Ident::Name(name.into()), finish: "nonfoil", copies: 1 }

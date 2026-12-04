@@ -403,7 +403,7 @@ pub enum Action {
     Provider(String),
     Refresh,
     /// Open a deck: from the account (by slug) or this browser.
-    Open { slug: String, local: Option<Deck> },
+    Open { slug: String, local: Option<Box<Deck>> },
     Delete { slug: String, commander_name: String },
     Public { slug: String, on: bool },
     SendFeedback,
@@ -612,7 +612,7 @@ pub fn decks_window(ctx: &egui::Context, st: &mut State, window: egui::Window) -
             for (slug, name, cards, saved_at, public_id, local) in rows {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Open").clicked() {
-                        action = Some(Action::Open { slug: slug.clone(), local });
+                        action = Some(Action::Open { slug: slug.clone(), local: local.map(Box::new) });
                     }
                     ui.label(RichText::new(&name).strong());
                     let when = if saved_at > 1 { format!(", saved {}", ago(saved_at)) } else { String::new() };

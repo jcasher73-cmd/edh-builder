@@ -218,10 +218,69 @@ pub struct Deck {
     /// `None`: from all of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<(String, String)>,
+    /// The second commander: a partner (for a commander with Partner or
+    /// Partner with) or a Background (for one that says "Choose a
+    /// Background"). It's in the command zone, counts toward the 100, and
+    /// its colours add to the deck's. The deck is still kept under the first
+    /// commander's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner: Option<Partner>,
     /// When it was last saved (ms since 1970), so between this browser and
     /// the account the newer copy wins. 0: saved before this existed.
     #[serde(default)]
     pub saved_at: u64,
+}
+
+/// A deck's second commander, with what the deck needs of it kept in the
+/// deck's own file, so exports and stats don't have to look it up.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Partner {
+    /// Scryfall id of the printing (for its picture).
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color_identity: Vec<String>,
+    #[serde(default)]
+    pub type_line: Option<String>,
+    #[serde(default)]
+    pub set: Option<String>,
+    #[serde(default)]
+    pub collector_number: Option<String>,
+    #[serde(default)]
+    pub game_changer: bool,
+    #[serde(default)]
+    pub mana_cost: Option<String>,
+    #[serde(default)]
+    pub cmc: f32,
+}
+
+impl Partner {
+    pub fn from_card(c: &crate::scryfall::Card) -> Self {
+        Partner {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            color_identity: c.color_identity.clone(),
+            type_line: c.type_line.clone(),
+            set: (!c.set.is_empty()).then(|| c.set.clone()),
+            collector_number: (!c.collector_number.is_empty()).then(|| c.collector_number.clone()),
+            game_changer: c.game_changer,
+            mana_cost: Some(c.mana_cost()).filter(|m| !m.is_empty()),
+            cmc: c.cmc,
+        }
+    }
+
+    /// "SET 123", as the deck's cards show their printing.
+    pub fn printing_label(&self) -> String {
+        match (&self.set, &self.collector_number) {
+            (Some(s), Some(n)) => format!("{} {n}", s.to_uppercase()),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Colour identities joined, in WUBRG order: a commander and its partner.
+pub fn identity_union(a: &[String], b: &[String]) -> Vec<String> {
+    ["W", "U", "B", "R", "G"].into_iter().filter(|c| a.iter().chain(b).any(|x| x == c)).map(String::from).collect()
 }
 
 /// Now, in ms since 1970.
@@ -250,9 +309,19 @@ impl Deck {
         }
     }
 
-    /// Commander + cards (each with its copies) + basics.
+    /// Commander (and partner) + cards (each with its copies) + basics.
     pub fn count(&self) -> u32 {
-        1 + self.cards.iter().map(|c| c.copies).sum::<u32>() + self.basics.values().sum::<u32>()
+        self.commanders() + self.cards.iter().map(|c| c.copies).sum::<u32>() + self.basics.values().sum::<u32>()
+    }
+
+    /// 1, or 2 with a partner or Background.
+    pub fn commanders(&self) -> u32 {
+        1 + u32::from(self.partner.is_some())
+    }
+
+    /// The deck's colour identity: the commander's, with its partner's.
+    pub fn identity(&self, commander: &[String]) -> Vec<String> {
+        identity_union(commander, self.partner.as_ref().map_or(&[][..], |p| &p.color_identity[..]))
     }
 
     /// The deck's entry for a card, if it's in.
@@ -286,7 +355,9 @@ impl Deck {
     /// Cards are matched by name, not id: two printings of one card are still
     /// the same card for the singleton rule.
     pub fn contains(&self, name: &str) -> bool {
-        name == self.commander_name || self.cards.iter().any(|c| c.name == name)
+        name == self.commander_name
+            || self.partner.as_ref().is_some_and(|p| p.name == name)
+            || self.cards.iter().any(|c| c.name == name)
     }
 
     /// Adds the card unless it's already in. Returns whether it was added.
