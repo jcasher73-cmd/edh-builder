@@ -113,6 +113,13 @@ function make_tables(PDO $db): void
         done TINYINT NOT NULL DEFAULT 0,
         emailed TINYINT NOT NULL DEFAULT 0
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    // Profile pictures: a small PNG each (the app crops and shrinks it to
+    // 128 x 128 first), in a table of their own so `users` is untouched.
+    $db->exec("CREATE TABLE IF NOT EXISTS avatars (
+        user_id INT PRIMARY KEY,
+        png MEDIUMBLOB NOT NULL,
+        updated_at DATETIME NOT NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
     $db->exec("CREATE TABLE IF NOT EXISTS attempts (
         kind VARCHAR(16) NOT NULL,
         key_hash CHAR(64) NOT NULL,
@@ -245,7 +252,40 @@ function user_reply(array $u): array
     if ($u['password_hash'] !== null) {
         $via[] = 'email';
     }
-    return ['name' => $u['name'], 'email' => $u['email'], 'via' => $via, 'admin' => is_admin($u)];
+    $q = db()->prepare('SELECT png FROM avatars WHERE user_id = ?');
+    $q->execute([$u['id']]);
+    $png = $q->fetchColumn();
+    return [
+        'name' => $u['name'],
+        'email' => $u['email'],
+        'via' => $via,
+        'admin' => is_admin($u),
+        'avatar' => $png === false ? null : base64_encode($png),
+    ];
+}
+
+/// Sets the profile picture (`png`: base64 of a PNG of at most 256 x 256),
+/// or with `png` null removes it. Replies with the account as it now is.
+function avatar_put(): never
+{
+    $u = require_user();
+    $in = input();
+    limit('avatar', (string)$u['id'], 30, 60);
+    $png = $in['png'] ?? null;
+    if ($png === null) {
+        db()->prepare('DELETE FROM avatars WHERE user_id = ?')->execute([$u['id']]);
+        reply(['user' => user_reply($u)]);
+    }
+    if (!is_string($png) || strlen($png) > 300000) {
+        fail('That picture is too big.');
+    }
+    $bytes = base64_decode($png, true);
+    $size = $bytes === false ? false : @getimagesizefromstring($bytes);
+    if ($size === false || $size[2] !== IMAGETYPE_PNG || $size[0] > 256 || $size[1] > 256) {
+        fail('That picture couldn\'t be used.');
+    }
+    db()->prepare('REPLACE INTO avatars (user_id, png, updated_at) VALUES (?, ?, ?)')->execute([$u['id'], $bytes, now()]);
+    reply(['user' => user_reply($u)]);
 }
 
 function providers(): array
@@ -782,7 +822,7 @@ function stats(): never
 // ---------------------------------------------------------------- routing
 
 $action = (string)($_GET['a'] ?? '');
-$changes = ['signup', 'login', 'logout', 'forgot', 'reset', 'deck_put', 'deck_delete', 'deck_public', 'feedback', 'feedback_set'];
+$changes = ['signup', 'login', 'logout', 'forgot', 'reset', 'deck_put', 'deck_delete', 'deck_public', 'feedback', 'feedback_set', 'avatar_put'];
 if (in_array($action, $changes, true)) {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST' || ($_SERVER['HTTP_X_EDH'] ?? '') !== '1') {
         fail('Bad request.', 400);
@@ -832,6 +872,8 @@ try {
             feedback_set();
         case 'stats':
             stats();
+        case 'avatar_put':
+            avatar_put();
         default:
             fail('Unknown action.', 404);
     }

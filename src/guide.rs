@@ -1,12 +1,14 @@
-//! The guided view: five steps across the top of the Deck builder, with a
+//! The guided view: six steps across the top of the Deck builder, with a
 //! line saying what to do now and a button that does it.
 //!
 //! 1. Pick a commander (the panel on the left).
 //! 2. Set your budget (the Budget switch, on the step's own line).
-//! 3. Fix your mana base (the Mana base window).
-//! 4. Build your deck (the Template, every suggested card by type, and
+//! 3. Pick a theme (one of EDHREC's for the commander, on its own page):
+//!    the suggestions from then on come from that theme's decks.
+//! 4. Fix your mana base (the Mana base page).
+//! 5. Build your deck (the Template, every suggested card by type, and
 //!    Complete deck to fill it to 100 automatically).
-//! 5. Complete your deck: its link, Stats, Share and Buy.
+//! 6. Complete your deck: its link, Stats, Share and Buy (the Finish page).
 //!
 //! The steps are a guide, not a gate: any step can be clicked at any time
 //! (once there's a commander), and the menu bar's buttons still work.
@@ -19,15 +21,16 @@ use crate::{account, deck, is_narrow, theme, App, Pane};
 pub enum Step {
     Commander,
     Budget,
+    Theme,
     ManaBase,
     Template,
     Complete,
 }
 
 impl Step {
-    const ALL: [Step; 5] = [Step::Commander, Step::Budget, Step::ManaBase, Step::Template, Step::Complete];
+    const ALL: [Step; 6] = [Step::Commander, Step::Budget, Step::Theme, Step::ManaBase, Step::Template, Step::Complete];
 
-    fn number(self) -> usize {
+    pub fn number(self) -> usize {
         Step::ALL.iter().position(|s| *s == self).unwrap_or(0) + 1
     }
 
@@ -35,11 +38,13 @@ impl Step {
         match (self, narrow) {
             (Step::Commander, false) => "Pick a commander",
             (Step::Budget, false) => "Set your budget",
+            (Step::Theme, false) => "Pick a theme",
             (Step::ManaBase, false) => "Fix your mana base",
             (Step::Template, false) => "Build your deck",
             (Step::Complete, false) => "Complete your deck",
             (Step::Commander, true) => "Commander",
             (Step::Budget, true) => "Budget",
+            (Step::Theme, true) => "Theme",
             (Step::ManaBase, true) => "Mana",
             (Step::Template, true) => "Build",
             (Step::Complete, true) => "Finish",
@@ -57,6 +62,7 @@ pub struct Guide {
     /// The Budget step has been shown, and the Mana base and Template
     /// windows opened, for this commander.
     seen_budget: bool,
+    seen_theme: bool,
     seen_mana: bool,
     seen_template: bool,
     /// Last frame's window states, to notice one being closed.
@@ -77,6 +83,7 @@ impl Guide {
         Guide {
             step: Step::Commander,
             seen_budget: false,
+            seen_theme: false,
             seen_mana: false,
             seen_template: false,
             mana_was_open: false,
@@ -95,6 +102,7 @@ impl App {
         let full = self.deck.as_ref().is_some_and(|d| d.count() >= deck::DECK_SIZE);
         let g = &mut self.guide;
         g.seen_budget = false;
+        g.seen_theme = false;
         g.seen_mana = false;
         g.seen_template = false;
         g.show_complete = false;
@@ -106,6 +114,7 @@ impl App {
     pub(crate) fn guide_after_windows(&mut self) {
         let g = &mut self.guide;
         g.seen_budget |= g.step == Step::Budget;
+        g.seen_theme |= g.step == Step::Theme;
         g.seen_mana |= self.mana_open;
         g.seen_template |= self.template_open;
         if g.step == Step::ManaBase && g.mana_was_open && !self.mana_open {
@@ -122,6 +131,7 @@ impl App {
         match step {
             Step::Commander => self.commander.is_some(),
             Step::Budget => self.guide.seen_budget,
+            Step::Theme => self.guide.seen_theme,
             Step::ManaBase => self.guide.seen_mana,
             Step::Template => self.guide.seen_template,
             Step::Complete => self.deck.as_ref().is_some_and(|d| d.count() == deck::DECK_SIZE),
@@ -132,24 +142,25 @@ impl App {
     pub(crate) fn go_to_step(&mut self, step: Step, ctx: &egui::Context) {
         self.guide.step = step;
         match step {
-            // Steps 1 and 5 have no page: going to one closes Mana base and
-            // Build your deck, which would otherwise hold the bar on theirs.
+            // Mana base and Build your deck are pages that hold the bar on
+            // their own step while open, so every other step closes them.
             Step::Commander => {
                 self.mana_open = false;
                 self.template_open = false;
                 self.pane = Pane::Commanders;
             }
-            // The budget is set on the step's own line: nothing in the way.
-            Step::Budget => {
+            // The budget is set on the step's own line, the theme on its
+            // own page.
+            Step::Budget | Step::Theme => {
                 self.mana_open = false;
                 self.template_open = false;
             }
-            // Steps 3 and 4 each have a window: going to one closes the other.
+            // Steps 4 and 5 each have a page: going to one closes the other.
             Step::ManaBase => {
                 self.template_open = false;
                 self.open_mana_base(ctx);
             }
-            // Step 4 opens at the Template (the phone shows one pane at a time).
+            // Step 5 opens at the Template (the phone shows one pane at a time).
             Step::Template => {
                 self.mana_open = false;
                 self.template_open = true;
@@ -193,11 +204,11 @@ impl App {
             if narrow {
                 // A phone: a grid of equal buttons rather than a wrapping
                 // row (which left arrows dangling and a step on its own
-                // line): the five steps across, or three and two when
-                // narrower. Share and Buy are on step 5's line.
+                // line): the six steps across, or two rows of three when
+                // narrower.
                 let gap = 4.0;
                 let width = ui.available_width();
-                let per_row = if width >= 480.0 { 5 } else { 3 };
+                let per_row = if width >= 560.0 { 6 } else { 3 };
                 let w = (width - gap * (per_row - 1) as f32) / per_row as f32;
                 for row in Step::ALL.chunks(per_row) {
                     ui.horizontal(|ui| {
@@ -285,6 +296,7 @@ impl App {
         let hint = match step {
             Step::Commander => "Search for a commander, or pick a random one",
             Step::Budget => "Only suggest cards that fit a budget: per card, or for the whole deck",
+            Step::Theme => "Pick one of EDHREC's themes for this commander: the cards suggested come from decks of that theme",
             Step::ManaBase => "Opens Mana base: land total, dual lands, fetches, rocks",
             Step::Template => "Opens Build your deck: the Template, Cards by type and Complete deck",
             Step::Complete => "The deck's link, Stats, Share and Buy",
@@ -375,6 +387,20 @@ impl App {
                         next_button(ui, go);
                     });
                 });
+            }
+            // The themes are on the page below: just where it stands, and
+            // the way back and on.
+            Step::Theme => {
+                let theme = self.deck.as_ref().and_then(|d| d.theme.as_ref().map(|(n, _)| n.clone()));
+                ui.label(match theme {
+                    Some(t) => format!("Theme: {t}."),
+                    None => "Theme: any (all of EDHREC's decks for this commander).".to_string(),
+                });
+                let back = format!("‹ Previous: {}", Step::Budget.label(narrow));
+                if action(ui, &back, theme::step(Step::Budget.number())).clicked() {
+                    *go = Some(Step::Budget);
+                }
+                next_button(ui, go);
             }
             Step::ManaBase => {
                 let lands = self.deck.as_ref().map(|d| (d.land_count(), d.land_target()));
@@ -597,6 +623,91 @@ impl App {
     }
 }
 
+/// How many themes step 3 shows before "Show all": a commander can have 70
+/// and more, most of them a handful of decks.
+const THEMES_SHOWN: usize = 18;
+
+impl App {
+    /// Step 3, Pick a theme: the commander's themes on EDHREC, most decks
+    /// first. The one picked is saved with the deck, and from then on its
+    /// suggestions (Cards that work with it, the Template's plan cards,
+    /// Complete deck) come from EDHREC's decks of that theme (James,
+    /// 2026-12-04: "make sure they align with the theme chosen").
+    pub(crate) fn theme_page(&mut self, ui: &mut egui::Ui) {
+        let Some(cmd) = self.commander.clone() else { return };
+        theme::card_text(ui);
+        ui.add(egui::Label::new(RichText::new(format!("Pick a theme: {}", cmd.name)).heading()).truncate());
+        ui.separator();
+        ui.label(
+            "EDHREC sorts this commander's decks by what they're built around. Pick a theme and the cards \
+             suggested from here on come from decks of that theme. Any theme uses all of them.",
+        );
+        ui.add_space(6.0);
+        let current = self.deck.as_ref().and_then(|d| d.theme.clone());
+        let loading = matches!(self.suggestions, crate::SuggestState::Loading);
+        let mut chosen: Option<Option<(String, String)>> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if loading && self.commander_themes.0 != cmd.id {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading this commander's themes from EDHREC…");
+                });
+                return;
+            }
+            let themes = if self.commander_themes.0 == cmd.id { self.commander_themes.1.as_slice() } else { &[] };
+            if themes.is_empty() {
+                ui.label(RichText::new("EDHREC has no themes for this commander, so its suggestions come from every deck.").weak());
+                return;
+            }
+            let colour = theme::step(Step::Theme.number());
+            // A big button per theme: filled when it's the deck's.
+            let pick = |ui: &mut egui::Ui, on: bool, text: String| {
+                let label = if on { RichText::new(format!("✔ {text}")).strong().color(egui::Color32::WHITE) } else { RichText::new(text) };
+                let mut b = egui::Button::new(label).rounding(6.0).min_size(egui::vec2(0.0, 34.0));
+                b = if on { b.fill(colour) } else { b.stroke(egui::Stroke::new(1.0_f32, colour)) };
+                ui.add(b)
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                if pick(ui, current.is_none(), "Any theme".into()).on_hover_text("Every deck EDHREC has for this commander").clicked() {
+                    chosen = Some(None);
+                }
+                let shown = if self.all_themes { themes.len() } else { THEMES_SHOWN.min(themes.len()) };
+                for t in &themes[..shown] {
+                    let on = current.as_ref().is_some_and(|(_, s)| *s == t.slug);
+                    let plural = if t.decks == 1 { "deck" } else { "decks" };
+                    if pick(ui, on, format!("{}  ·  {} {plural}", t.name, t.decks)).clicked() {
+                        chosen = Some(Some((t.name.clone(), t.slug.clone())));
+                    }
+                }
+            });
+            if themes.len() > THEMES_SHOWN {
+                ui.add_space(6.0);
+                let text = if self.all_themes { "Show fewer".to_string() } else { format!("Show all {} themes", themes.len()) };
+                if ui.button(text).clicked() {
+                    self.all_themes = !self.all_themes;
+                }
+            }
+            // A theme picked from beyond the first few stays visible.
+            if let Some((name, slug)) = &current {
+                if !self.all_themes && !themes[..THEMES_SHOWN.min(themes.len())].iter().any(|t| &t.slug == slug) {
+                    ui.label(RichText::new(format!("This deck's theme: {name}")).strong());
+                }
+            }
+            ui.add_space(8.0);
+            if loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading suggestions for this theme…");
+                });
+            }
+        });
+        if let Some(t) = chosen {
+            self.set_deck_theme(t, ui.ctx());
+        }
+    }
+}
+
 fn action(ui: &mut egui::Ui, text: &str, colour: egui::Color32) -> egui::Response {
     ui.add(action_button(text, colour))
 }
@@ -652,6 +763,46 @@ mod tests {
             });
         }
         out
+    }
+
+    /// Step 3 on a phone: the six steps and the page of themes (42 of them,
+    /// some long) all fit the screen's width.
+    #[test]
+    fn theme_step_fits_a_phone() {
+        let ctx = egui::Context::default();
+        let width = 360.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
+            ..Default::default()
+        };
+        let card: crate::scryfall::Card = serde_json::from_value(serde_json::json!({
+            "id": "test-konrad", "name": "Syr Konrad, the Grim", "type_line": "Legendary Creature — Human Knight",
+            "color_identity": ["B"]
+        }))
+        .unwrap();
+        let theme = |name: &str, slug: &str, decks| crate::edhrec::Theme { name: name.into(), slug: slug.into(), decks };
+        let mut app = None;
+        let mut used = 0.0;
+        for _ in 0..3 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                let app = app.get_or_insert_with(|| {
+                    let mut a = App::new(ctx);
+                    a.deck = Some(crate::deck::Deck::new(&card.id, &card.name));
+                    a.commander = Some(card.clone());
+                    a.suggestions = crate::SuggestState::Idle;
+                    let mut themes = vec![theme("Mill", "mill", 440), theme("Self-Mill", "self-mill", 194)];
+                    themes.extend((0..40).map(|i| theme(&format!("Long theme name number {i}"), &format!("t{i}"), 3)));
+                    a.commander_themes = (card.id.clone(), themes);
+                    a.guide.step = Step::Theme;
+                    a
+                });
+                app.guide_bar(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.theme_page(ui));
+                used = ctx.used_rect().width();
+            });
+        }
+        assert!(used <= width + 0.5, "drew {used} px wide on a {width} px screen");
+        assert_eq!(app.unwrap().guide.step, Step::Theme, "the bar stays on step 3");
     }
 
     #[test]

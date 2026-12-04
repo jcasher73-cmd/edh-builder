@@ -403,7 +403,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, deck: &Deck, commander: &Card)
         let button = egui::Button::new(
             RichText::new(format!("🛒 Open a cart on {store}")).size(16.0).strong().color(egui::Color32::WHITE),
         )
-        .fill(crate::theme::step(5))
+        .fill(crate::theme::step(6))
         .rounding(6.0);
         let hint = format!("Opens {store} in a new tab with this list ready to add to your cart");
         if ui.add(button).on_hover_text(hint).clicked() {

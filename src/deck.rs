@@ -213,6 +213,11 @@ pub struct Deck {
     /// This deck's template targets. `None` = the Command Zone's numbers.
     #[serde(default)]
     pub template: Option<crate::template::Targets>,
+    /// The deck's EDHREC theme, (name, slug): ("Self-Mill", "self-mill").
+    /// Its suggestions come from that theme's decks for the commander.
+    /// `None`: from all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<(String, String)>,
     /// When it was last saved (ms since 1970), so between this browser and
     /// the account the newer copy wins. 0: saved before this existed.
     #[serde(default)]

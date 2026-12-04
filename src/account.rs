@@ -36,6 +36,40 @@ pub struct User {
     /// The site's owner, who sees the Feedback inbox.
     #[serde(default)]
     pub admin: bool,
+    /// The profile picture: a small PNG, base64. `None`: none chosen.
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+/// The profile picture's size: pictures are cropped square and shrunk to
+/// this before they're sent, so the server keeps a few KB per account.
+pub const AVATAR_SIZE: u32 = 128;
+
+/// A picked picture (JPEG or PNG, any size) made into the profile picture:
+/// cropped to a square from its middle, shrunk, as PNG.
+pub fn shrink_avatar(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|_| "that file isn't a JPEG or PNG picture".to_string())?;
+    let small = img.resize_to_fill(AVATAR_SIZE, AVATAR_SIZE, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    small.to_rgba8().write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+/// Sets the profile picture (a PNG from `shrink_avatar`), or with `None`
+/// removes it. The account as it now is.
+pub async fn set_avatar(png: Option<Vec<u8>>) -> Result<User, String> {
+    use base64::Engine as _;
+    let png = png.map(|p| base64::engine::general_purpose::STANDARD.encode(p));
+    field(net::api("a=avatar_put", Some(&json!({ "png": png }))).await?, "user")
+}
+
+/// The profile picture's pixels, from the account's base64 PNG.
+pub fn avatar_image(b64: &str) -> Option<egui::ColorImage> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -214,6 +248,8 @@ pub enum Msg {
     /// An inbox item was marked or deleted (then the list is reloaded).
     InboxChanged(Result<(), String>),
     Counts(Result<Counts, String>),
+    /// The profile picture was set or removed: the account as it now is.
+    Avatar(Result<User, String>),
 }
 
 #[derive(PartialEq)]
@@ -277,6 +313,11 @@ pub struct State {
     /// Ask again for the totals at this time (ms since 1970); 0 = now.
     pub counts_due: u64,
     pub counts_busy: bool,
+
+    /// A profile picture is being sent.
+    pub avatar_busy: bool,
+    /// The last profile picture problem, shown in the account menu.
+    pub avatar_error: Option<String>,
 }
 
 impl State {
@@ -315,6 +356,8 @@ impl State {
             counts: None,
             counts_due: 0,
             counts_busy: false,
+            avatar_busy: false,
+            avatar_error: None,
         }
     }
 
@@ -737,6 +780,25 @@ pub fn inbox_window(ctx: &egui::Context, st: &mut State, window: egui::Window) -
 
 #[cfg(test)]
 mod tests {
+    /// A wide photo comes out a small square PNG the server accepts (it
+    /// refuses anything but PNG, and over 256 px), and reads back in.
+    #[test]
+    fn profile_picture_is_cropped_and_shrunk() {
+        let photo = image::RgbImage::from_fn(900, 600, |x, _| image::Rgb([(x % 256) as u8, 80, 160]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        photo.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let png = super::shrink_avatar(jpeg.get_ref()).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let back = image::load_from_memory(&png).unwrap();
+        assert_eq!((back.width(), back.height()), (super::AVATAR_SIZE, super::AVATAR_SIZE));
+        assert!(png.len() < 100_000, "{} bytes", png.len());
+
+        use base64::Engine as _;
+        let img = super::avatar_image(&base64::engine::general_purpose::STANDARD.encode(&png)).unwrap();
+        assert_eq!(img.size, [128, 128]);
+        assert!(super::shrink_avatar(b"not a picture").is_err());
+    }
+
     #[test]
     fn replies_parse() {
         let me: super::Me = serde_json::from_str(

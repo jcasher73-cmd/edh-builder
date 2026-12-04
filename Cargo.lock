@@ -923,6 +923,7 @@ dependencies = [
 name = "edh-builder"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "calamine",
  "eframe",
  "egui_extras",

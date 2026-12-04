@@ -151,13 +151,15 @@ pub fn pip(letter: &str) -> Color32 {
     Color32::from_rgb(r_, g_, b_)
 }
 
-/// The guided view's step colours, 1 to 5: blue moving to green as the
+/// The guided view's step colours, 1 to 6: blue moving to green as the
 /// deck comes together (blue to bluish green in Red-green mode, which stays
 /// distinct without red-green vision). Dark enough for white text on top.
 pub fn step(n: usize) -> Color32 {
     let colours = match current() {
-        Scheme::Dark | Scheme::Light => [(52, 101, 164), (40, 112, 152), (30, 124, 140), (30, 128, 96), (40, 136, 56)],
-        Scheme::RedGreen => [(0, 72, 140), (0, 88, 155), (0, 105, 170), (0, 120, 140), (0, 130, 100)],
+        Scheme::Dark | Scheme::Light => {
+            [(52, 101, 164), (42, 110, 155), (34, 119, 146), (30, 126, 128), (30, 128, 96), (40, 136, 56)]
+        }
+        Scheme::RedGreen => [(0, 72, 140), (0, 85, 152), (0, 98, 165), (0, 110, 160), (0, 120, 140), (0, 130, 100)],
     };
     let (r, g, b) = colours[n.clamp(1, colours.len()) - 1];
     Color32::from_rgb(r, g, b)
@@ -204,23 +206,35 @@ const GROW: f32 = 0.18;
 /// One scheme's share of the wheel, in radians.
 const SLICE: f32 = std::f32::consts::TAU / Scheme::ALL.len() as f32;
 
-/// The colour scheme button: hovering it (or tapping it, on a phone, which
-/// has no hover) grows a wheel below it, the schemes as slices around a
-/// centre circle. Returns the new scheme if one was picked; it's already
-/// applied and saved.
-pub fn menu(ui: &mut egui::Ui) -> Option<Scheme> {
-    let ctx = ui.ctx().clone();
-    let id = ui.make_persistent_id("colour-scheme-menu");
+/// The colour button's size, and its gap from the screen's corner.
+const BUTTON: f32 = 52.0;
+const CORNER_GAP: f32 = 16.0;
+
+/// The colour scheme button: a circle floating in the screen's lower right
+/// corner, over everything, with an eye on a colour gradient (James,
+/// 2026-12-04; it was "🎨 Colours" in the menu bar). Hovering it (or tapping
+/// it, on a phone, which has no hover) grows a wheel above it, the schemes
+/// as slices around a centre circle. Returns the new scheme if one was
+/// picked; it's already applied and saved.
+pub fn menu(ctx: &egui::Context) -> Option<Scheme> {
+    let ctx = ctx.clone();
+    let id = egui::Id::new("colour-scheme-menu");
     // (pinned open by a tap/click, pointer was over the wheel last frame)
     let (mut pinned, over_wheel) = ctx.data(|d| d.get_temp::<(bool, bool)>(id)).unwrap_or_default();
 
-    // Bold: filled with the step bar's first colour, which white text reads
-    // on in every scheme.
+    // The wheel's centre circle: the step bar's first colour, which white
+    // reads on in every scheme.
     let fill = step(1);
     let rim = egui::Stroke::new(2.0_f32, mix(fill, Color32::WHITE, 0.45));
-    let text = egui::RichText::new("🎨 Colours").strong().size(16.0).color(Color32::WHITE);
-    let button = ui
-        .add(egui::Button::new(text).fill(fill).stroke(rim).rounding(12.0))
+    let button = egui::Area::new(id.with("button"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-CORNER_GAP, -CORNER_GAP))
+        .show(&ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(BUTTON, BUTTON), egui::Sense::click());
+            paint_eye_button(ui.painter(), rect, resp.hovered() || resp.is_pointer_button_down_on());
+            resp
+        })
+        .inner
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if button.clicked() {
         pinned = !pinned;
@@ -235,8 +249,8 @@ pub fn menu(ui: &mut egui::Ui) -> Option<Scheme> {
         let size = 2.0 * WHEEL + 16.0;
         let area = egui::Area::new(id.with("wheel"))
             .order(egui::Order::Foreground)
-            .pivot(egui::Align2::RIGHT_TOP)
-            .fixed_pos(button.rect.right_bottom() + egui::vec2(0.0, 4.0))
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(button.rect.right_top() + egui::vec2(0.0, -6.0))
             // Closing: clicks go through to whatever is under it.
             .interactable(want)
             .show(&ctx, |ui| {
@@ -303,7 +317,7 @@ pub fn menu(ui: &mut egui::Ui) -> Option<Scheme> {
             });
         let (c, r) = area.inner;
         // The wheel's disc and the area around it, grown a little so moving
-        // from the button down to it doesn't cross a gap that closes it.
+        // from the button up to it doesn't cross a gap that closes it.
         over_now = ctx
             .pointer_hover_pos()
             .is_some_and(|p| p.distance(c) <= r + 12.0 || area.response.rect.expand(6.0).contains(p));
@@ -320,6 +334,51 @@ pub fn menu(ui: &mut egui::Ui) -> Option<Scheme> {
     }
     ctx.data_mut(|d| d.insert_temp(id, (pinned, over_now)));
     chosen
+}
+
+/// The colour button: a disc shading around its edge through the colour
+/// wheel's hues (a fan of triangles, each rim point its own hue, the centre
+/// pale), and an eye drawn on it. Drawn rather than an emoji, so it looks
+/// the same in every browser. `lit`: hovered or pressed.
+fn paint_eye_button(painter: &egui::Painter, rect: egui::Rect, lit: bool) {
+    let c = rect.center();
+    let r = rect.width() / 2.0;
+    // A soft shadow, so it reads as floating over the page.
+    painter.circle_filled(c + egui::vec2(0.0, 2.0), r + 1.0, Color32::from_black_alpha(70));
+    let mut mesh = egui::Mesh::default();
+    let centre = if lit { Color32::WHITE } else { Color32::from_rgb(235, 235, 245) };
+    mesh.colored_vertex(c, centre);
+    const RIM_STEPS: u32 = 48;
+    for k in 0..=RIM_STEPS {
+        let t = k as f32 / RIM_STEPS as f32;
+        let a = t * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let hue: Color32 = egui::ecolor::Hsva::new(t, 0.75, if lit { 0.95 } else { 0.85 }, 1.0).into();
+        mesh.colored_vertex(c + egui::vec2(a.cos(), a.sin()) * r, hue);
+        if k > 0 {
+            mesh.add_triangle(0, k, k + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.circle_stroke(c, r, egui::Stroke::new(2.0_f32, Color32::from_white_alpha(200)));
+
+    // The eye: an almond of white with a dark outline, a blue iris, a
+    // black pupil and a glint.
+    let (w, h) = (r * 1.25, r * 0.72);
+    let ink = Color32::from_rgb(25, 25, 35);
+    let n = 24;
+    let mut almond = Vec::with_capacity(2 * n);
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        almond.push(c + egui::vec2(-w / 2.0 + w * t, -h / 2.0 * (std::f32::consts::PI * t).sin()));
+    }
+    for i in (1..n).rev() {
+        let t = i as f32 / n as f32;
+        almond.push(c + egui::vec2(-w / 2.0 + w * t, h / 2.0 * (std::f32::consts::PI * t).sin()));
+    }
+    painter.add(egui::Shape::convex_polygon(almond, Color32::WHITE, egui::Stroke::new(2.0_f32, ink)));
+    painter.circle_filled(c, h * 0.42, Color32::from_rgb(40, 110, 200));
+    painter.circle_filled(c, h * 0.2, ink);
+    painter.circle_filled(c + egui::vec2(-h * 0.13, -h * 0.13), h * 0.08, Color32::WHITE);
 }
 
 /// What's at `d` from the wheel's centre: `Some(None)` the centre circle,

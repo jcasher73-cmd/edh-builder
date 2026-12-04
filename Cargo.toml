@@ -16,6 +16,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 urlencoding = "2"
+# The profile picture travels to and from the server as base64 (already in
+# the dependency tree).
+base64 = "0.22"
 # std::time::Instant/SystemTime panic in a browser; this works in both.
 web-time = "1"
 
@@ -35,4 +38,4 @@ wasm-bindgen-futures = "0.4"
 gloo-timers = { version = "0.3", features = ["futures"] }
 # Share window's "Save file": hands the browser a file to download.
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "Url", "Document", "Element", "History", "HtmlAnchorElement", "HtmlElement", "Location", "Window", "AddEventListenerOptions", "DomRect", "EventTarget", "Touch", "TouchEvent", "TouchList"] }
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "Url", "Document", "Element", "History", "HtmlAnchorElement", "HtmlElement", "Location", "Window", "AddEventListenerOptions", "DomRect", "EventTarget", "Touch", "TouchEvent", "TouchList", "File", "FileList", "HtmlInputElement"] }

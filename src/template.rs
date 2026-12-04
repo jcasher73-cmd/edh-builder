@@ -809,7 +809,7 @@ pub fn show(ui: &mut egui::Ui, deck: &Deck, sugg: SuggestInput) -> Vec<Edit> {
         });
         ui.add_space(6.0);
         let finish = egui::Button::new(RichText::new("Finish ›").strong().color(egui::Color32::WHITE))
-            .fill(crate::theme::step(5))
+            .fill(crate::theme::step(6))
             .rounding(6.0);
         if ui.add(finish).on_hover_text("Stats, views, Share and Buy for the deck").clicked() {
             edits.push(Edit::Finish);
@@ -974,7 +974,7 @@ fn swap_button(ui: &mut egui::Ui, f: &Fill, targets: &Targets, swaps: Vec<(Strin
         if swaps.len() == 1 { "" } else { "s" }
     ));
     let text = RichText::new(format!("Swap {} for plan cards", swaps.len())).strong().color(egui::Color32::WHITE);
-    let button = egui::Button::new(text).fill(crate::theme::step(4)).rounding(6.0);
+    let button = egui::Button::new(text).fill(crate::theme::step(5)).rounding(6.0);
     if ui.add(button).on_hover_text("Takes out the cards below and adds the plan cards beside them").clicked() {
         edits.push(Edit::Swap(swaps.clone()));
     }

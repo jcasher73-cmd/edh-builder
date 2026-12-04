@@ -30,6 +30,7 @@ mod manabase;
 #[cfg(not(target_arch = "wasm32"))]
 mod manapool;
 mod net;
+mod pick;
 mod precons;
 mod prices;
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,7 +67,18 @@ enum Msg {
     },
     /// "Pick a random commander": Scryfall's pick, or `None` if none match.
     RandomCommander(Result<Option<Card>, String>),
-    Suggestions { commander_id: String, result: Result<Suggestions, String> },
+    /// EDHREC's suggestions for one commander and theme (slug), and the
+    /// commander's themes. `theme_missing`: EDHREC has no page for that
+    /// theme, so these are from all its decks.
+    Suggestions {
+        commander_id: String,
+        theme: Option<String>,
+        theme_missing: bool,
+        themes: Vec<edhrec::Theme>,
+        result: Result<Suggestions, String>,
+    },
+    /// A picture picked for the account's profile, as the file's bytes.
+    AvatarPicked(Vec<u8>),
     /// A deck card's type line, looked up after it was added.
     /// Either half may be missing if its lookup failed.
     CardDetails { commander_id: String, name: String, details: Option<deck::Details>, salt: Option<f32> },
@@ -266,6 +278,14 @@ struct App {
 
     commander: Option<Card>,
     suggestions: SuggestState,
+    /// The commander's EDHREC themes, for step 3, with its id; empty when
+    /// EDHREC has none (or until its page has loaded).
+    commander_themes: (String, Vec<edhrec::Theme>),
+    /// Step 3 shows every theme, not just the most played.
+    all_themes: bool,
+    /// The account's profile picture as a texture, with the picture's
+    /// base64 text it was made from (to notice it changing).
+    avatar: Option<(String, egui::TextureHandle)>,
     /// The commander's picture at full size (else a thumbnail); click toggles.
     commander_art_big: bool,
     /// The Budget switch: list only suggested cards under $1.
@@ -389,6 +409,9 @@ impl App {
             random_error: None,
             commander: None,
             suggestions: SuggestState::Idle,
+            commander_themes: (String::new(), Vec::new()),
+            all_themes: false,
+            avatar: None,
             commander_art_big: ART_BIG_BY_DEFAULT,
             budget: budget::saved(),
             budget_prices_for: None,
@@ -756,17 +779,16 @@ impl App {
         if matches!(self.tab, Tab::Home | Tab::List) {
             self.tab = Tab::Builder;
         }
-        self.suggestions = SuggestState::Loading;
         self.category = 0;
-        let (id, name, identity, tx, ctx) = (
-            card.id.clone(),
-            card.name.clone(),
-            card.color_identity.clone(),
-            self.tx.clone(),
-            ctx.clone(),
-        );
+        let ctx = ctx.clone();
         // Each commander keeps its own deck; pick up where it was left.
         let mut deck = deck::Deck::load(&card.id, &card.name);
+        // A new deck starts on the theme its commander was searched by (step
+        // 3 can change it; if this commander has no such theme on EDHREC, the
+        // suggestions' reply clears it).
+        if deck.cards.is_empty() && deck.theme.is_none() {
+            deck.theme = self.theme.clone();
+        }
         // A new deck starts with its basics already filled in. Not saved yet:
         // just looking at a commander shouldn't leave a deck file behind.
         deck.rebalance_basics(&deck::basics_for(&card.color_identity));
@@ -822,9 +844,38 @@ impl App {
         self.check_account_copy(&ctx);
         // On a phone, picking a commander moves on to its cards.
         self.pane = Pane::Cards;
+        self.load_edhrec(&ctx);
+    }
+
+    /// The commander's suggestions from EDHREC, from its decks of the deck's
+    /// theme when it has one: Cards that work with it, the Template's plan
+    /// cards and Complete deck all draw on these, so they follow the theme.
+    fn load_edhrec(&mut self, ctx: &egui::Context) {
+        let Some(card) = &self.commander else { return };
+        self.suggestions = SuggestState::Loading;
+        // The plan cards' roles were looked up for the old list.
+        self.plan_roles = (String::new(), 0, None);
+        let theme = self.deck.as_ref().and_then(|d| d.theme.as_ref().map(|(_, slug)| slug.clone()));
+        let (id, name, identity, tx, ctx) =
+            (card.id.clone(), card.name.clone(), card.color_identity.clone(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
-            let result = match edhrec::commander_lists(&name).await {
-                Ok(Some(lists)) => Ok(Suggestions::Edhrec(lists)),
+            // The theme's page carries the commander's themes as well, so
+            // one request; the plain page only if the theme has none.
+            let themed = match &theme {
+                Some(t) => edhrec::commander_page(&name, Some(t)).await.ok().flatten(),
+                None => None,
+            };
+            let theme_missing = theme.is_some() && themed.is_none();
+            let page = match themed {
+                Some(p) => Ok(Some(p)),
+                None => edhrec::commander_page(&name, None).await,
+            };
+            let mut themes = Vec::new();
+            let result = match page {
+                Ok(Some(p)) => {
+                    themes = p.themes;
+                    Ok(Suggestions::Edhrec(p.lists))
+                }
                 Ok(None) => {
                     // Colour identity is the deck's hard limit: every card must
                     // fit inside it, which is exactly Scryfall's `id<=`.
@@ -834,9 +885,20 @@ impl App {
                 }
                 Err(e) => Err(e),
             };
-            let _ = tx.send(Msg::Suggestions { commander_id: id, result });
+            let _ = tx.send(Msg::Suggestions { commander_id: id, theme, theme_missing, themes, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Step 3: the deck's theme, saved with it, and its suggestions reloaded.
+    pub(crate) fn set_deck_theme(&mut self, theme: Option<(String, String)>, ctx: &egui::Context) {
+        let Some(deck) = &mut self.deck else { return };
+        if deck.theme == theme {
+            return;
+        }
+        deck.theme = theme;
+        self.save_deck();
+        self.load_edhrec(ctx);
     }
 
     /// Adds a card to the deck (ignored if it's already there) and saves,
@@ -1803,7 +1865,7 @@ impl App {
                 theme::card_text(ui);
                 ui.horizontal_wrapped(|ui| {
                     let button = egui::Button::new(RichText::new("💾 Save your deck").strong().color(egui::Color32::WHITE))
-                        .fill(theme::step(5))
+                        .fill(theme::step(6))
                         .rounding(6.0);
                     save = ui.add(button).on_hover_text("Saves it, and gives a link that opens it anywhere").clicked();
                     let (game_changers, pending) = self.game_changers();
@@ -1899,7 +1961,7 @@ impl App {
         }
     }
 
-    fn drain_messages(&mut self) {
+    fn drain_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Commanders { generation, result } if generation == self.search_generation => {
@@ -1914,6 +1976,9 @@ impl App {
                 }
                 Msg::Commanders { .. } => {} // stale
                 Msg::Themes(result) => self.themes = Some(result),
+                Msg::AvatarPicked(bytes) => {
+                    self.avatar_picked(bytes, ctx);
+                }
                 Msg::Account(m) => self.account_inbox.push(m),
                 Msg::PlanRoles { commander_id, result } if commander_id == self.plan_roles.0 => {
                     self.plan_roles.2 = Some(result);
@@ -1965,10 +2030,21 @@ impl App {
                         Err(e) => self.random_error = Some(format!("Couldn't pick one: {e}")),
                     }
                 }
-                Msg::Suggestions { commander_id, result } => {
+                Msg::Suggestions { commander_id, theme, theme_missing, themes, result } => {
                     if self.commander.as_ref().map(|c| &c.id) != Some(&commander_id) {
                         continue; // user picked someone else meanwhile
                     }
+                    let deck_theme = self.deck.as_ref().and_then(|d| d.theme.as_ref().map(|(_, s)| s.clone()));
+                    if deck_theme != theme {
+                        continue; // the theme was changed meanwhile
+                    }
+                    if theme_missing {
+                        // The search's theme isn't one of this commander's.
+                        if let Some(d) = &mut self.deck {
+                            d.theme = None;
+                        }
+                    }
+                    self.commander_themes = (commander_id, themes);
                     self.suggestions = match result {
                         Ok(Suggestions::Edhrec(lists)) => {
                             let best = best_synergy(&lists);
@@ -2330,9 +2406,20 @@ impl App {
 
         ui.separator();
         ui.heading("Cards that work with it");
-        ui.label(RichText::new("Step 4 by hand: click + to add a card to the deck.").weak());
+        ui.label(RichText::new("Step 5 by hand: click + to add a card to the deck.").weak());
 
         self.budget_summary(ui);
+        // Which decks these come from, with the way to change it.
+        let theme = self.deck.as_ref().and_then(|d| d.theme.as_ref().map(|(n, _)| n.clone()));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(match theme {
+                Some(t) => format!("Theme: {t}, from EDHREC's {t} decks for this commander."),
+                None => "Theme: any.".to_string(),
+            });
+            if ui.small_button("Change").on_hover_text("Step 3, Pick a theme").clicked() {
+                self.go_to_step(guide::Step::Theme, ui.ctx());
+            }
+        });
         self.request_suggestion_prices(ui.ctx(), false);
         let rule = self.budget_rule();
         let rule_text = rule.map(|r| r.describe(&self.budget)).unwrap_or_default();
@@ -2693,7 +2780,7 @@ fn add_button(ui: &mut egui::Ui, deck: Option<&deck::Deck>, name: &str) -> bool 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         touch_keyboard::new_frame(ctx);
-        self.drain_messages();
+        self.drain_messages(ctx);
         self.account_update(ctx);
         self.apply_random_pick(ctx);
         self.open_shared(ctx);
@@ -2717,6 +2804,9 @@ impl eframe::App for App {
         self.shared_strip(ctx);
         self.import_window(ctx);
         self.account_windows(ctx);
+        // Floats in the lower right corner, over every page.
+        theme::menu(ctx);
+        self.sync_avatar(ctx);
         match self.tab {
             Tab::Home => return self.home_page(ctx),
             Tab::List => return self.list_page(ctx),
@@ -2737,6 +2827,13 @@ impl eframe::App for App {
         // 2026-12-03: "I don't need the bottom pane at all").
         if self.guide.step == guide::Step::Budget && self.commander.is_some() {
             egui::CentralPanel::default().show(ctx, |_| {});
+            self.deck_windows(ctx);
+            self.guide_after_windows();
+            return;
+        }
+        // Step 3 is a page of its own: the commander's themes.
+        if self.guide.step == guide::Step::Theme && self.commander.is_some() && !self.mana_open && !self.template_open {
+            egui::CentralPanel::default().show(ctx, |ui| self.theme_page(ui));
             self.deck_windows(ctx);
             self.guide_after_windows();
             return;
@@ -2776,6 +2873,11 @@ impl App {
         ui.selectable_value(&mut self.tab, Tab::Builder, tab("Deck builder"));
         ui.selectable_value(&mut self.tab, Tab::List, tab("Card list"))
             .on_hover_text("Collect cards from any Scryfall search into a list");
+        // The landing page has no deck to view (James, 2026-12-04: "remove
+        // the buttons and options for deck views from the landing page").
+        if self.tab == Tab::Home {
+            return;
+        }
         ui.separator();
         if !is_narrow(ui.ctx()) {
             ui.label(RichText::new("Deck view:").weak());
@@ -2905,7 +3007,8 @@ impl App {
         }
     }
 
-    /// The menu bar's right end: Import and the colour scheme.
+    /// The menu bar's right end: Import, the account and feedback. (The
+    /// colour scheme floats in the lower right corner: `theme::menu`.)
     fn top_bar_right(&mut self, ui: &mut egui::Ui) {
         let narrow = is_narrow(ui.ctx());
         // On a narrow phone they don't fit after the tools: a line of their own.
@@ -2918,7 +3021,6 @@ impl App {
             logo(ui, LOGO_HEIGHT);
             self.site_counts(ui);
         }
-        theme::menu(ui);
         let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
         let label = if narrow { "📥" } else { "📥 Import" };
         if ui.button(label).on_hover_text(hint).clicked() {
@@ -3013,8 +3115,13 @@ impl App {
             Some((name, about)) => {
                 let waiting = if self.account.is_admin() { self.account.feedback_waiting() } else { 0 };
                 let label = if waiting > 0 { format!("{name} ({waiting}) \u{25be}") } else { format!("{name} \u{25be}") };
-                ui.menu_button(label, |ui| {
+                // With a profile picture, it goes in front of the name, round.
+                let picture = self.avatar.as_ref().map(|(_, tex)| {
+                    egui::Image::from_texture(tex).fit_to_exact_size(egui::vec2(26.0, 26.0)).rounding(13.0)
+                });
+                let menu = |ui: &mut egui::Ui| {
                     ui.label(RichText::new(format!("Signed in: {about}")).weak());
+                    self.avatar_menu(ui);
                     if self.account.is_admin() {
                         let text = if waiting > 0 { format!("Feedback inbox ({waiting} new)") } else { "Feedback inbox".into() };
                         if ui.button(text).clicked() {
@@ -3036,9 +3143,12 @@ impl App {
                         });
                         ui.close_menu();
                     }
-                })
-                .response
-                .on_hover_text("Your account");
+                };
+                let response = match picture {
+                    Some(image) => ui.menu_image_text_button(image, label, menu).response,
+                    None => ui.menu_button(format!("\u{1f464} {label}"), menu).response,
+                };
+                response.on_hover_text("Your account");
             }
             None => {
                 let ready = self.account.me.is_some();
@@ -3050,6 +3160,65 @@ impl App {
                 if ui.button("My decks").on_hover_text("The decks saved in this browser").clicked() {
                     self.open_my_decks(ui.ctx());
                 }
+            }
+        }
+    }
+
+    /// The account menu's profile picture options: choose one (a JPEG or PNG,
+    /// cropped square and shrunk before it's sent), or remove it.
+    fn avatar_menu(&mut self, ui: &mut egui::Ui) {
+        if self.account.avatar_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Saving your picture…");
+            });
+            return;
+        }
+        let has = self.account.user().is_some_and(|u| u.avatar.is_some());
+        let label = if has { "🖼 Change profile picture…" } else { "🖼 Add a profile picture…" };
+        if ui.button(label).on_hover_text("A JPEG or PNG; it's cropped square and shown small").clicked() {
+            let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
+            pick::image(move |bytes| {
+                let _ = tx.send(Msg::AvatarPicked(bytes));
+                ctx.request_repaint();
+            });
+            ui.close_menu();
+        }
+        if has && ui.button("Remove profile picture").clicked() {
+            self.account.avatar_busy = true;
+            self.account.avatar_error = None;
+            account_task!(self, ui.ctx(), async { account::Msg::Avatar(account::set_avatar(None).await) });
+            ui.close_menu();
+        }
+        if let Some(e) = &self.account.avatar_error {
+            ui.colored_label(theme::warn(), format!("Profile picture: {e}"));
+        }
+    }
+
+    /// A picked file: made into the profile picture and sent.
+    fn avatar_picked(&mut self, bytes: Vec<u8>, ctx: &egui::Context) {
+        // A phone photo is a few MB; much past that it's not a photo.
+        const MAX: usize = 25 * 1024 * 1024;
+        let png = if bytes.len() > MAX { Err("that file is too big".to_string()) } else { account::shrink_avatar(&bytes) };
+        match png {
+            Ok(png) => {
+                self.account.avatar_busy = true;
+                self.account.avatar_error = None;
+                account_task!(self, ctx, async move { account::Msg::Avatar(account::set_avatar(Some(png)).await) });
+            }
+            Err(e) => self.account.avatar_error = Some(e),
+        }
+    }
+
+    /// Keeps the profile picture's texture in step with the account's.
+    fn sync_avatar(&mut self, ctx: &egui::Context) {
+        let want = self.account.user().and_then(|u| u.avatar.clone());
+        match want {
+            None => self.avatar = None,
+            Some(b64) if self.avatar.as_ref().is_some_and(|(have, _)| *have == b64) => {}
+            Some(b64) => {
+                self.avatar = account::avatar_image(&b64)
+                    .map(|img| (b64, ctx.load_texture("profile-picture", img, egui::TextureOptions::LINEAR)));
             }
         }
     }
@@ -3312,6 +3481,13 @@ impl App {
             account::Msg::Signed(Err(e)) => {
                 st.busy = false;
                 st.message = Some((false, e));
+            }
+            account::Msg::Avatar(result) => {
+                st.avatar_busy = false;
+                match result {
+                    Ok(user) => st.set_user(Some(user)),
+                    Err(e) => st.avatar_error = Some(e),
+                }
             }
             account::Msg::SignedOut => {
                 st.set_user(None);
@@ -3626,11 +3802,11 @@ impl eframe::App for InventoryApp {
                 ui.label(RichText::new("MTG Jim · Mana Pool inventory").size(18.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     logo(ui, LOGO_HEIGHT);
-                    theme::menu(ui);
                 });
             });
         });
         self.inventory.show(ctx);
+        theme::menu(ctx);
     }
 }
 

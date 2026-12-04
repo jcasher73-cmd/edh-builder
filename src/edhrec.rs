@@ -12,6 +12,11 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 struct Page {
     container: Container,
+    /// Commander pages' side panels; `taglinks` is the commander's themes.
+    /// Left as JSON: other pages' panels have other shapes, and a mismatch
+    /// there mustn't break reading their card lists.
+    #[serde(default)]
+    panels: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,9 +120,49 @@ pub async fn card_salt(name: &str) -> Result<f32, String> {
 }
 
 /// `Ok(None)` when EDHREC has no page for this commander (new or rarely played).
+#[cfg(test)]
 pub async fn commander_lists(name: &str) -> Result<Option<Vec<CardList>>, String> {
-    let url = format!("https://json.edhrec.com/pages/commanders/{}.json", slug(name));
-    Ok(net::get_json::<Page>(&url).await?.map(|p| p.container.json_dict.cardlists))
+    Ok(commander_page(name, None).await?.map(|p| p.lists))
+}
+
+/// A commander's EDHREC page: its card lists, and the themes its decks are
+/// sorted into.
+#[derive(Debug, Clone)]
+pub struct CommanderPage {
+    pub lists: Vec<CardList>,
+    /// Most decks first (76 for Syr Konrad on 2026-12-04, from 440 decks
+    /// down to 1).
+    pub themes: Vec<Theme>,
+}
+
+/// The commander's page, or with `theme` (a theme's slug, "self-mill") the
+/// page for just that theme's decks: the same lists, from those decks only.
+/// Both carry the commander's full list of themes. `Ok(None)` when EDHREC has
+/// no such page.
+pub async fn commander_page(name: &str, theme: Option<&str>) -> Result<Option<CommanderPage>, String> {
+    let url = match theme {
+        Some(t) => format!("https://json.edhrec.com/pages/commanders/{}/{t}.json", slug(name)),
+        None => format!("https://json.edhrec.com/pages/commanders/{}.json", slug(name)),
+    };
+    let Some(page) = net::get_json::<Page>(&url).await? else { return Ok(None) };
+    Ok(Some(CommanderPage { themes: taglinks(&page.panels), lists: page.container.json_dict.cardlists }))
+}
+
+/// `panels.taglinks`: `{"value": "Self-Mill", "slug": "self-mill", "count": 194}`.
+fn taglinks(panels: &serde_json::Value) -> Vec<Theme> {
+    let Some(list) = panels.get("taglinks").and_then(|t| t.as_array()) else { return Vec::new() };
+    let mut themes: Vec<Theme> = list
+        .iter()
+        .filter_map(|t| {
+            Some(Theme {
+                name: t.get("value")?.as_str()?.to_string(),
+                slug: t.get("slug")?.as_str()?.to_string(),
+                decks: t.get("count").and_then(|c| c.as_u64()).unwrap_or(0) as u32,
+            })
+        })
+        .collect();
+    themes.sort_by_key(|t| std::cmp::Reverse(t.decks));
+    themes
 }
 
 /// A deck theme EDHREC tracks ("Tokens", "+1/+1 Counters", "Aristocrats").
@@ -241,6 +286,33 @@ mod tests {
         assert!(golgari.len() >= 10, "{golgari:?}");
         let any = crate::scryfall::block(theme_commanders("aristocrats", None)).unwrap();
         assert!(any.len() >= 20, "{any:?}");
+    }
+
+    #[test]
+    fn reads_a_commanders_themes() {
+        let panels = serde_json::json!({ "taglinks": [
+            { "value": "Reanimator", "slug": "reanimator", "count": 345 },
+            { "value": "Mill", "slug": "mill", "count": 440 },
+            { "slug": "broken" },
+        ]});
+        let themes = super::taglinks(&panels);
+        assert_eq!(themes.len(), 2, "one without a name is skipped");
+        assert_eq!((themes[0].slug.as_str(), themes[0].decks), ("mill", 440), "most decks first");
+        assert!(super::taglinks(&serde_json::Value::Null).is_empty());
+    }
+
+    /// Hits EDHREC: `cargo test -- --ignored`. A theme's page for a commander
+    /// has its own lists and the same themes.
+    #[test]
+    #[ignore]
+    fn live_commander_theme() {
+        let all = crate::scryfall::block(super::commander_page("Syr Konrad, the Grim", None)).unwrap().unwrap();
+        let mill = crate::scryfall::block(super::commander_page("Syr Konrad, the Grim", Some("self-mill"))).unwrap().unwrap();
+        assert!(all.themes.len() > 20, "{} themes", all.themes.len());
+        assert_eq!(all.themes.len(), mill.themes.len());
+        let top = |p: &super::CommanderPage| p.lists.iter().find(|l| l.header == "Top Cards").map(|l| l.cardviews[0].name.clone());
+        println!("themes {}: top card {:?}, self-mill's {:?}", all.themes.len(), top(&all), top(&mill));
+        assert!(mill.lists.iter().map(|l| l.cardviews.len()).sum::<usize>() > 50);
     }
 
     /// Hits EDHREC: `cargo test -- --ignored`. Catches its card pages changing.

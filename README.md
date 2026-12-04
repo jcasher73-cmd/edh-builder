@@ -188,39 +188,64 @@ commander, for a wishlist, trade binder or shopping list.
 The **menu bar** across the top holds the major options: *🏠* (home),
 *Deck builder*, *Card list*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
-Deck view in that layout); the deck's tools
+Deck view in that layout; not on the home page, which has no deck to view,
+2026-12-04); the deck's tools
 *Mana base…*, *Build your deck…* and *Share…* (greyed out until a
 commander is picked; they work from the builder and the deck view); and
-*📥 Import* and *🎨 Colours* at the right, then the MTG Jim logo
+*📥 Import* and the account at the right, then the MTG Jim logo
 (`assets/logo.png`, built into the app; made from the original artwork
 with its white background cleared and margins cropped, 110 x 128 px). On a phone it wraps onto two or
 three lines.
 
-**🎨 Colours** (top right) opens when hovered, or tapped on a phone:
-*Light mode*, *Dark mode*, or *Red-green mode* (dark, with blue for good and
-orange for problems instead of green and red, and colour-blind-safe pips).
-The choice is remembered. All meaningful colours live in `theme.rs`.
+**The account** (top right) is *Sign in* and *My decks*, or once signed
+in the member's name (with their profile picture in front of it, if they
+have one) opening a menu: **Add / Change profile picture…**, *Remove
+profile picture*, *My decks*, *Sign out*. A picture is any JPEG or PNG
+(`pick.rs` opens the phone's photo picker or the computer's file dialog);
+the app crops it square from the middle and shrinks it to 128 x 128 PNG
+before sending it (a few KB), and the server keeps it in its own `avatars`
+table, refusing anything but a PNG of at most 256 x 256 (`a=avatar_put`).
+It comes back with the account (`a=me`, as base64).
+
+**The colour button** floats in the screen's lower right corner over every
+page (2026-12-04; it was *🎨 Colours* in the menu bar): a circle shading
+through the colour wheel's hues, with an eye drawn on it. Hovering it, or
+tapping it on a phone, grows a wheel above it: *Light mode*, *Dark mode*, or
+*Red-green mode* (dark, with blue for good and orange for problems instead
+of green and red, and colour-blind-safe pips). The choice is remembered.
+All meaningful colours live in `theme.rs`.
 
 Next to the logo, the site's totals: **registered users** and **decks saved
 in accounts** (the public `api/?a=stats`; asked at start, after a sign-up,
 save or delete, and every 2 minutes).
 
 **The guided view** (`guide.rs`, added 2026-11-29): under the menu bar in
-the Deck builder, four steps, *1 Pick a commander › 2 Fix the mana base ›
-3 Build your deck › 4 Complete the deck*, and a line saying what to do
+the Deck builder, six steps, *1 Pick a commander › 2 Set your budget ›
+3 Pick a theme › 4 Fix your mana base › 5 Build your deck › 6 Complete
+your deck* (on a phone, two rows of three), and a line saying what to do
 on the current one, with a button that does it. Clicking a step opens what
-it's about (the commander panel, Mana base, the Template; step 4 *Complete
-automatically* opens the Template scrolled to a highlighted **Complete
-deck**, and adding cards by hand is the **+** under *Cards that work with
-it*). Picking a commander moves to step 2 (step 4 if its deck is already
-full); closing the Mana base window on step 2, or the Template on step 3,
-moves on. Each step has its own colour, blue moving to green (blue to
-bluish green in Red-green mode): the current step's button is filled with
-it, the bar is tinted with it, and a strip along the bar's bottom fills as
-steps get done. Going to step 2 closes step 3's window and the other way round, so only
-the step you're on is open. After the steps, **📤 Share** and **💳 Buy** open
-the Share window at its sharing formats or its *Buy it* row (TCGplayer,
-Card Kingdom, Mana Pool). Done steps are outlined with a ✔ (not ✓, which egui's
+it's about (the commander panel, the budget, the theme page, Mana base,
+Build your deck, the Finish page). Picking a commander moves to step 2
+(step 6 if its deck is already full); closing Mana base on step 4, or
+Build your deck on step 5, moves on. Each step has its own colour, blue
+moving to green (blue to bluish green in Red-green mode): the current
+step's button is filled with it, the bar is tinted with it, and a strip
+along the bar's bottom fills as steps get done. Only the step you're on is
+open.
+
+**Step 3, Pick a theme** (2026-12-04) is a page of the commander's
+themes on EDHREC (its page's `panels.taglinks`: Syr Konrad has 76, from
+Mill in 440 decks down to themes of a single deck), most decks first, the
+first 18 with *Show all*. The one picked is saved with the deck (`theme`
+in its file), and from then on the deck's suggestions come from EDHREC's
+page for that commander *and theme* (`/commanders/<name>/<theme>.json`,
+the same lists from that theme's decks only): *Cards that work with it*,
+the Template's plan cards and Complete deck all follow it. Syr Konrad's top
+card is Gray Merchant of Asphodel over all his decks and Mindcrank in his
+Self-Mill ones (2026-12-04). *Any theme* uses all of them. A new deck starts
+on the theme its commander was searched by, if the commander has it.
+*Cards that work with it* says which theme it's showing, with **Change**.
+Done steps are outlined with a ✔ (not ✓, which egui's
 fonts lack and draw as an empty box). The steps guide rather than gate: the menu
 bar's tools still work at any time.
 

@@ -25,12 +25,12 @@ impl App {
                             "📝  Create a card list",
                             "Find cards with any Scryfall search, or pick lands by type, and collect them: a wishlist, \
                              a trade binder, a shopping list.",
-                            3,
+                            4,
                         ),
                         (
                             "📥  Import a deck",
                             "Paste a list from Moxfield, Archidekt or anywhere else, or open any official Commander precon.",
-                            5,
+                            6,
                         ),
                     ];
                     for (i, (title, about, colour)) in choices.into_iter().enumerate() {

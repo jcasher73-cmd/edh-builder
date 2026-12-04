@@ -510,14 +510,14 @@ pub fn show(
         .show_separator_line(true)
         .show_inside(ui, |ui| {
             ui.add_space(6.0);
-            let green = crate::theme::step(5);
+            let green = crate::theme::step(6);
             let text = RichText::new("✔ Done  ›  Build your deck").size(17.0).strong().color(egui::Color32::WHITE);
             let button = egui::Button::new(text)
                 .fill(green)
                 .stroke(egui::Stroke::new(2.0_f32, crate::theme::mix(green, egui::Color32::WHITE, 0.45)))
                 .rounding(8.0)
                 .min_size(egui::vec2(ui.available_width(), 38.0));
-            if ui.add(button).on_hover_text("Close Mana base and open step 4, Build your deck").clicked() {
+            if ui.add(button).on_hover_text("Close Mana base and open step 5, Build your deck").clicked() {
                 edits.push(Edit::Done);
             }
             ui.add_space(2.0);
