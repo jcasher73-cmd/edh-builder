@@ -97,8 +97,10 @@ impl Guide {
 
 impl App {
     /// A different commander was chosen: on to the budget, or straight to
-    /// the last step if its deck is already full.
-    pub(crate) fn guide_new_commander(&mut self) {
+    /// the last step if its deck is already full. One that can have a
+    /// partner or Background (`pairs`) stays on step 1, where that's chosen,
+    /// until Next (James, 2026-12-04).
+    pub(crate) fn guide_new_commander(&mut self, pairs: bool) {
         let full = self.deck.as_ref().is_some_and(|d| d.count() >= deck::DECK_SIZE);
         let g = &mut self.guide;
         g.seen_budget = false;
@@ -106,7 +108,13 @@ impl App {
         g.seen_mana = false;
         g.seen_template = false;
         g.show_complete = false;
-        g.step = if full { Step::Complete } else { Step::Budget };
+        g.step = if full {
+            Step::Complete
+        } else if pairs {
+            Step::Commander
+        } else {
+            Step::Budget
+        };
     }
 
     /// After the windows are drawn: closing the window of the step you're on
@@ -358,7 +366,19 @@ impl App {
         };
         match step {
             Step::Commander => {
-                let text = if self.commander.is_some() {
+                let pairing = self.commander.as_ref().and_then(crate::partner::pairing);
+                let has_second = self.deck.as_ref().is_some_and(|d| d.partner.is_some());
+                let ask = match (&pairing, has_second) {
+                    (Some(p), false) => Some(format!(
+                        "It can have a {} too: choose one {} (or skip it), then Next.",
+                        p.noun(),
+                        if narrow { "below" } else { "on the left" }
+                    )),
+                    _ => None,
+                };
+                let text = if let Some(ask) = &ask {
+                    ask.as_str()
+                } else if self.commander.is_some() {
                     "Pick another commander, or carry on with this one."
                 } else if narrow {
                     "Choose colours, a theme or a name, then Find commanders and tap one (or pick a random one)."

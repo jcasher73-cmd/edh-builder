@@ -236,13 +236,18 @@ open.
 **Two commanders** (`partner.rs`, 2026-12-04): a commander with
 *Partner*, *Partner with X*, a *Partner—group* (Friends forever,
 Character select, Father & son, Survivors), *Choose a Background* or
-*Doctor's companion*, or that is a *Time Lord Doctor*, gets a section under
-its card: what it can pair with, and **Choose a partner / Background**, a
+*Doctor's companion*, or that is a *Time Lord Doctor*, gets a section on
+the commander screen (step 1, under the search, as soon as it's picked;
+James, 2026-12-04): what it can pair with, and **Choose a partner / Background**, a
 list of the cards it may have (most played first, with a filter: any other
 commander with plain Partner, 57 on 2026-12-04; just X; another of the
 same group, which Scryfall also tags plain Partner, so the rules text
 decides; any of the 30 Backgrounds; any of the 17 Doctors for a companion,
-or the 27 companions for a Doctor), each with **+ Add**. The one chosen shows there with
+or the 27 companions for a Doctor), each with **+ Add**. Picking such a
+commander keeps the guide on step 1 (and a phone on the Commanders tab)
+instead of moving on to the budget, and the step line says to choose one or
+skip it, then Next; a commander without the option moves on as before. The
+one chosen shows there with
 **Remove**, and is kept in the deck's file (`partner`). It sits in the
 command zone beside the commander everywhere: the deck panel, the deck
 view, the deck picture and every export (the second line, in Moxfield's and
@@ -629,5 +634,4 @@ Hover any card name to see the card.
 ## Still to come
 
 Legality checks beyond count and singleton (banned cards, colour identity of cards added by hand),
-import/export, versions for the commander and basic lands. Partner / background pairs aren't
-handled yet.
+import/export, versions for the commander and basic lands.

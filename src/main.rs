@@ -858,7 +858,8 @@ impl App {
         self.look_up_roles(&card.id, no_roles, &ctx);
         // The same commander again (its account copy came in): the guide stays put.
         if self.commander.as_ref().map(|c| &c.id) != Some(&card.id) {
-            self.guide_new_commander();
+            let pairs = partner::pairing(&card).is_some() || self.deck.as_ref().is_some_and(|d| d.partner.is_some());
+            self.guide_new_commander(pairs);
         }
         if need_commander_salt {
             let (commander_id, n, tx, ctx) = (card.id.clone(), card.name.clone(), self.tx.clone(), ctx.clone());
@@ -871,8 +872,11 @@ impl App {
         self.commander = Some(card);
         self.commander_art_big = ART_BIG_BY_DEFAULT;
         self.check_account_copy(&ctx);
-        // On a phone, picking a commander moves on to its cards.
-        self.pane = Pane::Cards;
+        // On a phone, picking a commander moves on to its cards, unless it
+        // can have a partner or Background: that's chosen on this screen.
+        if !self.partner_applies() {
+            self.pane = Pane::Cards;
+        }
         self.load_edhrec(&ctx);
     }
 
@@ -2506,6 +2510,13 @@ impl App {
             self.start_search(ui.ctx());
         }
 
+        // Once a commander that can have a second one is picked, its partner
+        // or Background is chosen right here (James, 2026-12-04), above the list.
+        if self.partner_applies() {
+            ui.separator();
+            self.partner_section(ui);
+        }
+
         ui.separator();
         if !self.searched {
             ui.label(
@@ -2552,7 +2563,14 @@ impl App {
         }
     }
 
-    /// A second commander, under the commander's card: for one with Partner,
+    /// Whether the chosen commander can have a second one (or its deck has
+    /// one, from an import), so the commander panel shows `partner_section`.
+    fn partner_applies(&self) -> bool {
+        self.commander.as_ref().is_some_and(|c| partner::pairing(c).is_some())
+            || self.deck.as_ref().is_some_and(|d| d.partner.is_some())
+    }
+
+    /// A second commander, in the commander panel: for one with Partner,
     /// Partner with or Choose a Background. The one chosen, with Change and
     /// Remove; or the cards it may pair with, most played first, each with
     /// Add. (A deck with a partner whose commander can't have one, from an
@@ -2699,7 +2717,12 @@ impl App {
         if toggle_art {
             self.commander_art_big = !self.commander_art_big;
         }
-        self.partner_section(ui);
+        // The partner or Background is chosen in the commander panel (step 1).
+        if let Some(p) = self.deck.as_ref().and_then(|d| d.partner.as_ref()) {
+            ui.label(RichText::new(format!("{}: {}", partner::role(p.type_line.as_deref()), p.name)).strong());
+        } else if self.partner_applies() && is_narrow(ui.ctx()) {
+            ui.label(RichText::new("It can have a second commander: choose it on the Commanders tab.").weak());
+        }
 
         ui.separator();
         ui.heading("Cards that work with it");
