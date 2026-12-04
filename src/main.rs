@@ -2870,14 +2870,14 @@ impl App {
         let size = if is_narrow(ui.ctx()) { 14.0 } else { 18.0 };
         let tab = |text: &str| RichText::new(text).size(size);
         ui.selectable_value(&mut self.tab, Tab::Home, tab("🏠")).on_hover_text("Home: build, list or import");
-        ui.selectable_value(&mut self.tab, Tab::Builder, tab("Deck builder"));
-        ui.selectable_value(&mut self.tab, Tab::List, tab("Card list"))
-            .on_hover_text("Collect cards from any Scryfall search into a list");
-        // The landing page has no deck to view (James, 2026-12-04: "remove
-        // the buttons and options for deck views from the landing page").
+        // The landing page's own buttons are the way in: no Deck builder or
+        // Card list here, and no deck to view (James, 2026-12-04).
         if self.tab == Tab::Home {
             return;
         }
+        ui.selectable_value(&mut self.tab, Tab::Builder, tab("Deck builder"));
+        ui.selectable_value(&mut self.tab, Tab::List, tab("Card list"))
+            .on_hover_text("Collect cards from any Scryfall search into a list");
         ui.separator();
         if !is_narrow(ui.ctx()) {
             ui.label(RichText::new("Deck view:").weak());
@@ -3021,10 +3021,13 @@ impl App {
             logo(ui, LOGO_HEIGHT);
             self.site_counts(ui);
         }
-        let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
-        let label = if narrow { "📥" } else { "📥 Import" };
-        if ui.button(label).on_hover_text(hint).clicked() {
-            self.import_open = true;
+        // The landing page has its own Import a deck button.
+        if self.tab != Tab::Home {
+            let hint = "Open a deck from Moxfield, Archidekt, a plain list or a share link";
+            let label = if narrow { "📥" } else { "📥 Import" };
+            if ui.button(label).on_hover_text(hint).clicked() {
+                self.import_open = true;
+            }
         }
         self.account_buttons(ui);
         let label = if narrow { "Feedback" } else { "Suggestions / issues" };
