@@ -27,6 +27,10 @@ pub struct Entry {
 pub struct CardList {
     pub name: String,
     pub cards: Vec<Entry>,
+    /// Lines of pasted lists that matched no card, as "count name", kept
+    /// with the list until cleared so they can be fixed and pasted again.
+    #[serde(default)]
+    pub not_found: Vec<String>,
 }
 
 const PREFIX: &str = "lists/";
@@ -43,9 +47,17 @@ impl CardList {
     }
 
     pub fn add(&mut self, id: &str, name: &str, type_line: Option<String>) {
+        self.add_n(id, name, type_line, 1);
+    }
+
+    /// `n` more of a card; a card already in the list keeps its row.
+    pub fn add_n(&mut self, id: &str, name: &str, type_line: Option<String>, n: u32) {
+        if n == 0 {
+            return;
+        }
         match self.cards.iter_mut().find(|e| e.name == name) {
-            Some(e) => e.count += 1,
-            None => self.cards.push(Entry { id: id.into(), name: name.into(), type_line, count: 1 }),
+            Some(e) => e.count = e.count.saturating_add(n),
+            None => self.cards.push(Entry { id: id.into(), name: name.into(), type_line, count: n }),
         }
     }
 
@@ -114,6 +126,25 @@ pub struct State {
     /// Prices were asked for the list's cards since it was opened.
     pub priced: bool,
     pub error: Option<String>,
+    pub paste: Paste,
+}
+
+/// The Paste a list window.
+#[derive(Default)]
+pub struct Paste {
+    pub open: bool,
+    pub text: String,
+    pub busy: bool,
+    /// What the last paste did, shown in the window until it's closed.
+    pub report: Option<Report>,
+    pub error: Option<String>,
+}
+
+pub struct Report {
+    pub added: u32,
+    pub different: usize,
+    pub corrected: Vec<(String, String)>,
+    pub not_found: Vec<String>,
 }
 
 impl State {
@@ -137,13 +168,36 @@ impl State {
             confirm_delete: false,
             priced: false,
             error: None,
+            paste: Paste::default(),
         }
+    }
+
+    /// A pasted list's cards go into the open list, and what wasn't found
+    /// joins its Did Not Find list.
+    pub fn take_import(&mut self, r: crate::importer::ListImport) {
+        let added = r.cards.iter().map(|(_, n)| *n).sum();
+        let mut names: Vec<&str> = r.cards.iter().map(|(c, _)| c.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let different = names.len();
+        for (c, n) in &r.cards {
+            self.list.add_n(&c.id, &c.name, c.type_line.clone(), *n);
+        }
+        for line in &r.not_found {
+            if !self.list.not_found.contains(line) {
+                self.list.not_found.push(line.clone());
+            }
+        }
+        self.paste.busy = false;
+        self.paste.text.clear();
+        self.paste.report = Some(Report { added, different, corrected: r.corrected, not_found: r.not_found });
+        self.save();
     }
 
     /// Saved on every change. An empty list that was never named isn't kept.
     fn save(&mut self) {
         self.copied = false;
-        if self.list.cards.is_empty() && self.list.name.trim().is_empty() {
+        if self.list.cards.is_empty() && self.list.not_found.is_empty() && self.list.name.trim().is_empty() {
             storage::remove(&self.key);
             return;
         }
@@ -159,6 +213,7 @@ impl State {
             self.priced = false;
             self.confirm_delete = false;
             self.copied = false;
+            self.paste.report = None;
             let _ = storage::write(CURRENT, self.key.as_bytes());
         }
     }
@@ -168,6 +223,7 @@ impl State {
         self.list = CardList::default();
         self.confirm_delete = false;
         self.copied = false;
+        self.paste.report = None;
     }
 }
 
@@ -177,6 +233,7 @@ enum Edit {
     Change(String, i32),
     Remove(String),
     Search,
+    ClearNotFound,
 }
 
 const EXAMPLES: [(&str, &str); 5] = [
@@ -213,7 +270,94 @@ impl App {
             egui::CentralPanel::default().show(ctx, |ui| self.search_panel(ui, &mut edits));
         }
         self.list_lands_window(ctx, &mut edits);
+        self.paste_window(ctx);
         self.apply_list_edits(edits, ctx);
+    }
+
+    /// Looks up the pasted text; the answer comes back as `Msg::ListImport`.
+    fn import_pasted(&mut self, ctx: &egui::Context) {
+        let text = self.list.paste.text.clone();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.list.paste.busy = true;
+        self.list.paste.error = None;
+        self.list.paste.report = None;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let _ = tx.send(Msg::ListImport(crate::importer::resolve_list(&text).await));
+            ctx.request_repaint();
+        });
+    }
+
+    fn paste_window(&mut self, ctx: &egui::Context) {
+        if !self.list.paste.open {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        fit_window(ctx, egui::Window::new("Paste a list"), 460.0).open(&mut open).default_height(520.0).show(ctx, |ui| {
+            theme::card_text(ui);
+            let p = &mut self.list.paste;
+            ui.label(
+                RichText::new(
+                    "One card a line, with how many: \"4 Lightning Bolt\" or \"4x Lightning Bolt\". \
+                     Moxfield and Archidekt exports work too. Cards are added to this list; \
+                     misspelt names are put right where they can be.",
+                )
+                .weak(),
+            );
+            egui::ScrollArea::vertical().id_salt("paste-text").max_height(220.0).show(ui, |ui| {
+                touch_keyboard::note(ui.add(
+                    egui::TextEdit::multiline(&mut p.text)
+                        .hint_text("4 Lightning Bolt\n1 Sol Ring\n12 Mountain")
+                        .desired_rows(10)
+                        .desired_width(f32::INFINITY),
+                ));
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!p.busy && !p.text.trim().is_empty(), egui::Button::new("📥 Add to list")).clicked() {
+                    go = true;
+                }
+                if p.busy {
+                    ui.spinner();
+                    ui.label("Looking up cards on Scryfall…");
+                }
+            });
+            if let Some(e) = &p.error {
+                ui.colored_label(theme::error(), e);
+            }
+            if let Some(r) = &p.report {
+                ui.separator();
+                let s = |n: usize| if n == 1 { "" } else { "s" };
+                ui.label(
+                    RichText::new(format!("Added {} card{} ({} different).", r.added, s(r.added as usize), r.different))
+                        .color(theme::good()),
+                );
+                if !r.corrected.is_empty() {
+                    ui.label(RichText::new(format!("Corrected {} name{}:", r.corrected.len(), s(r.corrected.len()))).strong());
+                    for (was, now) in &r.corrected {
+                        ui.label(format!("{was}  →  {now}"));
+                    }
+                }
+                if !r.not_found.is_empty() {
+                    ui.colored_label(
+                        theme::error(),
+                        RichText::new(format!("Did not find {} line{} (kept under Did Not Find):", r.not_found.len(), s(r.not_found.len())))
+                            .strong(),
+                    );
+                    for line in &r.not_found {
+                        ui.label(line);
+                    }
+                }
+            }
+        });
+        if go {
+            self.import_pasted(ctx);
+        }
+        if !open {
+            self.list.paste = Paste::default();
+        }
     }
 
     fn apply_list_edits(&mut self, edits: Vec<Edit>, ctx: &egui::Context) {
@@ -233,6 +377,10 @@ impl App {
                     changed = true;
                 }
                 Edit::Search => self.search_list_cards(ctx),
+                Edit::ClearNotFound => {
+                    self.list.list.not_found.clear();
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -382,6 +530,9 @@ impl App {
             if ui.button("➕ New list").clicked() {
                 self.list.start_new();
             }
+            if ui.button("📥 Paste a list").on_hover_text("Add many cards at once from a pasted list").clicked() {
+                self.list.paste.open = true;
+            }
             if self.list.confirm_delete {
                 ui.label("Delete this list?");
                 if ui.button(RichText::new("Delete").color(theme::error())).clicked() {
@@ -437,8 +588,27 @@ impl App {
             }
         });
         ui.separator();
+        if !self.list.list.not_found.is_empty() {
+            let n = self.list.list.not_found.len();
+            let header = RichText::new(format!("Did Not Find ({n})")).strong().color(theme::error());
+            egui::CollapsingHeader::new(header).id_salt("list-not-found").default_open(true).show(ui, |ui| {
+                ui.label(RichText::new("Pasted lines that matched no card. Fix them and paste them again.").weak());
+                for line in &self.list.list.not_found {
+                    ui.label(line);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").on_hover_text("Copy these lines, to fix and paste again").clicked() {
+                        ui.ctx().copy_text(self.list.list.not_found.join("\n"));
+                    }
+                    if ui.button("Clear").clicked() {
+                        edits.push(Edit::ClearNotFound);
+                    }
+                });
+            });
+            ui.separator();
+        }
         if !has {
-            ui.label(RichText::new("Empty. Search for cards, or press 🏔 Lands, and add them with +.").weak());
+            ui.label(RichText::new("Empty. Search for cards, press 🏔 Lands, or 📥 Paste a list.").weak());
             return;
         }
         egui::ScrollArea::vertical().id_salt("card-list-rows").auto_shrink([false, false]).show(ui, |ui| {

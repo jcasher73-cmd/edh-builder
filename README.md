@@ -184,6 +184,18 @@ commander, for a wishlist, trade binder or shopping list.
   Pool* / *🛒 TCGplayer* carts (the same links as the Buy window).
   Several lists can be kept (*Open…*, *New list*, *Delete*); they live in
   this browser's storage (`lists/<time>.json`), not in the account.
+- *📥 Paste a list* (2026-12-10) adds a pasted list to the open one, any
+  format the Import window reads, counts as written (it isn't a deck, so
+  `12 Lightning Bolt` stays 12, repeated lines add up, and basics are
+  cards). `importer::resolve_list` looks cards up as Import does; a name
+  that misses goes to Scryfall's fuzzy lookup, then to the nearest name in
+  Scryfall's catalogue (one slip per four letters, swapped letters count
+  once; a tie between two cards is not guessed). The window lists each
+  correction ("Sol Rnig → Sol Ring"); lines still unmatched are kept with the
+  list as *Did Not Find* ("2 Name", to copy, fix and paste again) until
+  cleared. A typo one slip from two real cards takes Scryfall's pick:
+  "Lightning Blot" came back as Lightning Blow, not Lightning Bolt — which
+  is why every correction is shown.
 
 The **menu bar** across the top holds the major options: *🏠* (home),
 *Deck builder*, *Card list*;

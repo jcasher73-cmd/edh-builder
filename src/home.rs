@@ -102,10 +102,22 @@ mod tests {
                     }
                     a.list.results = cardlist::Results::Done { total: 2, cards };
                     a.list.priced = true;
+                    if page == "paste" {
+                        let miss = "12 Agadeem's Awakening Misspelt Beyond All Recognition (ZNR) 90";
+                        a.list.list.not_found = vec![miss.to_string(), "2 Zzqx".to_string()];
+                        a.list.paste.open = true;
+                        a.list.paste.text = "4 Lightning Bolt\n2 Sol Rnig".to_string();
+                        a.list.paste.report = Some(cardlist::Report {
+                            added: 6,
+                            different: 2,
+                            corrected: vec![("Atraxa Praetors Voise".into(), "Atraxa, Praetors' Voice".into())],
+                            not_found: vec![miss.to_string()],
+                        });
+                    }
                     a
                 });
                 app.tab = if page == "home" { Tab::Home } else { Tab::List };
-                app.list.show_list = page == "list";
+                app.list.show_list = page == "list" || page == "paste";
                 match app.tab {
                     Tab::Home => app.home_page(ctx),
                     _ => app.list_page(ctx),
@@ -118,7 +130,7 @@ mod tests {
 
     #[test]
     fn home_and_card_list_fit_a_phone() {
-        for page in ["home", "search", "list"] {
+        for page in ["home", "search", "list", "paste"] {
             for width in [360.0, 1200.0] {
                 let w = drawn_width(page, width);
                 assert!(w <= width + 0.5, "{page} drew {w} px wide on a {width} px screen");

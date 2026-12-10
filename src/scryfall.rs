@@ -184,6 +184,24 @@ pub fn image_url_for_name(name: &str) -> String {
     format!("{API}/cards/named?exact={}&format=image&version=normal", urlencoding::encode(name))
 }
 
+/// Scryfall's forgiving name lookup (`/cards/named?fuzzy=`): copes with a
+/// missing word or a small slip ("jac bel" is Jace Beleren). `Ok(None)` if
+/// nothing matches, or the name could be several cards.
+pub async fn named_fuzzy(name: &str) -> Result<Option<Card>, String> {
+    net::get_json(&format!("{API}/cards/named?fuzzy={}", urlencoding::encode(name))).await
+}
+
+/// Every card name Scryfall knows (`/catalog/card-names`, about 33,000 and
+/// 700 KB), for correcting typos the fuzzy lookup misses.
+pub async fn card_names() -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        #[serde(default)]
+        data: Vec<String>,
+    }
+    Ok(net::get_json::<Catalog>(&format!("{API}/catalog/card-names")).await?.map(|c| c.data).unwrap_or_default())
+}
+
 /// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
 pub async fn card(id: &str) -> Result<Option<Card>, String> {
     net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id))).await

@@ -497,6 +497,147 @@ pub async fn resolve(w: Wanted) -> Result<Resolved, String> {
     })
 }
 
+// ------------------------------------------------------------ card lists
+
+/// A pasted list for the Card list page. Not a deck: any number of copies,
+/// no commander, basics are cards like any other.
+pub struct ListImport {
+    /// Each card found and how many the list asked for.
+    pub cards: Vec<(Card, u32)>,
+    /// Typos put right: (as the list wrote it, the card it was taken to be).
+    pub corrected: Vec<(String, String)>,
+    /// Lines that matched no card, as "count name", ready to fix and paste again.
+    pub not_found: Vec<String>,
+}
+
+/// Reads a pasted list and finds every card: exactly first (as `resolve`),
+/// then, for names that missed, Scryfall's fuzzy lookup, then the nearest
+/// name in Scryfall's catalogue.
+pub async fn resolve_list(text: &str) -> Result<ListImport, String> {
+    let mut w = parse(text)?;
+    let mut wanted: Vec<WantedCard> = w.commander.take().into_iter().chain(std::mem::take(&mut w.cards)).collect();
+    for (name, copies) in std::mem::take(&mut w.basics) {
+        wanted.push(WantedCard { ident: Ident::Name(name), finish: "nonfoil", copies });
+    }
+    let idents: Vec<Ident> = wanted.iter().map(|c| c.ident.clone()).collect();
+    let mut found = look_up(&idents).await?;
+    // A printing Scryfall doesn't know: the name alone.
+    let retry: Vec<usize> =
+        (0..wanted.len()).filter(|i| found[*i].is_none() && matches!(wanted[*i].ident, Ident::Printing { .. })).collect();
+    if !retry.is_empty() {
+        let by_name: Vec<Ident> =
+            retry.iter().map(|i| Ident::Name(wanted[*i].ident.name().unwrap_or("").to_string())).collect();
+        for (i, card) in retry.iter().zip(look_up(&by_name).await?) {
+            found[*i] = card;
+        }
+    }
+
+    let mut out = ListImport { cards: Vec::new(), corrected: Vec::new(), not_found: Vec::new() };
+    let mut catalogue: Option<Vec<String>> = None;
+    for (want, card) in wanted.iter().zip(found) {
+        if let Some(c) = card {
+            out.cards.push((c, want.copies));
+            continue;
+        }
+        let fixed = match want.ident.name() {
+            Some(name) => correct(name, &mut catalogue).await?,
+            None => None,
+        };
+        match fixed {
+            Some(c) => {
+                out.corrected.push((want.ident.name().unwrap_or("").to_string(), c.name.clone()));
+                out.cards.push((c, want.copies));
+            }
+            None => out.not_found.push(format!("{} {}", want.copies, want.ident.label())),
+        }
+    }
+    Ok(out)
+}
+
+/// The card a misspelt name most likely meant, if any. `catalogue` is
+/// fetched the first time it's needed and kept for the rest of the list.
+async fn correct(name: &str, catalogue: &mut Option<Vec<String>>) -> Result<Option<Card>, String> {
+    if name.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
+        return Ok(None);
+    }
+    if let Some(c) = scryfall::named_fuzzy(name).await? {
+        return Ok(Some(c));
+    }
+    if catalogue.is_none() {
+        *catalogue = Some(scryfall::card_names().await?);
+    }
+    let Some(best) = nearest_name(name, catalogue.as_deref().unwrap_or_default()) else { return Ok(None) };
+    let found = scryfall::collection(vec![serde_json::json!({ "name": best })]).await?;
+    Ok(found.into_iter().next())
+}
+
+/// Letters and digits only, lower case: "Praetors' Voice" and "praetors voice" agree.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Edit distance (insertions, deletions, substitutions, and two letters
+/// swapped counting as one), stopping early once it passes `limit`.
+fn distance(a: &[char], b: &[char], limit: usize) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > limit {
+        return None;
+    }
+    let mut prev2: Vec<usize> = vec![0; b.len() + 1];
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                cur[j] = cur[j].min(prev2[j - 2] + 1);
+            }
+        }
+        if cur.iter().min().copied().unwrap_or(0) > limit {
+            return None;
+        }
+        prev2 = std::mem::replace(&mut prev, cur);
+    }
+    Some(prev[b.len()]).filter(|d| *d <= limit)
+}
+
+/// The catalogue name closest to `name`: within one slip per four letters
+/// (at least one), comparing a double-faced card's front face too. None if
+/// nothing is that close, or two different cards are equally close.
+///
+/// Names sharing a front face are one card: the catalogue has both "Sol Ring"
+/// and "Sol Ring // Sol Ring" (a double-sided printing, 2026-12-10), and the
+/// plain name is the one wanted.
+fn nearest_name(name: &str, catalogue: &[String]) -> Option<String> {
+    let want: Vec<char> = squash(name).chars().collect();
+    let limit = (want.len() / 4).max(1);
+    // (distance, front face, full name)
+    let mut best: Option<(usize, &str, &String)> = None;
+    let mut tied = false;
+    for full in catalogue {
+        let front = full.split(" // ").next().unwrap_or(full);
+        let d = [full.as_str(), front]
+            .iter()
+            .filter_map(|n| distance(&want, &squash(n).chars().collect::<Vec<_>>(), limit))
+            .min();
+        let Some(d) = d else { continue };
+        match best {
+            Some((b, f, n)) if d == b && f == front => {
+                if full.len() < n.len() {
+                    best = Some((d, front, full));
+                }
+            }
+            Some((b, _, _)) if d == b => tied = true,
+            Some((b, _, _)) if d > b => {}
+            _ => {
+                best = Some((d, front, full));
+                tied = false;
+            }
+        }
+    }
+    if tied { None } else { best.map(|(_, _, n)| n.clone()) }
+}
+
 /// Could lead a Commander deck: a legendary creature, or a card that says
 /// it can be your commander.
 pub fn can_be_commander(c: &Card) -> bool {
@@ -765,6 +906,56 @@ mod tests {
             let bytes: Vec<u8> = (0..n).map(|i: u8| i.wrapping_mul(97).wrapping_add(200)).collect();
             assert_eq!(b64_decode(&b64_encode(&bytes)).unwrap(), bytes, "{n} bytes");
         }
+    }
+
+    #[test]
+    fn nearest_name_puts_typos_right() {
+        let cat: Vec<String> = ["Sol Ring", "Soul Ring", "Lightning Bolt", "Lightning Bolt Spirit", "Atraxa, Praetors' Voice",
+            "Bala Ged Recovery // Bala Ged Sanctuary", "Counterspell", "Sol Ring // Sol Ring"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let near = |n: &str| nearest_name(n, &cat);
+        assert_eq!(near("Lightning Blot").as_deref(), Some("Lightning Bolt")); // swapped letters
+        assert_eq!(near("Lighning Bolt").as_deref(), Some("Lightning Bolt")); // a letter missing
+        assert_eq!(near("atraxa praetors voice").as_deref(), Some("Atraxa, Praetors' Voice")); // case, punctuation
+        assert_eq!(near("Bala Ged Recovry").as_deref(), Some("Bala Ged Recovery // Bala Ged Sanctuary")); // front face
+        assert_eq!(near("Counterspel").as_deref(), Some("Counterspell"));
+        assert_eq!(near("Sol Rng").as_deref(), Some("Sol Ring"));
+        assert_eq!(near("Sol Rnig").as_deref(), Some("Sol Ring")); // not tied with "Sol Ring // Sol Ring"
+        assert_eq!(near("Sool Ring"), None); // one slip from both Sol Ring and Soul Ring
+        assert_eq!(near("Totally Made Up"), None);
+    }
+
+    #[test]
+    fn distance_counts_a_swap_once() {
+        let c = |s: &str| s.chars().collect::<Vec<_>>();
+        assert_eq!(distance(&c("bolt"), &c("blot"), 2), Some(1));
+        assert_eq!(distance(&c("bolt"), &c("bolt"), 0), Some(0));
+        assert_eq!(distance(&c("bolt"), &c("xxxx"), 2), None);
+        assert_eq!(distance(&c("ab"), &c("abcdef"), 2), None);
+    }
+
+    /// Hits Scryfall: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_resolve_list() {
+        let r = scryfall::block(resolve_list(
+            "4 Lightning Bolt\n4x Lightning Bolt\n12 Mountain\n2 Sol Rnig\n1 Counterspel\n3 Lightnig Bolt\n\
+             1 Atraxa, Praetors Voice\n2 Zzqx Wwvvq Unreal\n1 Arcane Signet (zzz) 999",
+        ))
+        .unwrap();
+        let got: Vec<(&str, u32)> = r.cards.iter().map(|(c, n)| (c.name.as_str(), *n)).collect();
+        assert!(got.contains(&("Lightning Bolt", 8)), "{got:?}"); // repeated lines add up
+        assert!(got.contains(&("Mountain", 12)), "{got:?}"); // basics are cards here
+        assert!(got.contains(&("Sol Ring", 2)), "{got:?}");
+        assert!(got.contains(&("Counterspell", 1)), "{got:?}");
+        assert!(got.contains(&("Lightning Bolt", 3)), "{got:?}");
+        assert!(got.contains(&("Atraxa, Praetors' Voice", 1)), "{got:?}");
+        assert!(got.contains(&("Arcane Signet", 1)), "{got:?}");
+        let fixed: Vec<&str> = r.corrected.iter().map(|(w, _)| w.as_str()).collect();
+        assert!(fixed.contains(&"Sol Rnig") && fixed.contains(&"Counterspel") && fixed.contains(&"Lightnig Bolt"), "{fixed:?}");
+        assert_eq!(r.not_found, ["2 Zzqx Wwvvq Unreal"]);
     }
 
     /// Hits Scryfall: `cargo test -- --ignored`.

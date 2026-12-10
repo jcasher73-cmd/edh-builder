@@ -124,6 +124,8 @@ enum Msg {
     ListSearch { generation: u64, result: Result<scryfall::SearchPage, String> },
     /// Pathways and MDFCs in every colour, for the Card list's Lands window.
     ListMdfcs(Result<Vec<Card>, String>),
+    /// A list pasted into the Card list, looked up.
+    ListImport(Result<importer::ListImport, String>),
     /// Every Commander precon, for the Import window.
     Precons(Result<Vec<precons::Precon>, String>),
 }
@@ -2237,6 +2239,17 @@ impl App {
                     };
                 }
                 Msg::ListSearch { .. } => {} // a newer search is under way
+                Msg::ListImport(result) => match result {
+                    Ok(r) => {
+                        let cards: Vec<Card> = r.cards.iter().map(|(c, _)| c.clone()).collect();
+                        self.keep_prices(&cards);
+                        self.list.take_import(r);
+                    }
+                    Err(e) => {
+                        self.list.paste.busy = false;
+                        self.list.paste.error = Some(e);
+                    }
+                },
                 Msg::ListMdfcs(result) => {
                     self.list.mdfcs = match result {
                         Ok(cards) => {
