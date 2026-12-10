@@ -310,7 +310,9 @@ bar's tools still work at any time.
    or the theme's overall page narrowed to *Within these*.
    **Pick a random commander** chooses one at random from everything the
    choices match (not just the ones listed), via Scryfall's random card
-   search; with no choices, any commander.
+   search; with no choices, any commander. While it picks, a wheel of
+   matching commanders spins, then slows and lands on the pick; **STOP**
+   takes whichever commander is in the middle at that moment instead.
 2. **Cards that work with it.** Pick a commander and it shows EDHREC's suggestions
    with synergy and play rate, sortable by category. If EDHREC has no page for that
    commander, it falls back to the most-played cards inside its colour identity.

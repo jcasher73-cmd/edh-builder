@@ -38,6 +38,7 @@ mod prices;
 mod sheet;
 mod scryfall;
 mod share;
+mod spin;
 mod storage;
 mod stats;
 mod template;
@@ -75,8 +76,10 @@ enum Msg {
         commander_id: String,
         result: Result<Vec<(String, scryfall::Prices, Option<String>)>, String>,
     },
+    /// "Pick a random commander": the commanders to put on the wheel.
+    RandomPool { generation: u64, result: Result<Vec<Card>, String> },
     /// "Pick a random commander": Scryfall's pick, or `None` if none match.
-    RandomCommander(Result<Option<Card>, String>),
+    RandomCommander { generation: u64, result: Result<Option<Card>, String> },
     /// EDHREC's suggestions for one commander and theme (slug), and the
     /// commander's themes. `theme_missing`: EDHREC has no page for that
     /// theme, so these are from all its decks.
@@ -303,6 +306,10 @@ struct App {
     /// The random pick, waiting to be chosen (that needs the egui context).
     random_pick: Option<Card>,
     random_error: Option<String>,
+    /// Which pick the replies belong to: STOP or a new pick ignores older ones.
+    random_generation: u64,
+    /// The spinning wheel of commanders, while a random one is being picked.
+    wheel: Option<spin::Wheel>,
 
     commander: Option<Card>,
     suggestions: SuggestState,
@@ -445,6 +452,8 @@ impl App {
             picking_random: false,
             random_pick: None,
             random_error: None,
+            random_generation: 0,
+            wheel: None,
             commander: None,
             suggestions: SuggestState::Idle,
             commander_themes: (String::new(), Vec::new()),
@@ -796,19 +805,52 @@ impl App {
     }
 
     /// Asks Scryfall for one random commander matching the current choices.
+    /// First the most-played matches, to spin on the wheel while Scryfall
+    /// picks; then the pick itself, which the wheel slows to land on.
     fn pick_random_commander(&mut self, ctx: &egui::Context) {
         self.picking_random = true;
         self.random_error = None;
-        let (query, theme, tx, ctx) = (self.commander_query(), self.theme_search(), self.tx.clone(), ctx.clone());
+        self.random_generation += 1;
+        let (generation, query, theme, tx, ctx) =
+            (self.random_generation, self.commander_query(), self.theme_search(), self.tx.clone(), ctx.clone());
         net::spawn(async move {
-            let result = match with_theme(query, theme).await {
-                Ok(Some(q)) => scryfall::random(&q).await,
-                Ok(None) => Ok(None),
-                Err(e) => Err(e),
+            let q = match with_theme(query, theme).await {
+                Ok(Some(q)) => q,
+                Ok(None) => {
+                    let _ = tx.send(Msg::RandomCommander { generation, result: Ok(None) });
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::RandomCommander { generation, result: Err(e) });
+                    ctx.request_repaint();
+                    return;
+                }
             };
-            let _ = tx.send(Msg::RandomCommander(result));
+            let pool = scryfall::search(&q).await.map(|page| page.data);
+            let _ = tx.send(Msg::RandomPool { generation, result: pool });
+            ctx.request_repaint();
+            let result = scryfall::random(&q).await;
+            let _ = tx.send(Msg::RandomCommander { generation, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Draws the wheel while it spins; when it has stopped, its commander is
+    /// the pick. STOP ends the pick early, so later replies are ignored.
+    fn spin_wheel(&mut self, ctx: &egui::Context) {
+        let Some(wheel) = &mut self.wheel else { return };
+        let stopped_before = wheel.stopped();
+        let outcome = wheel.show(ctx);
+        if !stopped_before && wheel.stopped() && self.picking_random {
+            self.picking_random = false;
+            self.random_generation += 1;
+        }
+        if let spin::Outcome::Chosen(card) = outcome {
+            self.wheel = None;
+            self.random_pick = Some(card);
+            ctx.request_repaint();
+        }
     }
 
     /// Chooses the random pick, if one has arrived. Scryfall's random card is
@@ -2160,14 +2202,31 @@ impl App {
                         }
                     };
                 }
-                Msg::RandomCommander(result) => {
-                    self.picking_random = false;
-                    match result {
-                        Ok(Some(card)) => self.random_pick = Some(card),
-                        Ok(None) => self.random_error = Some("No legal commanders match.".to_string()),
-                        Err(e) => self.random_error = Some(format!("Couldn't pick one: {e}")),
+                Msg::RandomPool { generation, result } if generation == self.random_generation => {
+                    // No wheel if the list failed: the pick still comes.
+                    if let Ok(pool) = result {
+                        let now = ctx.input(|i| i.time);
+                        self.wheel = spin::Wheel::new(pool, deck::now_ms(), now);
                     }
                 }
+                Msg::RandomCommander { generation, result } if generation == self.random_generation => {
+                    self.picking_random = false;
+                    match result {
+                        Ok(Some(card)) => match &mut self.wheel {
+                            Some(wheel) => wheel.land_on(card, ctx.input(|i| i.time)),
+                            None => self.random_pick = Some(card),
+                        },
+                        Ok(None) => {
+                            self.wheel = None;
+                            self.random_error = Some("No legal commanders match.".to_string());
+                        }
+                        Err(e) => {
+                            self.wheel = None;
+                            self.random_error = Some(format!("Couldn't pick one: {e}"));
+                        }
+                    }
+                }
+                Msg::RandomPool { .. } | Msg::RandomCommander { .. } => {} // STOP, or a newer pick
                 Msg::Suggestions { commander_id, theme, theme_missing, themes, result } => {
                     if self.commander.as_ref().map(|c| &c.id) != Some(&commander_id) {
                         continue; // user picked someone else meanwhile
@@ -2526,12 +2585,12 @@ impl App {
                 self.predictions_open = false;
             }
             let random = ui
-                .add_enabled(!self.picking_random, egui::Button::new("Pick a random commander"))
+                .add_enabled(!self.picking_random && self.wheel.is_none(), egui::Button::new("Pick a random commander"))
                 .on_hover_text("Any commander matching the colours, theme and name above (or any at all).");
             if random.clicked() {
                 self.pick_random_commander(ui.ctx());
             }
-            if self.picking_random {
+            if self.picking_random && self.wheel.is_none() {
                 ui.spinner();
             }
         });
@@ -3137,6 +3196,7 @@ impl eframe::App for App {
         touch_keyboard::new_frame(ctx);
         self.drain_messages(ctx);
         self.account_update(ctx);
+        self.spin_wheel(ctx);
         self.apply_random_pick(ctx);
         self.open_shared(ctx);
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
