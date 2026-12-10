@@ -48,7 +48,16 @@ mod versions;
 use eframe::egui::{self, Color32, RichText};
 use edhrec::{CardList, CardView};
 use scryfall::Card;
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// One card in step 3's side note. `None` while it's being fetched.
+#[derive(Default)]
+pub(crate) struct CardNote {
+    /// The whole card: only asked for a partner or Background.
+    pub card: Option<Result<Option<Card>, String>>,
+    pub rulings: Option<Result<Vec<scryfall::Ruling>, String>>,
+}
 
 const COLOURS: [(&str, &str); 5] = [
     ("W", "White"),
@@ -126,8 +135,10 @@ enum Msg {
     ListMdfcs(Result<Vec<Card>, String>),
     /// A list pasted into the Card list, looked up.
     ListImport(Result<importer::ListImport, String>),
-    /// A commander's Scryfall rulings, for the Pick a theme page.
+    /// A card's Scryfall rulings, for the Pick a theme page's side note.
     Rulings { id: String, result: Result<Vec<scryfall::Ruling>, String> },
+    /// A partner's or Background's whole card, for the same note.
+    NoteCard { id: String, result: Result<Option<Card>, String> },
     /// Every Commander precon, for the Import window.
     Precons(Result<Vec<precons::Precon>, String>),
 }
@@ -300,9 +311,9 @@ struct App {
     commander_themes: (String, Vec<edhrec::Theme>),
     /// Step 3 shows every theme, not just the most played.
     all_themes: bool,
-    /// The commander's Scryfall rulings, for step 3's side note, with its id:
-    /// `None` while loading, `Some(Err)` if they couldn't be fetched.
-    commander_rulings: (String, Option<Result<Vec<scryfall::Ruling>, String>>),
+    /// Step 3's side note, by Scryfall id: the commander's and partner's
+    /// rulings, and the partner's whole card. An entry means it was asked for.
+    card_notes: HashMap<String, CardNote>,
     /// What the commander may pair with, for its id; `None` while loading.
     partner_choices: (String, Option<Result<Vec<Card>, String>>),
     /// Filters the partner / Background list.
@@ -438,7 +449,7 @@ impl App {
             suggestions: SuggestState::Idle,
             commander_themes: (String::new(), Vec::new()),
             all_themes: false,
-            commander_rulings: (String::new(), None),
+            card_notes: HashMap::new(),
             partner_choices: (String::new(), None),
             partner_filter: String::new(),
             avatar: None,
@@ -2245,9 +2256,8 @@ impl App {
                     };
                 }
                 Msg::ListSearch { .. } => {} // a newer search is under way
-                // Only for the commander still showing; a quick change of mind drops the old answer.
-                Msg::Rulings { id, result } if id == self.commander_rulings.0 => self.commander_rulings.1 = Some(result),
-                Msg::Rulings { .. } => {}
+                Msg::Rulings { id, result } => self.card_notes.entry(id).or_default().rulings = Some(result),
+                Msg::NoteCard { id, result } => self.card_notes.entry(id).or_default().card = Some(result),
                 Msg::ListImport(result) => match result {
                     Ok(r) => {
                         let cards: Vec<Card> = r.cards.iter().map(|(c, _)| c.clone()).collect();

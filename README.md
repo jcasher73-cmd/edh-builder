@@ -289,8 +289,10 @@ Beside the themes (2026-12-10) a scrollable side note shows the commander:
 its picture, cost, type and rules text, then Scryfall's rulings
 (`/cards/{id}/rulings`: Wizards' official rulings and Scryfall's notes,
 dated, which is where changed wording is explained) and a link to its
-Scryfall page. Fetched once per commander. On a phone it's a fold above the
-themes. Only the main commander is shown, not a partner or Background.
+Scryfall page. A partner, Background or Doctor's companion follows under its
+own heading, the same way; the deck keeps only an outline of it, so its whole
+card is fetched by id (`App::card_notes`, once per card). On a phone the note
+is a fold above the themes.
 Done steps are outlined with a ✔ (not ✓, which egui's
 fonts lack and draw as an empty box). The steps guide rather than gate: the menu
 bar's tools still work at any time.

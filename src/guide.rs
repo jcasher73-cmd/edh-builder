@@ -654,24 +654,28 @@ impl App {
     /// Complete deck) come from EDHREC's decks of that theme (James,
     /// 2026-12-04: "make sure they align with the theme chosen").
     ///
-    /// Beside the themes, a scrollable side note on the commander: its card
-    /// and Scryfall's rulings, where corrections to its wording are explained
-    /// (James, 2026-12-10). On a phone it's a fold above the themes instead.
+    /// Beside the themes, a scrollable side note on the commander, and its
+    /// partner or Background if it has one: each card and Scryfall's rulings,
+    /// where corrections to its wording are explained (James, 2026-12-10). On
+    /// a phone it's a fold above the themes instead.
     pub(crate) fn theme_page(&mut self, ui: &mut egui::Ui) {
         let Some(cmd) = self.commander.clone() else { return };
-        self.load_rulings(&cmd, ui.ctx());
+        let partner = self.deck.as_ref().and_then(|d| d.partner.clone());
+        self.load_note(&cmd.id, false, ui.ctx());
+        if let Some(p) = &partner {
+            self.load_note(&p.id, true, ui.ctx());
+        }
         theme::card_text(ui);
         ui.add(egui::Label::new(RichText::new(format!("Pick a theme: {}", cmd.name)).heading()).truncate());
         ui.separator();
         if is_narrow(ui.ctx()) {
-            egui::CollapsingHeader::new(RichText::new("📜 The commander's card and rulings").strong())
-                .id_salt("theme-note-fold")
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("theme-note-narrow").max_height(380.0).show(ui, |ui| {
-                        let w = ui.available_width();
-                        self.commander_note(ui, &cmd, w);
-                    });
+            let fold = if partner.is_some() { "📜 The commanders' cards and rulings" } else { "📜 The commander's card and rulings" };
+            egui::CollapsingHeader::new(RichText::new(fold).strong()).id_salt("theme-note-fold").show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("theme-note-narrow").max_height(380.0).show(ui, |ui| {
+                    let w = ui.available_width();
+                    self.commanders_note(ui, &cmd, partner.as_ref(), w);
                 });
+            });
             ui.add_space(4.0);
             self.theme_choices(ui, &cmd);
             return;
@@ -691,48 +695,81 @@ impl App {
             ui.allocate_ui_with_layout(egui::vec2(side, height), down, |ui| {
                 ui.set_width(side);
                 egui::ScrollArea::vertical().id_salt("theme-note").auto_shrink([false, false]).show(ui, |ui| {
-                    self.commander_note(ui, &cmd, side - 14.0);
+                    self.commanders_note(ui, &cmd, partner.as_ref(), side - 14.0);
                 });
             });
         });
     }
 
-    /// Asks Scryfall for the commander's rulings, once per commander.
-    fn load_rulings(&mut self, cmd: &crate::scryfall::Card, ctx: &egui::Context) {
-        if self.commander_rulings.0 == cmd.id {
+    /// Asks Scryfall, once per card, for its rulings and (`whole_card`: a
+    /// partner, which the deck keeps only in outline) the card itself.
+    fn load_note(&mut self, id: &str, whole_card: bool, ctx: &egui::Context) {
+        if id.is_empty() || self.card_notes.contains_key(id) {
             return;
         }
-        self.commander_rulings = (cmd.id.clone(), None);
-        let (id, tx, ctx) = (cmd.id.clone(), self.tx.clone(), ctx.clone());
+        self.card_notes.insert(id.to_string(), crate::CardNote::default());
+        let (id, tx, ctx) = (id.to_string(), self.tx.clone(), ctx.clone());
         crate::net::spawn(async move {
+            if whole_card {
+                let result = crate::scryfall::card(&id).await;
+                let _ = tx.send(crate::Msg::NoteCard { id: id.clone(), result });
+            }
             let result = crate::scryfall::rulings(&id).await;
             let _ = tx.send(crate::Msg::Rulings { id, result });
             ctx.request_repaint();
         });
     }
 
-    /// The side note: the commander's picture, cost, type and rules text,
-    /// then each ruling with its date and who wrote it.
-    fn commander_note(&self, ui: &mut egui::Ui, cmd: &crate::scryfall::Card, width: f32) {
-        ui.add(egui::Image::new(cmd.image_url()).max_width(width.min(300.0)).rounding(10.0));
+    /// The commander's note, then its partner's or Background's under a heading.
+    fn commanders_note(&self, ui: &mut egui::Ui, cmd: &crate::scryfall::Card, partner: Option<&deck::Partner>, width: f32) {
+        self.card_note(ui, cmd, width);
+        let Some(p) = partner else { return };
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new(crate::partner::role(p.type_line.as_deref())).strong().size(18.0).color(theme::step(Step::Theme.number())));
+        match self.card_notes.get(&p.id).and_then(|n| n.card.as_ref()) {
+            Some(Ok(Some(card))) => self.card_note(ui, card, width),
+            Some(Ok(None)) | Some(Err(_)) => {
+                // Scryfall didn't give the card: what the deck knows of it.
+                ui.label(RichText::new(&p.name).strong().size(16.0));
+                if let Some(t) = &p.type_line {
+                    ui.label(RichText::new(t).weak());
+                }
+                if let Some(Err(e)) = self.card_notes.get(&p.id).and_then(|n| n.card.as_ref()) {
+                    ui.colored_label(theme::error(), format!("Couldn't get its card: {e}"));
+                }
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Getting {} from Scryfall…", p.name));
+                });
+            }
+        }
+    }
+
+    /// One card in the side note: picture, cost, type and rules text, then
+    /// each ruling with its date and who wrote it.
+    fn card_note(&self, ui: &mut egui::Ui, card: &crate::scryfall::Card, width: f32) {
+        ui.add(egui::Image::new(card.image_url()).max_width(width.min(300.0)).rounding(10.0));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&cmd.name).strong().size(16.0));
-            let cost = cmd.mana_cost();
+            ui.label(RichText::new(&card.name).strong().size(16.0));
+            let cost = card.mana_cost();
             if !cost.is_empty() {
                 ui.label(RichText::new(cost).weak());
             }
         });
-        if let Some(t) = &cmd.type_line {
+        if let Some(t) = &card.type_line {
             ui.label(RichText::new(t).weak());
         }
         ui.add_space(4.0);
-        ui.label(cmd.rules_text());
+        ui.label(card.rules_text());
         ui.add_space(6.0);
         ui.separator();
         ui.label(RichText::new("Rulings").strong().size(16.0));
-        match &self.commander_rulings {
-            (id, Some(Ok(rulings))) if *id == cmd.id => {
+        match self.card_notes.get(&card.id).and_then(|n| n.rulings.as_ref()) {
+            Some(Ok(rulings)) => {
                 if rulings.is_empty() {
                     ui.label(RichText::new("Scryfall has no rulings for this card.").weak());
                 }
@@ -747,19 +784,19 @@ impl App {
                     ui.add_space(6.0);
                 }
             }
-            (id, Some(Err(e))) if *id == cmd.id => {
+            Some(Err(e)) => {
                 ui.colored_label(theme::error(), format!("Couldn't get its rulings: {e}"));
             }
-            _ => {
+            None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Getting its rulings from Scryfall…");
                 });
             }
         }
-        if !cmd.set.is_empty() {
+        if !card.set.is_empty() {
             ui.add_space(4.0);
-            ui.hyperlink_to("See it on Scryfall", format!("https://scryfall.com/card/{}/{}", cmd.set, cmd.collector_number));
+            ui.hyperlink_to("See it on Scryfall", format!("https://scryfall.com/card/{}/{}", card.set, card.collector_number));
         }
     }
 
@@ -843,14 +880,13 @@ fn action(ui: &mut egui::Ui, text: &str, colour: egui::Color32) -> egui::Respons
 mod tests {
     use super::*;
 
-    /// Draws the Pick a theme page with its side note at `width` and returns
-    /// how wide everything drawn was.
-    fn theme_page_width(width: f32) -> f32 {
+    /// Draws the Pick a theme page with its side note, with and without a
+    /// Background, on a phone and a wide screen: nothing may run off the side.
+    /// One App for all four: each `App::new` fetches EDHREC's themes, and
+    /// more of those at once crowd `net::tests::throttle_spaces_each_queue`.
+    #[test]
+    fn theme_page_side_note_fits() {
         let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
-            ..Default::default()
-        };
         let cmd: crate::scryfall::Card = serde_json::from_value(serde_json::json!({
             "id": "c1", "name": "Atraxa, Praetors' Voice", "mana_cost": "{G}{W}{U}{B}",
             "type_line": "Legendary Creature — Phyrexian Angel Horror",
@@ -858,34 +894,47 @@ mod tests {
             "set": "c16", "collector_number": "28"
         }))
         .unwrap();
+        let bg: crate::scryfall::Card = serde_json::from_value(serde_json::json!({
+            "id": "p1", "name": "Raised by Giants, Long-Named Background For Width", "mana_cost": "{5}{G}",
+            "type_line": "Legendary Enchantment — Background",
+            "oracle_text": "Commander creatures you own have base power and toughness 10/10 and are Giants in addition to their other types.",
+            "set": "clb", "collector_number": "250"
+        }))
+        .unwrap();
         let long = "You don't have to choose every permanent or player that has a counter, only the ones you want to add another counter to. ".repeat(3);
-        let mut app = None;
-        let mut used = 0.0;
-        for _ in 0..4 {
-            let _ = ctx.run(input.clone(), |ctx| {
-                let app = app.get_or_insert_with(|| {
-                    let mut a = App::new(ctx);
-                    a.commander = Some(cmd.clone());
-                    a.commander_themes = (
-                        "c1".into(),
-                        (0..12).map(|i| crate::edhrec::Theme { name: format!("Plus-One Counters {i}"), slug: format!("t{i}"), decks: 1200 }).collect(),
-                    );
-                    let r = |s: &str| crate::scryfall::Ruling { source: s.into(), published_at: "2023-02-04".into(), comment: long.clone() };
-                    a.commander_rulings = ("c1".into(), Some(Ok(vec![r("wotc"), r("scryfall")])));
-                    a
-                });
-                egui::CentralPanel::default().show(ctx, |ui| app.theme_page(ui));
-                used = ctx.used_rect().width();
-            });
-        }
-        used
-    }
-
-    #[test]
-    fn theme_page_side_note_fits() {
-        for width in [360.0, 1280.0] {
-            let w = theme_page_width(width);
-            assert!(w <= width + 0.5, "Pick a theme drew {w} px wide on a {width} px screen");
+        let r = |s: &str| crate::scryfall::Ruling { source: s.into(), published_at: "2023-02-04".into(), comment: long.clone() };
+        let mut app: Option<App> = None;
+        for with_partner in [false, true] {
+            for width in [360.0, 1280.0] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
+                    ..Default::default()
+                };
+                let mut used = 0.0;
+                for _ in 0..4 {
+                    let _ = ctx.run(input.clone(), |ctx| {
+                        let a = app.get_or_insert_with(|| {
+                            let mut a = App::new(ctx);
+                            a.commander = Some(cmd.clone());
+                            a.commander_themes = (
+                                "c1".into(),
+                                (0..12).map(|i| crate::edhrec::Theme { name: format!("Plus-One Counters {i}"), slug: format!("t{i}"), decks: 1200 }).collect(),
+                            );
+                            a.card_notes.insert("c1".into(), crate::CardNote { card: None, rulings: Some(Ok(vec![r("wotc"), r("scryfall")])) });
+                            a.card_notes.insert("p1".into(), crate::CardNote { card: Some(Ok(Some(bg.clone()))), rulings: Some(Ok(vec![r("wotc")])) });
+                            a
+                        });
+                        a.deck = with_partner.then(|| {
+                            let mut d = deck::Deck::default();
+                            d.partner = Some(deck::Partner::from_card(&bg));
+                            d
+                        });
+                        egui::CentralPanel::default().show(ctx, |ui| a.theme_page(ui));
+                        used = ctx.used_rect().width();
+                    });
+                }
+                assert!(used <= width + 0.5, "Pick a theme (partner: {with_partner}) drew {used} px wide on a {width} px screen");
+            }
         }
     }
 
