@@ -285,6 +285,12 @@ card is Gray Merchant of Asphodel over all his decks and Mindcrank in his
 Self-Mill ones (2026-12-04). *Any theme* uses all of them. A new deck starts
 on the theme its commander was searched by, if the commander has it.
 *Cards that work with it* says which theme it's showing, with **Change**.
+Beside the themes (2026-12-10) a scrollable side note shows the commander:
+its picture, cost, type and rules text, then Scryfall's rulings
+(`/cards/{id}/rulings`: Wizards' official rulings and Scryfall's notes,
+dated, which is where changed wording is explained) and a link to its
+Scryfall page. Fetched once per commander. On a phone it's a fold above the
+themes. Only the main commander is shown, not a partner or Background.
 Done steps are outlined with a ✔ (not ✓, which egui's
 fonts lack and draw as an empty box). The steps guide rather than gate: the menu
 bar's tools still work at any time.

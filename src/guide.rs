@@ -653,11 +653,118 @@ impl App {
     /// suggestions (Cards that work with it, the Template's plan cards,
     /// Complete deck) come from EDHREC's decks of that theme (James,
     /// 2026-12-04: "make sure they align with the theme chosen").
+    ///
+    /// Beside the themes, a scrollable side note on the commander: its card
+    /// and Scryfall's rulings, where corrections to its wording are explained
+    /// (James, 2026-12-10). On a phone it's a fold above the themes instead.
     pub(crate) fn theme_page(&mut self, ui: &mut egui::Ui) {
         let Some(cmd) = self.commander.clone() else { return };
+        self.load_rulings(&cmd, ui.ctx());
         theme::card_text(ui);
         ui.add(egui::Label::new(RichText::new(format!("Pick a theme: {}", cmd.name)).heading()).truncate());
         ui.separator();
+        if is_narrow(ui.ctx()) {
+            egui::CollapsingHeader::new(RichText::new("📜 The commander's card and rulings").strong())
+                .id_salt("theme-note-fold")
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("theme-note-narrow").max_height(380.0).show(ui, |ui| {
+                        let w = ui.available_width();
+                        self.commander_note(ui, &cmd, w);
+                    });
+                });
+            ui.add_space(4.0);
+            self.theme_choices(ui, &cmd);
+            return;
+        }
+        let side = (ui.available_width() * 0.36).clamp(260.0, 360.0);
+        let height = ui.available_height();
+        let down = egui::Layout::top_down(egui::Align::Min);
+        ui.horizontal_top(|ui| {
+            // The separator's own width plus the gap on each side of it.
+            let gaps = ui.spacing().item_spacing.x * 2.0 + 6.0;
+            let left = (ui.available_width() - side - gaps).max(200.0);
+            ui.allocate_ui_with_layout(egui::vec2(left, height), down, |ui| {
+                ui.set_width(left);
+                self.theme_choices(ui, &cmd);
+            });
+            ui.separator();
+            ui.allocate_ui_with_layout(egui::vec2(side, height), down, |ui| {
+                ui.set_width(side);
+                egui::ScrollArea::vertical().id_salt("theme-note").auto_shrink([false, false]).show(ui, |ui| {
+                    self.commander_note(ui, &cmd, side - 14.0);
+                });
+            });
+        });
+    }
+
+    /// Asks Scryfall for the commander's rulings, once per commander.
+    fn load_rulings(&mut self, cmd: &crate::scryfall::Card, ctx: &egui::Context) {
+        if self.commander_rulings.0 == cmd.id {
+            return;
+        }
+        self.commander_rulings = (cmd.id.clone(), None);
+        let (id, tx, ctx) = (cmd.id.clone(), self.tx.clone(), ctx.clone());
+        crate::net::spawn(async move {
+            let result = crate::scryfall::rulings(&id).await;
+            let _ = tx.send(crate::Msg::Rulings { id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// The side note: the commander's picture, cost, type and rules text,
+    /// then each ruling with its date and who wrote it.
+    fn commander_note(&self, ui: &mut egui::Ui, cmd: &crate::scryfall::Card, width: f32) {
+        ui.add(egui::Image::new(cmd.image_url()).max_width(width.min(300.0)).rounding(10.0));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&cmd.name).strong().size(16.0));
+            let cost = cmd.mana_cost();
+            if !cost.is_empty() {
+                ui.label(RichText::new(cost).weak());
+            }
+        });
+        if let Some(t) = &cmd.type_line {
+            ui.label(RichText::new(t).weak());
+        }
+        ui.add_space(4.0);
+        ui.label(cmd.rules_text());
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(RichText::new("Rulings").strong().size(16.0));
+        match &self.commander_rulings {
+            (id, Some(Ok(rulings))) if *id == cmd.id => {
+                if rulings.is_empty() {
+                    ui.label(RichText::new("Scryfall has no rulings for this card.").weak());
+                }
+                for r in rulings {
+                    let who = match r.source.as_str() {
+                        "wotc" => "Wizards of the Coast",
+                        "scryfall" => "Scryfall note",
+                        other => other,
+                    };
+                    ui.label(RichText::new(format!("{}  ·  {who}", r.published_at)).weak().small());
+                    ui.label(&r.comment);
+                    ui.add_space(6.0);
+                }
+            }
+            (id, Some(Err(e))) if *id == cmd.id => {
+                ui.colored_label(theme::error(), format!("Couldn't get its rulings: {e}"));
+            }
+            _ => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Getting its rulings from Scryfall…");
+                });
+            }
+        }
+        if !cmd.set.is_empty() {
+            ui.add_space(4.0);
+            ui.hyperlink_to("See it on Scryfall", format!("https://scryfall.com/card/{}/{}", cmd.set, cmd.collector_number));
+        }
+    }
+
+    /// The theme buttons: Any theme, the most played themes, Show all.
+    fn theme_choices(&mut self, ui: &mut egui::Ui, cmd: &crate::scryfall::Card) {
         ui.label(
             "EDHREC sorts this commander's decks by what they're built around. Pick a theme and the cards \
              suggested from here on come from decks of that theme. Any theme uses all of them.",
@@ -735,6 +842,62 @@ fn action(ui: &mut egui::Ui, text: &str, colour: egui::Color32) -> egui::Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draws the Pick a theme page with its side note at `width` and returns
+    /// how wide everything drawn was.
+    fn theme_page_width(width: f32) -> f32 {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0))),
+            ..Default::default()
+        };
+        let cmd: crate::scryfall::Card = serde_json::from_value(serde_json::json!({
+            "id": "c1", "name": "Atraxa, Praetors' Voice", "mana_cost": "{G}{W}{U}{B}",
+            "type_line": "Legendary Creature — Phyrexian Angel Horror",
+            "oracle_text": "Flying, vigilance, deathtouch, lifelink\nAt the beginning of your end step, proliferate.",
+            "set": "c16", "collector_number": "28"
+        }))
+        .unwrap();
+        let long = "You don't have to choose every permanent or player that has a counter, only the ones you want to add another counter to. ".repeat(3);
+        let mut app = None;
+        let mut used = 0.0;
+        for _ in 0..4 {
+            let _ = ctx.run(input.clone(), |ctx| {
+                let app = app.get_or_insert_with(|| {
+                    let mut a = App::new(ctx);
+                    a.commander = Some(cmd.clone());
+                    a.commander_themes = (
+                        "c1".into(),
+                        (0..12).map(|i| crate::edhrec::Theme { name: format!("Plus-One Counters {i}"), slug: format!("t{i}"), decks: 1200 }).collect(),
+                    );
+                    let r = |s: &str| crate::scryfall::Ruling { source: s.into(), published_at: "2023-02-04".into(), comment: long.clone() };
+                    a.commander_rulings = ("c1".into(), Some(Ok(vec![r("wotc"), r("scryfall")])));
+                    a
+                });
+                egui::CentralPanel::default().show(ctx, |ui| app.theme_page(ui));
+                used = ctx.used_rect().width();
+            });
+        }
+        used
+    }
+
+    #[test]
+    fn theme_page_side_note_fits() {
+        for width in [360.0, 1280.0] {
+            let w = theme_page_width(width);
+            assert!(w <= width + 0.5, "Pick a theme drew {w} px wide on a {width} px screen");
+        }
+    }
+
+    /// Hits Scryfall: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_rulings() {
+        // Atraxa, Praetors' Voice (C16): proliferate rulings from Wizards.
+        let r = crate::scryfall::block(crate::scryfall::rulings("d0d33d52-3d28-4635-b985-51e126289259")).unwrap();
+        assert!(r.iter().any(|x| x.source == "wotc" && x.comment.contains("proliferate")), "{r:?}");
+        assert!(r.iter().all(|x| x.published_at.len() == 10), "{r:?}");
+    }
 
     /// Lays out the budget step's shape headless at a phone's width, the old
     /// way (in the line's wrapping row, Next after `end_row`) or the new way

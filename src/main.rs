@@ -126,6 +126,8 @@ enum Msg {
     ListMdfcs(Result<Vec<Card>, String>),
     /// A list pasted into the Card list, looked up.
     ListImport(Result<importer::ListImport, String>),
+    /// A commander's Scryfall rulings, for the Pick a theme page.
+    Rulings { id: String, result: Result<Vec<scryfall::Ruling>, String> },
     /// Every Commander precon, for the Import window.
     Precons(Result<Vec<precons::Precon>, String>),
 }
@@ -298,6 +300,9 @@ struct App {
     commander_themes: (String, Vec<edhrec::Theme>),
     /// Step 3 shows every theme, not just the most played.
     all_themes: bool,
+    /// The commander's Scryfall rulings, for step 3's side note, with its id:
+    /// `None` while loading, `Some(Err)` if they couldn't be fetched.
+    commander_rulings: (String, Option<Result<Vec<scryfall::Ruling>, String>>),
     /// What the commander may pair with, for its id; `None` while loading.
     partner_choices: (String, Option<Result<Vec<Card>, String>>),
     /// Filters the partner / Background list.
@@ -433,6 +438,7 @@ impl App {
             suggestions: SuggestState::Idle,
             commander_themes: (String::new(), Vec::new()),
             all_themes: false,
+            commander_rulings: (String::new(), None),
             partner_choices: (String::new(), None),
             partner_filter: String::new(),
             avatar: None,
@@ -2239,6 +2245,9 @@ impl App {
                     };
                 }
                 Msg::ListSearch { .. } => {} // a newer search is under way
+                // Only for the commander still showing; a quick change of mind drops the old answer.
+                Msg::Rulings { id, result } if id == self.commander_rulings.0 => self.commander_rulings.1 = Some(result),
+                Msg::Rulings { .. } => {}
                 Msg::ListImport(result) => match result {
                     Ok(r) => {
                         let cards: Vec<Card> = r.cards.iter().map(|(c, _)| c.clone()).collect();

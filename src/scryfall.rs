@@ -202,6 +202,32 @@ pub async fn card_names() -> Result<Vec<String>, String> {
     Ok(net::get_json::<Catalog>(&format!("{API}/catalog/card-names")).await?.map(|c| c.data).unwrap_or_default())
 }
 
+/// One official ruling or Scryfall note on a card: how it works, including
+/// where its wording has been corrected since printing.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Ruling {
+    /// "wotc" (Wizards of the Coast) or "scryfall".
+    #[serde(default)]
+    pub source: String,
+    /// "2020-11-10".
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// A card's rulings (`/cards/{id}/rulings`), oldest first as Scryfall gives
+/// them. Rulings belong to the card, not the printing, so any id will do.
+pub async fn rulings(id: &str) -> Result<Vec<Ruling>, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        data: Vec<Ruling>,
+    }
+    let url = format!("{API}/cards/{}/rulings", urlencoding::encode(id));
+    Ok(net::get_json::<Reply>(&url).await?.map(|r| r.data).unwrap_or_default())
+}
+
 /// One card by its Scryfall id. `Ok(None)` if Scryfall doesn't know the id.
 pub async fn card(id: &str) -> Result<Option<Card>, String> {
     net::get_json(&format!("{API}/cards/{}", urlencoding::encode(id))).await
