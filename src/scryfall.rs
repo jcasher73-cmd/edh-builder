@@ -118,6 +118,9 @@ pub struct SearchPage {
     pub total_cards: u32,
     #[serde(default)]
     pub data: Vec<Card>,
+    #[serde(default)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub next_page: Option<String>,
 }
 
 impl Prices {
@@ -239,6 +242,28 @@ pub async fn printings(name: &str) -> Result<Vec<Card>, String> {
     let q = format!("!\"{name}\" unique:prints -is:digital");
     let url = format!("{API}/cards/search?q={}&order=released&dir=desc", urlencoding::encode(&q));
     Ok(net::get_json::<SearchPage>(&url).await?.unwrap_or_default().data)
+}
+
+/// Names asked about per `printings_of` search. The answer runs to a few
+/// pages (a card has about eight printings), but 2,000 names take a minute
+/// rather than the quarter hour one search each would at 2 a second.
+#[cfg(not(target_arch = "wasm32"))]
+pub const PRINTINGS_BATCH: usize = 30;
+
+/// Every paper printing of each of `names` (at most `PRINTINGS_BATCH`),
+/// promos and Secret Lairs included, all pages.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn printings_of(names: &[String]) -> Result<Vec<Card>, String> {
+    let list: Vec<String> = names.iter().map(|n| format!("!\"{}\"", n.replace('"', ""))).collect();
+    let q = format!("({}) unique:prints include:extras game:paper", list.join(" or "));
+    let mut url = Some(format!("{API}/cards/search?q={}", urlencoding::encode(&q)));
+    let mut out = Vec::new();
+    while let Some(u) = url.take() {
+        let page = net::get_json::<SearchPage>(&u).await?.unwrap_or_default();
+        out.extend(page.data);
+        url = page.next_page;
+    }
+    Ok(out)
 }
 
 /// One page (up to 175 cards), most-played first.

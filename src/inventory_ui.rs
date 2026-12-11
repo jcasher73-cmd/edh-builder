@@ -453,7 +453,8 @@ impl InventoryTab {
         );
         for (title, lines) in [
             ("No market price on Mana Pool, not added", &plan.no_price),
-            ("Scryfall doesn't know this set and number, not added", &plan.unknown),
+            ("Couldn't tell which printing this is, not added", &plan.unknown),
+            ("The sheet's price is far from the market price, so it may be the wrong printing; not added", &plan.doubtful),
             ("Matches more than one listing, left alone", &plan.ambiguous),
         ] {
             if !lines.is_empty() {
@@ -463,7 +464,8 @@ impl InventoryTab {
                 }
             }
         }
-        let problems = !(plan.no_price.is_empty() && plan.unknown.is_empty() && plan.ambiguous.is_empty());
+        let problems =
+            !(plan.no_price.is_empty() && plan.unknown.is_empty() && plan.ambiguous.is_empty() && plan.doubtful.is_empty());
         self.new_listings = plan.new;
         self.import_note = Some((problems, text));
         self.status = None;
@@ -551,7 +553,7 @@ impl InventoryTab {
                 ui.horizontal(|ui| {
                     if self.import_fetching {
                         ui.spinner();
-                        ui.label("Looking the cards up…");
+                        ui.label("Looking the cards up… (a sheet of a couple of thousand takes about two minutes)");
                         return;
                     }
                     let ready = self.import_file.is_some() || !self.import_text.trim().is_empty();

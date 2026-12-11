@@ -5,9 +5,11 @@
 //! Columns are found by their header, under any of the usual names
 //! ("Quantity" / "Qty" / "Count", "Set Code" / "Set" / "Edition", ...), so a
 //! sheet that Excel re-saved or reordered still reads. A row names its card
-//! by Scryfall ID, or by set code + collector number; finish, condition and
-//! language default to non-foil, NM and English, and must agree with a
-//! listing to match it, since those are separate listings on Mana Pool.
+//! by Scryfall ID, or by set code + collector number, or by card name +
+//! collector number (+ set name, to choose between printings that share a
+//! number: TCGplayer's scan export, which names sets its own way); finish,
+//! condition and language default to non-foil, NM and English, and must agree
+//! with a listing to match it, since those are separate listings on Mana Pool.
 //!
 //! Nothing here writes to Mana Pool: it works out what should change, for
 //! the inventory tab to put in front of you for review.
@@ -26,13 +28,21 @@ pub struct Row {
     pub condition: String,
     pub language: String,
     pub scryfall_id: Option<String>,
+    /// As the sheet wrote it ("Commander: FINAL FANTASY"). Only used to find
+    /// a row that has no set code.
+    pub set_name: String,
+    /// The sheet's own price for one copy, if it has a price column. Never
+    /// what a card is listed at (that's Mana Pool's market price): only a
+    /// check that the row was placed on the right printing (`far_apart`).
+    pub price_cents: Option<i64>,
 }
 
 impl Row {
     /// "Sol Ring (C21 #263, Foil, NM, EN)" for the report.
     pub fn describe(&self) -> String {
         let name = if self.name.is_empty() { "?" } else { &self.name };
-        format!("{name} ({} #{}, {}, {}, {})", self.set, self.number, self.finish, self.condition, self.language)
+        let set = if self.set.is_empty() { &self.set_name } else { &self.set };
+        format!("{name} ({set} #{}, {}, {}, {})", self.number, self.finish, self.condition, self.language)
     }
 
     /// The listing it names: card, finish, condition, language. Never a
@@ -87,6 +97,9 @@ pub struct AddPlan {
     /// Rows whose set and number Scryfall didn't know (no Scryfall ID).
     pub unknown: Vec<String>,
     pub ambiguous: Vec<String>,
+    /// Rows whose own price is far from the market price of the printing
+    /// they were placed on: likely the wrong printing, so not added.
+    pub doubtful: Vec<String>,
 }
 
 /// Reads a dropped or chosen file: Excel (.xlsx, .xlsm, .xls, .ods; the
@@ -130,9 +143,12 @@ const FINISH: &[&str] = &["foilnonfoil", "finish", "foil", "printing"];
 const CONDITION: &[&str] = &["condition", "cond"];
 const LANGUAGE: &[&str] = &["language", "lang"];
 const SCRYFALL: &[&str] = &["scryfallid", "scryfalluuid", "scryfall"];
+const SET_NAME: &[&str] = &["setname", "editionname", "expansion"];
+const PRICE: &[&str] = &["listingprice", "priceeach", "price"];
 
+/// "#" reads as "number", so TCGplayer's "Card #" is a card number, not a card.
 fn squash(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+    s.replace('#', "number").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
 }
 
 fn from_records(records: Vec<Vec<String>>) -> Result<Vec<Row>, String> {
@@ -149,10 +165,11 @@ fn from_records(records: Vec<Vec<String>>) -> Result<Vec<Row>, String> {
     let col = |names: &[&str]| find(header, names);
     let (qty, name, set, number) = (col(QTY).expect("found above"), col(NAME), col(SET), col(NUMBER));
     let (finish, condition, language, id) = (col(FINISH), col(CONDITION), col(LANGUAGE), col(SCRYFALL));
-    if id.is_none() && (set.is_none() || number.is_none()) {
+    let (set_name, price) = (col(SET_NAME), col(PRICE));
+    if id.is_none() && (number.is_none() || (set.is_none() && name.is_none())) {
         return Err(
-            "The sheet needs a Scryfall ID column, or Set Code and Collector Number columns, to know which \
-             printing each card is."
+            "The sheet needs a Scryfall ID column, or a Collector Number column with Set Code or Card \
+             Name, to know which printing each card is."
                 .into(),
         );
     }
@@ -174,8 +191,10 @@ fn from_records(records: Vec<Vec<String>>) -> Result<Vec<Row>, String> {
         }
         let scryfall_id = Some(get(id).to_lowercase()).filter(|s| !s.is_empty());
         let (set_code, num) = (get(set).to_uppercase(), get(number).to_string());
-        if scryfall_id.is_none() && (set_code.is_empty() || num.is_empty()) {
-            return Err(format!("Row {line}: no Scryfall ID, and no set code and collector number."));
+        // A named card with no number is kept: it can't be placed, and is
+        // listed as such, rather than stopping the other rows.
+        if scryfall_id.is_none() && (set_code.is_empty() || num.is_empty()) && get(name).is_empty() {
+            return Err(format!("Row {line}: no Scryfall ID, and no collector number with a set code or card name."));
         }
         // TCGplayer writes "Near Mint Foil" in Condition and has no finish column.
         let cond_raw = get(condition).to_lowercase();
@@ -194,6 +213,8 @@ fn from_records(records: Vec<Vec<String>>) -> Result<Vec<Row>, String> {
             condition: condition_code(&cond_raw),
             language: language_code(get(language)),
             scryfall_id,
+            set_name: get(set_name).to_string(),
+            price_cents: cents(get(price)),
         };
         for (what, value, allowed) in
             [("finish", &row.finish, FINISHES), ("condition", &row.condition, CONDITIONS), ("language", &row.language, LANGUAGES)]
@@ -208,6 +229,21 @@ fn from_records(records: Vec<Vec<String>>) -> Result<Vec<Row>, String> {
         return Err("The file has a header but no cards.".into());
     }
     Ok(rows)
+}
+
+/// "$12.50", "1,234.5" or "0.9" in cents; nothing for a blank or odd cell.
+fn cents(s: &str) -> Option<i64> {
+    let dollars: f64 = s.trim().trim_start_matches('$').replace(',', "").parse().ok()?;
+    (dollars > 0.0 && dollars < 1_000_000.0).then(|| (dollars * 100.0).round() as i64)
+}
+
+/// A sheet price and a market price too far apart to be the same printing:
+/// more than three times and more than $5. TCGplayer numbers some promos its
+/// own way, and its "MagicFest Counterspell #2" ($4) lands on Scryfall's
+/// Counterspell #2, a $91 convention promo (2026-12-11).
+fn far_apart(sheet: i64, market: i64) -> bool {
+    let (lo, hi) = (sheet.min(market), sheet.max(market));
+    hi > 3 * lo && hi - lo > 500
 }
 
 /// Mana Pool's codes (its OpenAPI spec, read 2026-12-02).
@@ -266,6 +302,19 @@ pub fn plan_adds(rows: &[Row], items: &[InventoryItem], market: &HashMap<String,
             plan.unknown.push(format!("{} × {}", row.quantity, row.describe()));
             continue;
         };
+        let market_cents = market.get(id).and_then(|m| m.for_finish(&row.finish));
+        if let (Some(sheet), Some(mkt)) = (row.price_cents, market_cents) {
+            if far_apart(sheet, mkt) {
+                plan.doubtful.push(format!(
+                    "{} × {}: the sheet says ${:.2}, Mana Pool's market ${:.2}",
+                    row.quantity,
+                    row.describe(),
+                    sheet as f64 / 100.0,
+                    mkt as f64 / 100.0
+                ));
+                continue;
+            }
+        }
         let hits: Vec<usize> = items.iter().enumerate().filter(|(_, it)| row.matches(it)).map(|(i, _)| i).collect();
         match hits[..] {
             [i] => {
@@ -280,7 +329,7 @@ pub fn plan_adds(rows: &[Row], items: &[InventoryItem], market: &HashMap<String,
                     plan.new[n].quantity += row.quantity;
                     continue;
                 }
-                match market.get(id).and_then(|m| m.for_finish(&row.finish)) {
+                match market_cents {
                     Some(price_cents) => {
                         new_at.insert(key, plan.new.len());
                         plan.new.push(NewListing {
@@ -316,6 +365,8 @@ pub async fn resolve(rows: &mut [Row]) -> Result<(), String> {
         let (key, ident) = match &r.scryfall_id {
             Some(id) if r.name.is_empty() || r.set.is_empty() => (id.clone(), serde_json::json!({ "id": id })),
             Some(_) => continue,
+            // Left to `resolve_by_name`.
+            None if r.set.is_empty() || r.number.is_empty() => continue,
             None => (
                 by_number_key(&r.set, &r.number),
                 serde_json::json!({ "set": r.set.to_lowercase(), "collector_number": r.number }),
@@ -349,7 +400,129 @@ pub async fn resolve(rows: &mut [Row]) -> Result<(), String> {
             }
         }
     }
+    resolve_by_name(rows).await
+}
+
+/// Rows with a card name and collector number but no set code: every
+/// printing of each name is fetched, and the row takes the one with its
+/// number (see `pick`).
+async fn resolve_by_name(rows: &mut [Row]) -> Result<(), String> {
+    let lost = |r: &Row| r.scryfall_id.is_none() && r.set.is_empty() && !r.name.is_empty();
+    let mut names: Vec<String> = rows.iter().filter(|r| lost(r)).flat_map(|r| name_guesses(&r.name)).collect();
+    names.sort();
+    names.dedup();
+    let mut printings: HashMap<String, Vec<crate::scryfall::Card>> = HashMap::new();
+    for chunk in names.chunks(crate::scryfall::PRINTINGS_BATCH) {
+        for c in crate::scryfall::printings_of(chunk).await? {
+            // A double-faced card is asked for, and may be written, by its front face.
+            let front = name_key(c.name.split(" // ").next().unwrap_or(&c.name));
+            if front != name_key(&c.name) {
+                printings.entry(front).or_default().push(c.clone());
+            }
+            printings.entry(name_key(&c.name)).or_default().push(c);
+        }
+    }
+    for r in rows.iter_mut().filter(|r| lost(r)) {
+        let found = name_guesses(&r.name).iter().find_map(|n| printings.get(&name_key(n)).and_then(|cands| pick(r, cands)));
+        if let Some(c) = found {
+            r.scryfall_id = Some(c.id.clone());
+            r.set = c.set.to_uppercase();
+            r.number = c.collector_number.clone();
+        }
+    }
     Ok(())
+}
+
+/// The card's name without what TCGplayer adds in brackets after it:
+/// "Meek Attack (0388) (Showcase)" is Meek Attack.
+fn base_name(name: &str) -> &str {
+    let mut name = name.trim();
+    while let Some(at) = name.strip_suffix(')').and_then(|s| s.rfind(" (")) {
+        name = name[..at].trim_end();
+    }
+    name
+}
+
+/// What to look a row's name up as: its base name, and for TCGplayer's
+/// "Paradise Chocobo - Birds of Paradise" (a printed name, then the card's
+/// own) the part after the dash as well.
+fn name_guesses(name: &str) -> Vec<String> {
+    let base = base_name(name);
+    let mut out = vec![base.to_string()];
+    if let Some((_, own)) = base.rsplit_once(" - ") {
+        out.push(own.trim().to_string());
+    }
+    out
+}
+
+/// A name to compare: lower case, accents off ("Lórien" is written
+/// "Lorien", "Nazgûl" "Nazgul").
+fn name_key(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            _ => c,
+        })
+        .collect()
+}
+
+/// The printing a row means, among `cands` (every printing of its name): the
+/// one with its collector number, and its finish where that narrows it. If a
+/// number is shared (a promo or The List reprint numbered as the original),
+/// the set name decides; a tie is left unplaced rather than guessed.
+fn pick<'a>(row: &Row, cands: &'a [crate::scryfall::Card]) -> Option<&'a crate::scryfall::Card> {
+    let num = |n: &str| n.trim().trim_start_matches('0').to_lowercase();
+    let finish = match row.finish.as_str() {
+        "FO" => "foil",
+        "EF" => "etched",
+        _ => "nonfoil",
+    };
+    let same: Vec<&crate::scryfall::Card> = cands.iter().filter(|c| num(&c.collector_number) == num(&row.number)).collect();
+    let fits: Vec<&crate::scryfall::Card> = same.iter().copied().filter(|c| c.finishes.iter().any(|f| f == finish)).collect();
+    let pool = if fits.is_empty() { same } else { fits };
+    if pool.len() <= 1 {
+        return pool.first().copied();
+    }
+    let want = set_words(&row.set_name);
+    let mut scored: Vec<(u32, &crate::scryfall::Card)> = pool.into_iter().map(|c| (likeness(&want, &set_words(&c.set_name)), c)).collect();
+    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+    (scored[0].0 > scored[1].0).then_some(scored[0].1)
+}
+
+/// A set name as words to compare, with TCGplayer's ways of naming sets
+/// smoothed out: "Commander: FINAL FANTASY" and Scryfall's "Final Fantasy
+/// Commander" are the same words; "Promo Pack: X" is "X Promos";
+/// "Universes Beyond:", "Eternal-Legal" and "(M11)" are dropped.
+fn set_words(name: &str) -> std::collections::BTreeSet<String> {
+    let lower = name.to_lowercase();
+    let mut kept = String::new();
+    let mut depth = 0;
+    for c in lower.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if depth == 0 => kept.push(if c.is_alphanumeric() { c } else { ' ' }),
+            _ => {}
+        }
+    }
+    kept.split_whitespace()
+        .filter(|w| !matches!(*w, "universes" | "beyond" | "eternal" | "legal" | "pack" | "the" | "of" | "and"))
+        .map(|w| w.strip_suffix('s').filter(|_| w.len() > 3).unwrap_or(w).to_string())
+        .collect()
+}
+
+/// How alike two sets of words are, 0 to 1000.
+fn likeness(a: &std::collections::BTreeSet<String>, b: &std::collections::BTreeSet<String>) -> u32 {
+    let both = a.intersection(b).count() as u32;
+    let total = (a.len() + b.len()) as u32;
+    (2000 * both).checked_div(total).unwrap_or(0)
 }
 
 /// RFC 4180 records: quoted fields may hold commas, "" and line breaks.
@@ -479,6 +652,8 @@ mod tests {
                 condition: "LP".into(),
                 language: "EN".into(),
                 scryfall_id: Some("abc".into()),
+                set_name: "Double Masters 2022".into(),
+                price_cents: Some(1250),
             }]
         );
     }
@@ -509,6 +684,7 @@ mod tests {
     fn wrong_file_says_so() {
         assert!(parse("Name,Card\nSol Ring,1\n").unwrap_err().contains("Quantity"));
         assert!(parse("Quantity,Card Name\n1,Sol Ring\n").unwrap_err().contains("Scryfall ID"));
+        assert!(parse("Quantity,Collector Number\n1,12\n").unwrap_err().contains("Scryfall ID"));
         assert!(parse(HEAD).unwrap_err().contains("no cards"));
         let bad = format!("{HEAD}two,Sol Ring,,,Foil,Near Mint,,English,C21,263,$1.00,x\r\n");
         assert!(parse(&bad).unwrap_err().contains("Row 2"));
@@ -516,6 +692,66 @@ mod tests {
         assert!(parse(&cond).unwrap_err().contains("condition \"LIKE NEW\""), "{:?}", parse(&cond));
         assert!(read_file("cards.xlsx", b"not a zip").unwrap_err().contains("spreadsheet"));
         assert_eq!(read_file("cards.csv", b"Qty,Scryfall ID\n2,abc\n").unwrap()[0].quantity, 2);
+    }
+
+    /// TCGplayer's scan export ("Scan & Identify - Matched to Catalog"): no
+    /// set code or Scryfall ID, so rows go by name + number + set name.
+    #[test]
+    fn reads_a_scan_export() {
+        let text = "Card Name,Card #,Condition,Printing,Language,Rarity,Listing Price,Qty,Import Sequence,Bin,Set Name,TCGplayer ID\n\
+                    \"Urza, Powerstone Prodigy\",69,Near Mint,Foil,English,Uncommon,0.57,1,3,Bin2,The Brothers' War,6668001\n\
+                    Emissary Escort (EOE Bundle),399,Near Mint,Normal,English,Promo,0.52,2,2,Bin2,Unique and Miscellaneous Promos,8811922\n";
+        let rows = parse(text).unwrap();
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!((r.name.as_str(), r.number.as_str(), r.set.as_str()), ("Urza, Powerstone Prodigy", "69", ""));
+        assert_eq!((r.finish.as_str(), r.condition.as_str(), r.set_name.as_str()), ("FO", "NM", "The Brothers' War"));
+        assert_eq!((rows[1].quantity, rows[1].finish.as_str()), (2, "NF"));
+        assert_eq!((rows[0].price_cents, rows[1].price_cents), (Some(57), Some(52)));
+        assert_eq!(base_name(&rows[1].name), "Emissary Escort");
+        assert_eq!(base_name("Sol Ring"), "Sol Ring");
+        assert_eq!(base_name("Meek Attack (0388) (Showcase)"), "Meek Attack");
+        assert_eq!(name_guesses("Paradise Chocobo - Birds of Paradise (Borderless)"), ["Paradise Chocobo - Birds of Paradise", "Birds of Paradise"]);
+        assert_eq!(name_key("Nazgûl"), name_key("Nazgul"));
+        assert_eq!(name_key("Lórien Revealed"), "lorien revealed");
+    }
+
+    fn printing(id: &str, set_name: &str, number: &str, finishes: &[&str]) -> crate::scryfall::Card {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Card", "set": id, "set_name": set_name, "collector_number": number, "finishes": finishes,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn picks_the_printing_by_number_finish_then_set_name() {
+        let row = |number: &str, finish: &str, set_name: &str| Row {
+            quantity: 1,
+            name: "Card".into(),
+            set: String::new(),
+            number: number.into(),
+            finish: finish.into(),
+            condition: "NM".into(),
+            language: "EN".into(),
+            scryfall_id: None,
+            set_name: set_name.into(),
+            price_cents: None,
+        };
+        let cands = [
+            printing("fin", "Final Fantasy Commander", "12", &["nonfoil", "foil"]),
+            printing("plst", "The List", "12", &["nonfoil"]),
+            printing("dmr", "Dominaria Remastered", "65", &["nonfoil", "foil"]),
+            printing("sld", "Secret Lair Drop", "7", &["foil"]),
+            printing("slp", "Secret Lair Promo", "7", &["foil"]),
+        ];
+        let id = |r: &Row| pick(r, &cands).map(|c| c.id.as_str());
+        assert_eq!(id(&row("065", "NF", "")), Some("dmr"), "leading zeros");
+        assert_eq!(id(&row("12", "FO", "anything")), Some("fin"), "only one has a foil");
+        assert_eq!(id(&row("12", "NF", "Commander: FINAL FANTASY")), Some("fin"));
+        assert_eq!(id(&row("12", "NF", "The List Reprints")), Some("plst"));
+        assert_eq!(id(&row("7", "FO", "Secret Lair Drop Series")), Some("sld"));
+        assert_eq!(id(&row("7", "FO", "Something Else")), None, "a tie is left alone");
+        assert_eq!(id(&row("99", "NF", "")), None);
     }
 
     /// A real .xlsx, written by Python's openpyxl: numbers stored as numbers,
@@ -589,6 +825,33 @@ mod tests {
         assert_eq!(plan.unknown.len(), 1);
     }
 
+    /// A row placed on a printing whose market price is nothing like the
+    /// sheet's is held back, not listed or raised.
+    #[test]
+    fn a_price_far_from_market_holds_the_row_back() {
+        let items = vec![item("a", "sol", "C21", "263", "NF", "NM", 1)];
+        let market: HashMap<String, Market> = [
+            ("sol".to_string(), Market { normal: Some(150), foil: None, etched: None }),
+            ("cs".to_string(), Market { normal: None, foil: Some(9128), etched: None }),
+            ("bolt".to_string(), Market { normal: Some(900), foil: None, etched: None }),
+        ]
+        .into_iter()
+        .collect();
+        let text = "Quantity,Card Name,Foil,Scryfall ID,Listing Price\n\
+                    1,Sol Ring,No,sol,$40.00\n\
+                    3,Counterspell,Yes,cs,4.23\n\
+                    1,Lightning Bolt,No,bolt,4.00\n\
+                    1,Lightning Bolt,No,bolt,\n";
+        let plan = plan_adds(&parse(text).unwrap(), &items, &market);
+        assert_eq!(plan.doubtful.len(), 2, "{:?}", plan.doubtful);
+        assert!(plan.doubtful[1].contains("$4.23") && plan.doubtful[1].contains("$91.28"), "{:?}", plan.doubtful);
+        assert!(plan.raise.is_empty());
+        // $4 against $9 is close enough; no price, no check.
+        assert_eq!(plan.new.len(), 1);
+        assert_eq!(plan.new[0].quantity, 2);
+        assert!(!far_apart(100, 350) && far_apart(100, 700) && far_apart(2000, 600) && !far_apart(400, 1000));
+    }
+
     /// A real spreadsheet ($SHEET_TEST_IN, .csv or .xlsx) against the real
     /// inventory and market. Read-only: prints what Review would show.
     #[test]
@@ -619,6 +882,15 @@ mod tests {
                 "new: {} × {} {} #{} {} {} {} at {}",
                 n.quantity, n.name, n.set, n.number, n.finish, n.condition, n.language, n.price_cents
             );
+        }
+        for line in add
+            .unknown
+            .iter()
+            .map(|l| ("unknown", l))
+            .chain(add.no_price.iter().map(|l| ("no price", l)))
+            .chain(add.doubtful.iter().map(|l| ("doubtful", l)))
+        {
+            println!("{}: {}", line.0, line.1);
         }
         assert!(remove.ambiguous.is_empty() && add.ambiguous.is_empty());
     }

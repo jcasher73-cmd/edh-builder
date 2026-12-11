@@ -618,15 +618,36 @@ bar's tools still work at any time.
      and **Language** are read if there, as names or codes ("Foil", "Yes",
      "Lightly Played", "lightly_played", "LP", "Japanese", "ja"), and default
      to non-foil, NM, English. The stock bot's pull list, Manabox's export
-     and TCGplayer-style "Near Mint Foil" conditions all read. A row Mana Pool
+     and TCGplayer-style "Near Mint Foil" conditions all read.
+
+     So does TCGplayer's **Scan & Identify export** ("Matched to Catalog"),
+     which has no set code or Scryfall ID. Its "TCGplayer ID" is a SKU, which
+     Scryfall doesn't know. Its rows go by **Card Name + Card #**, and the
+     **Set Name** decides between printings that share a number. TCGplayer's
+     bracketed extras ("(0388) (Showcase)"), "Flavor Name - Card Name" and
+     unaccented names ("Lorien", "Nazgul") are handled.
+
+     Some promos carry TCGplayer's own numbers: MagicFest, WPN and
+     "Unique and Miscellaneous Promos" are "#1", "#2". Those can't be placed
+     and are listed for you to add by hand. On a 2,128-card scan
+     (2026-12-11), 51 rows were left unplaced.
+
+     If the sheet has a price column (**Listing Price** / Price Each / Price),
+     it's used only as a check. A row whose price is more than 3× and $5 away
+     from the market price of the printing it was placed on is held back as
+     possibly the wrong printing. The case that prompted this: a $4 MagicFest
+     Counterspell "#2" landed on Scryfall's $91 Counterspell #2. Name-only
+     rows work for Add; Remove still needs a set code or Scryfall ID.
+
+     A row Mana Pool
      couldn't take (an unknown condition, say) stops the read and names the
      row. Details in `src/sheet.rs`.
    - *Add*: a card you have a listing for (same printing, finish, condition
      and language, even at quantity 0) goes onto it at its price. Anything
      else becomes a **new listing at Mana Pool's market price** (etched cards,
      which have no market price there, use the lowest near-mint etched
-     listing). Cards with no market price, or a set + number Scryfall doesn't
-     know, are listed and left out. Review shows the new listings with their
+     listing). Cards with no market price, ones it can't tell the printing of,
+     and ones whose sheet price is far from market are listed and left out. Review shows the new listings with their
      prices and total before anything is sent.
    - *Remove*: takes off exactly the listings on the sheet. A row asking for
      more than you have is left alone and listed. Remove also takes a pasted
