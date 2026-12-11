@@ -732,11 +732,8 @@ impl App {
             for (c, note) in lands {
                 ui.horizontal_wrapped(|ui| {
                     let mut on = list.count(&c.name) > 0;
-                    let (full, image) = (c.name.clone(), c.image_url());
-                    let resp = ui.checkbox(&mut on, manabase::front_name(&c.name)).on_hover_ui(move |ui| {
-                        ui.label(&full);
-                        ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-                    });
+                    let resp = ui.checkbox(&mut on, manabase::front_name(&c.name));
+                    crate::preview::on_hover(&resp, &c.image_url(), None);
                     if resp.changed() {
                         edits.push(if on { add(c) } else { Edit::Remove(c.name.clone()) });
                     }
@@ -758,11 +755,8 @@ fn add(c: &Card) -> Edit {
 /// The card's name, cut short to the space left (a whole MDFC name is wider
 /// than a phone), with the full name and picture on hover.
 fn short_name(ui: &mut egui::Ui, name: &str, image: String) {
-    let full = name.to_string();
-    ui.add(egui::Label::new(name).truncate()).on_hover_ui(move |ui| {
-        ui.label(&full);
-        ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-    });
+    let resp = ui.add(egui::Label::new(name).truncate());
+    crate::preview::on_hover(&resp, &image, None);
 }
 
 fn price_label(ui: &mut egui::Ui, price: Option<f32>) {

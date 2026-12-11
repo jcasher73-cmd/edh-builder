@@ -313,6 +313,12 @@ bar's tools still work at any time.
    search; with no choices, any commander. While it picks, a wheel of
    matching commanders spins, then slows and lands on the pick; **STOP**
    takes whichever commander is in the middle at that moment instead.
+   **🆕 Preview new commanders (N)** shows when Scryfall has commanders
+   that are revealed but not legal yet (Scryfall marks a card not legal
+   until its release date; the search is `is:commander -legal:commander
+   date>=today`). It swaps the list for those, soonest release first, each
+   with its release date and set; you can build with one before it's out.
+   Finding commanders again goes back to the search's list.
 2. **Cards that work with it.** Pick a commander and it shows EDHREC's suggestions
    with synergy and play rate, sortable by category. If EDHREC has no page for that
    commander, it falls back to the most-played cards inside its colour identity.
@@ -582,7 +588,7 @@ bar's tools still work at any time.
    - *Table*: one row per card: quantity, name, type, cost, mana value,
      version, finish, price, salt, Game Changer (like Moxfield's table).
    - *Stacks*: overlapping card images in a column per group; hover a card to
-     see it whole (like Moxfield's and Archidekt's stacks).
+     see it whole, and large beside it (like Moxfield's and Archidekt's stacks).
    - *Grid*: every card's image, grouped (like Moxfield's visual spoiler).
 
    **Group by** type, mana value, colour, template category (each card under
@@ -635,7 +641,9 @@ bar's tools still work at any time.
    variables, or type them into the tab (kept in memory only). Create the token
    in Mana Pool under Seller -> Integrations -> Mana Pool API.
 
-Hover any card name to see the card.
+Hover any card name to see the card: a large picture (340 px wide, smaller
+on a small screen) appears beside the pointer straight away, on whichever
+side has room, and stays on screen.
 
 ## Data sources
 

@@ -824,12 +824,8 @@ fn rows(ui: &mut egui::Ui, deck: &Deck, edits: &mut Vec<Edit>, items: &[&Item], 
         // widening the window.
         ui.horizontal_wrapped(|ui| {
             let mut on = deck.contains(&i.name);
-            let image = i.image.clone();
-            let full = i.name.clone();
-            let resp = ui.checkbox(&mut on, front_name(&i.name)).on_hover_ui(move |ui| {
-                ui.label(&full);
-                ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-            });
+            let resp = ui.checkbox(&mut on, front_name(&i.name));
+            crate::preview::on_hover(&resp, &i.image, None);
             if resp.changed() {
                 edits.push(if on { add(i) } else { Edit::Remove(i.name.clone()) });
             }

@@ -116,10 +116,8 @@ pub fn show(ui: &mut egui::Ui, card: &DeckCard, printings: &Printings) -> Vec<Ed
                 year(p),
                 prices_line(p)
             );
-            let image = p.image_url();
-            let resp = ui.selectable_label(selected, text).on_hover_ui(move |ui| {
-                ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-            });
+            let resp = ui.selectable_label(selected, text);
+            crate::preview::on_hover(&resp, &p.image_url(), None);
             if resp.clicked() && !selected {
                 edits.push(Edit::Printing {
                     id: p.id.clone(),

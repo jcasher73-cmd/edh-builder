@@ -1008,10 +1008,7 @@ impl InventoryTab {
                     row.col(|ui| {
                         let resp = ui.label(item.name());
                         if let Some(id) = item.scryfall_id() {
-                            let url = scryfall::image_url_for_id(id);
-                            resp.on_hover_ui(move |ui| {
-                                ui.add(egui::Image::new(url.as_str()).max_width(240.0));
-                            });
+                            crate::preview::on_hover(&resp, &scryfall::image_url_for_id(id), None);
                         }
                     });
                     row.col(|ui| {
@@ -1180,10 +1177,7 @@ impl InventoryTab {
                             ui.end_row();
                             for l in &self.new_listings {
                                 let resp = ui.label(l.describe());
-                                let url = scryfall::image_url_for_id(&l.scryfall_id);
-                                resp.on_hover_ui(move |ui| {
-                                    ui.add(egui::Image::new(url.as_str()).max_width(240.0));
-                                });
+                                crate::preview::on_hover(&resp, &scryfall::image_url_for_id(&l.scryfall_id), None);
                                 ui.label(RichText::new(l.quantity.to_string()).strong());
                                 ui.label(RichText::new(manapool::format_price(l.price_cents)).strong());
                                 ui.label(RichText::new(manapool::format_price(l.price_cents * l.quantity)).weak());

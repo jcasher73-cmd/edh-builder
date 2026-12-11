@@ -286,9 +286,8 @@ pub fn show(ui: &mut egui::Ui, groups: &[(&'static str, Vec<Row>)], deck: &Deck,
                                 0.35,
                             ));
                         }
-                        let label = ui.add(egui::Label::new(name).sense(egui::Sense::hover())).on_hover_ui(move |ui| {
-                            ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-                        });
+                        let label = ui.add(egui::Label::new(name).sense(egui::Sense::hover()));
+                        crate::preview::on_hover(&label, &image, None);
                         if found && find.jump {
                             label.scroll_to_me(Some(egui::Align::Center));
                             scrolled = true;

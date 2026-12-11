@@ -33,6 +33,7 @@ mod net;
 mod partner;
 mod pick;
 mod precons;
+mod preview;
 mod prices;
 #[cfg(not(target_arch = "wasm32"))]
 mod sheet;
@@ -76,6 +77,8 @@ enum Msg {
         commander_id: String,
         result: Result<Vec<(String, scryfall::Prices, Option<String>)>, String>,
     },
+    /// Commanders revealed on Scryfall but not legal yet.
+    Upcoming(Result<Vec<Card>, String>),
     /// "Pick a random commander": the commanders to put on the wheel.
     RandomPool { generation: u64, result: Result<Vec<Card>, String> },
     /// "Pick a random commander": Scryfall's pick, or `None` if none match.
@@ -310,6 +313,12 @@ struct App {
     random_generation: u64,
     /// The spinning wheel of commanders, while a random one is being picked.
     wheel: Option<spin::Wheel>,
+    /// Commanders revealed but not legal yet, asked for once, the first time
+    /// the commander page shows.
+    upcoming: Option<Result<Vec<Card>, String>>,
+    upcoming_asked: bool,
+    /// The commander list shows the upcoming commanders instead of the search's.
+    showing_upcoming: bool,
 
     commander: Option<Card>,
     suggestions: SuggestState,
@@ -454,6 +463,9 @@ impl App {
             random_error: None,
             random_generation: 0,
             wheel: None,
+            upcoming: None,
+            upcoming_asked: false,
+            showing_upcoming: false,
             commander: None,
             suggestions: SuggestState::Idle,
             commander_themes: (String::new(), Vec::new()),
@@ -834,6 +846,58 @@ impl App {
             let _ = tx.send(Msg::RandomCommander { generation, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Asks Scryfall for the upcoming commanders, once. Not in tests: they
+    /// draw the page many times, and Scryfall's queue is shared.
+    fn ask_upcoming(&mut self, ctx: &egui::Context) {
+        if self.upcoming_asked || cfg!(test) {
+            return;
+        }
+        self.upcoming_asked = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let today = scryfall::date_from_ms(deck::now_ms());
+            let _ = tx.send(Msg::Upcoming(scryfall::upcoming_commanders(&today).await));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The upcoming commanders, in place of the search's list: each with its
+    /// release date and set. Returns the one clicked.
+    fn upcoming_list(&self, ui: &mut egui::Ui) -> Option<Card> {
+        let cards = match &self.upcoming {
+            Some(Ok(cards)) => cards,
+            _ => return None,
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} new commanders on Scryfall that aren't legal until they come out, soonest first. \
+                 You can build with one now; EDHREC may have few decks for it yet.",
+                cards.len()
+            ))
+            .weak(),
+        );
+        let mut picked = None;
+        egui::ScrollArea::vertical().id_salt("upcoming").auto_shrink(false).show(ui, |ui| {
+            for card in cards {
+                let selected = self.commander.as_ref().map(|c| &c.id) == Some(&card.id);
+                ui.horizontal_wrapped(|ui| {
+                    identity_pips(ui, &card.color_identity);
+                    let resp = ui.selectable_label(selected, &card.name);
+                    preview::on_hover(&resp, &card.image_url(), Some("Not legal until it comes out"));
+                    if resp.clicked() {
+                        picked = Some(card.clone());
+                    }
+                    ui.label(
+                        RichText::new(format!("out {} · {}", scryfall::pretty_date(&card.released_at), card.set.to_uppercase()))
+                            .weak()
+                            .small(),
+                    );
+                });
+            }
+        });
+        picked
     }
 
     /// Draws the wheel while it spins; when it has stopped, its commander is
@@ -2202,6 +2266,7 @@ impl App {
                         }
                     };
                 }
+                Msg::Upcoming(result) => self.upcoming = Some(result),
                 Msg::RandomPool { generation, result } if generation == self.random_generation => {
                     // No wheel if the list failed: the pick still comes.
                     if let Ok(pool) = result {
@@ -2530,6 +2595,7 @@ impl App {
     }
 
     fn commander_panel(&mut self, ui: &mut egui::Ui) {
+        self.ask_upcoming(ui.ctx());
         theme::card_text(ui);
         ui.heading("1. Pick a commander");
         ui.add_space(4.0);
@@ -2576,7 +2642,7 @@ impl App {
             ui.radio_value(&mut self.exact_colours, false, "Within these");
         });
         self.theme_field(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let find = ui
                 .add_enabled(self.has_criteria(), egui::Button::new(RichText::new("Find commanders").strong()))
                 .on_disabled_hover_text("Choose colours, a theme or a name first");
@@ -2593,11 +2659,24 @@ impl App {
             if self.picking_random && self.wheel.is_none() {
                 ui.spinner();
             }
+            // Only when Scryfall has some (James, 2026-12-11).
+            let upcoming = self.upcoming.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |c| c.len());
+            if upcoming > 0 {
+                let label = format!("🆕 Preview new commanders ({upcoming})");
+                if ui
+                    .selectable_label(self.showing_upcoming, label)
+                    .on_hover_text("Commanders revealed on Scryfall that aren't legal until their release date")
+                    .clicked()
+                {
+                    self.showing_upcoming = !self.showing_upcoming;
+                }
+            }
         });
         if let Some(e) = &self.random_error {
             ui.colored_label(theme::error(), e);
         }
         if go {
+            self.showing_upcoming = false;
             self.start_search(ui.ctx());
         }
 
@@ -2609,6 +2688,12 @@ impl App {
         }
 
         ui.separator();
+        if self.showing_upcoming {
+            if let Some(card) = self.upcoming_list(ui) {
+                self.choose_commander(card, ui.ctx());
+            }
+            return;
+        }
         if !self.searched {
             ui.label(
                 RichText::new("Choose colours, a theme or a name above, then Find commanders to see the list.").weak(),
@@ -2639,9 +2724,7 @@ impl App {
                 ui.horizontal(|ui| {
                     identity_pips(ui, &card.color_identity);
                     let resp = ui.selectable_label(selected, &card.name);
-                    let resp = resp.on_hover_ui(|ui| {
-                        ui.add(egui::Image::new(card.image_url()).max_width(240.0));
-                    });
+                    preview::on_hover(&resp, &card.image_url(), None);
                     if resp.clicked() {
                         picked = Some(i);
                     }
@@ -2679,9 +2762,9 @@ impl App {
         if let Some(p) = &current {
             let noun = partner::role(p.type_line.as_deref());
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::Image::new(scryfall::image_url_for_id(&p.id)).max_width(60.0)).on_hover_ui(|ui| {
-                    ui.add(egui::Image::new(scryfall::image_url_for_id(&p.id)).max_width(240.0));
-                });
+                let url = scryfall::image_url_for_id(&p.id);
+                let thumb = ui.add(egui::Image::new(url.as_str()).max_width(60.0));
+                preview::on_hover(&thumb, &url, None);
                 ui.label(RichText::new(format!("{noun}: {}", p.name)).strong());
                 identity_pips(ui, &p.color_identity);
                 if ui.small_button("Remove").on_hover_text(format!("Back to {} alone", cmd.name)).clicked() {
@@ -2743,9 +2826,7 @@ impl App {
                                     set = Some(Some(deck::Partner::from_card(c)));
                                 }
                                 identity_pips(ui, &c.color_identity);
-                                ui.label(&c.name).on_hover_ui(|ui| {
-                                    ui.add(egui::Image::new(c.image_url()).max_width(240.0));
-                                });
+                                preview::on_hover(&ui.label(&c.name), &c.image_url(), None);
                             });
                         }
                     });
@@ -3065,13 +3146,8 @@ impl App {
                                 edits.push(DeckEdit::Copies(c.name.clone(), 1));
                             }
                         }
-                        let url = scryfall::image_url_for_id(&c.id);
-                        let resp = ui
-                            .add(egui::Label::new(&c.name).sense(egui::Sense::click()))
-                            .on_hover_ui(move |ui| {
-                                ui.add(egui::Image::new(url.as_str()).max_width(240.0));
-                                ui.label(RichText::new("Click to pick the version and foil").weak());
-                            });
+                        let resp = ui.add(egui::Label::new(&c.name).sense(egui::Sense::click()));
+                        preview::on_hover(&resp, &scryfall::image_url_for_id(&c.id), Some("Click to pick the version and foil"));
                         if resp.clicked() {
                             open_version = Some(c.name.clone());
                         }
@@ -4116,10 +4192,7 @@ fn best_synergy(lists: &[CardList]) -> Vec<CardView> {
 }
 
 fn card_name(ui: &mut egui::Ui, name: &str, image_url: &str) {
-    let url = image_url.to_string();
-    ui.label(name).on_hover_ui(move |ui| {
-        ui.add(egui::Image::new(url.as_str()).max_width(240.0));
-    });
+    preview::on_hover(&ui.label(name), image_url, None);
 }
 
 /// A W U B R G pip's colour in the current colour scheme.
@@ -4263,5 +4336,55 @@ mod tests {
         assert_eq!((icon.width, icon.height), (256, 256));
         let logo = image::load_from_memory(include_bytes!("../assets/logo.png")).unwrap();
         assert_eq!((logo.width(), logo.height()), (110, 128));
+    }
+
+    /// The commander page with the upcoming commanders shown, and the
+    /// pointer over one so its preview shows: it fits a phone and a desktop,
+    /// and choosing one picks it.
+    #[test]
+    fn upcoming_commanders_fit_and_can_be_picked() {
+        use eframe::egui;
+        let card = |id: &str, name: &str| -> super::Card {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": name, "type_line": "Legendary Creature — Serpent",
+                "color_identity": ["U", "B"], "set": "nau", "collector_number": "1",
+                "released_at": "2027-02-05"
+            }))
+            .unwrap()
+        };
+        let ctx = egui::Context::default();
+        let mut app: Option<super::App> = None;
+        for (width, height) in [(360.0, 640.0), (1280.0, 800.0)] {
+            for frame in 0..4 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+                    ..Default::default()
+                };
+                // Over the list, near the bottom right: the preview has to move to stay on screen.
+                input.events.push(egui::Event::PointerMoved(egui::pos2(width - 20.0, height - 30.0)));
+                let _ = ctx.run(input, |ctx| {
+                    let a = app.get_or_insert_with(|| {
+                        let mut a = super::App::new(ctx);
+                        let long = "Magik, Illyana Rasputin // Darkchild, Demon Uncaged, a Very Long Name";
+                        a.upcoming = Some(Ok((0..30).map(|i| card(&format!("u{i}"), if i == 3 { long } else { "The Noble Serpent" })).collect()));
+                        a.showing_upcoming = true;
+                        a
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| a.commander_panel(ui));
+                    if frame == 3 {
+                        super::preview::show(ctx, "https://example.invalid/x.jpg", Some("Not legal until it comes out"));
+                    }
+                });
+                let used = ctx.used_rect();
+                // The first frame lays out before anything is placed.
+                if frame > 0 {
+                    assert!(used.right() <= width + 0.5 && used.bottom() <= height + 0.5, "{width}x{height}: {used:?}");
+                }
+            }
+        }
+        // The button counts them; a search hides them again.
+        let a = app.as_mut().unwrap();
+        assert_eq!(a.upcoming.as_ref().unwrap().as_ref().unwrap().len(), 30);
+        assert!(a.showing_upcoming);
     }
 }

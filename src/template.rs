@@ -946,10 +946,7 @@ fn suggestions(
                     if ui.small_button("+").on_hover_text("Add to deck").clicked() {
                         edits.push(Edit::Add { id: p.id.clone(), name: p.name.clone(), type_line: p.type_line.clone() });
                     }
-                    let image = p.image.clone();
-                    ui.label(&p.name).on_hover_ui(move |ui| {
-                        ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-                    });
+                    crate::preview::on_hover(&ui.label(&p.name), &p.image, None);
                     ui.label(RichText::new(&p.note).weak().small());
                 });
             }
@@ -983,10 +980,8 @@ fn swap_button(ui: &mut egui::Ui, f: &Fill, targets: &Targets, swaps: Vec<(Strin
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(format!("− {cut}")).color(crate::theme::warn()));
                 ui.label("→");
-                let image = add.image.clone();
-                ui.label(RichText::new(format!("+ {}", add.name)).color(crate::theme::good())).on_hover_ui(move |ui| {
-                    ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-                });
+                let resp = ui.label(RichText::new(format!("+ {}", add.name)).color(crate::theme::good()));
+                crate::preview::on_hover(&resp, &add.image, None);
             });
         }
     });

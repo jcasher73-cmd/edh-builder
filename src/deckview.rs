@@ -264,9 +264,8 @@ fn name_label(ui: &mut egui::Ui, r: &Row, edits: &mut Vec<Edit>) {
     if r.is_commander {
         text = text.strong();
     }
-    let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click())).on_hover_ui(move |ui| {
-        ui.add(egui::Image::new(image.as_str()).max_width(240.0));
-    });
+    let resp = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+    crate::preview::on_hover(&resp, &image, None);
     card_actions(resp, r, edits);
 }
 
@@ -374,6 +373,7 @@ fn stacks(ui: &mut egui::Ui, groups: &[(String, Vec<&Row>)], edits: &mut Vec<Edi
                     let top = rect.top() + PEEK * i as f32;
                     let card = egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(CARD_W, CARD_H));
                     egui::Image::new(rows[i].image.as_str()).rounding(6.0).paint_at(ui, card);
+                    crate::preview::show(ui.ctx(), &rows[i].image, None);
                 }
             });
         }
@@ -390,10 +390,7 @@ fn grid(ui: &mut egui::Ui, groups: &[(String, Vec<&Row>)], edits: &mut Vec<Edit>
                 if r.qty > 1 {
                     badge(ui, rect, &format!("×{}", r.qty));
                 }
-                let image = r.image.clone();
-                let resp = resp.on_hover_ui(move |ui| {
-                    ui.add(egui::Image::new(image.as_str()).max_width(300.0));
-                });
+                crate::preview::on_hover(&resp, &r.image, None);
                 card_actions(resp, r, edits);
             }
         });

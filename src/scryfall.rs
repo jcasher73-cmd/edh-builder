@@ -279,6 +279,49 @@ pub async fn random(query: &str) -> Result<Option<Card>, String> {
     net::get_json(&format!("{API}/cards/random?q={}", urlencoding::encode(query))).await
 }
 
+/// Commanders revealed but not out yet (James, 2026-12-11): Scryfall marks a
+/// card not legal until its release date, so these are the ones released on
+/// or after `today` (YYYY-MM-DD) that aren't legal. Promos and reprints of
+/// legal commanders are legal already, so they aren't here.
+pub fn upcoming_commanders_query(today: &str) -> String {
+    format!("is:commander -legal:commander date>={today}")
+}
+
+/// The upcoming commanders, soonest release first.
+pub async fn upcoming_commanders(today: &str) -> Result<Vec<Card>, String> {
+    let q = upcoming_commanders_query(today);
+    let url = format!("{API}/cards/search?q={}&order=released&dir=asc", urlencoding::encode(&q));
+    Ok(net::get_json::<SearchPage>(&url).await?.unwrap_or_default().data)
+}
+
+/// "YYYY-MM-DD" for a time in ms since 1970 (UTC).
+pub fn date_from_ms(ms: u64) -> String {
+    // Howard Hinnant's days-to-civil.
+    let z = (ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// "2027-02-05" as "5 Feb 2027"; anything else as it is.
+pub fn pretty_date(date: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let parts: Vec<&str> = date.split('-').collect();
+    match parts[..] {
+        [y, m, d] => match (m.parse::<usize>(), d.parse::<u32>()) {
+            (Ok(m @ 1..=12), Ok(d)) => format!("{d} {} {y}", MONTHS[m - 1]),
+            _ => date.to_string(),
+        },
+        _ => date.to_string(),
+    }
+}
+
 /// Runs an async lookup to the end, for tests on the desktop.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub fn block<T>(f: impl std::future::Future<Output = T>) -> T {
@@ -306,6 +349,27 @@ mod tests {
         assert_eq!(found.first().map(|c| c.name.as_str()), Some("Syr Konrad, the Grim"));
         let many = super::block(super::commander_predictions("at")).unwrap();
         assert_eq!(many.len(), super::PREDICTIONS);
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(super::date_from_ms(0), "1970-01-01");
+        assert_eq!(super::date_from_ms(951_782_400_000), "2000-02-29");
+        assert_eq!(super::date_from_ms(1_796_947_200_000 + 86_399_999), "2026-12-11");
+        assert_eq!(super::pretty_date("2027-02-05"), "5 Feb 2027");
+        assert_eq!(super::pretty_date("soon"), "soon");
+    }
+
+    /// Hits Scryfall: `cargo test -- --ignored`. Every upcoming commander is
+    /// not legal yet, and comes out today or later, soonest first.
+    #[test]
+    #[ignore]
+    fn live_upcoming_commanders() {
+        let today = super::date_from_ms(crate::deck::now_ms());
+        let cards = super::block(super::upcoming_commanders(&today)).unwrap();
+        println!("{} upcoming: {:?}", cards.len(), cards.iter().map(|c| (&c.released_at, &c.name)).collect::<Vec<_>>());
+        assert!(cards.iter().all(|c| c.released_at >= today));
+        assert!(cards.windows(2).all(|w| w[0].released_at <= w[1].released_at));
     }
 
     /// Hits Scryfall: `cargo test -- --ignored`. The random pick obeys the
