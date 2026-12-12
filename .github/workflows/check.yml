@@ -20,3 +20,34 @@ jobs:
         run: cargo test --locked
       - name: Browser build compiles
         run: cargo build --locked --target wasm32-unknown-unknown
+
+  # The website, built as publish-hostgator.ps1 builds it, ready to upload:
+  # the artifact "edh-web" holds edh-web.zip, whose contents are the whole
+  # mtgjim.com/edh/ folder (the app, api/, and hostgator.htaccess as .htaccess).
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - name: Release build (Trunk, wasm-opt)
+        run: trunk build --release --public-url ./ --dist out
+      - name: Package for mtgjim.com/edh
+        run: |
+          rm -f out/.trunk-lock
+          if grep -q TRUNK_ADDRESS out/index.html; then echo "dev build: live-reload script found"; exit 1; fi
+          cp -r api out/api
+          cp hostgator.htaccess out/.htaccess
+          test -f out/api/.htaccess && test -f out/api/index.php && ls out/*.wasm
+          (cd out && zip -qr ../edh-web.zip .)
+          unzip -l edh-web.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edh-web
+          path: edh-web.zip
+          retention-days: 30
