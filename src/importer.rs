@@ -11,11 +11,17 @@
 //! bytes and base64url-encoded, so nothing is stored on a server: about
 //! 2,300 characters for a full deck. Layout, version 1:
 //! version (1) | commander id (16) | land target (1) | flags (1: bit 0 =
-//! automatic basics) | basic kinds (1) then (index into `deck::BASICS`,
-//! count) each | then each card: id (16) + finish (0 non-foil, 1 foil,
-//! 2 etched). A card with several copies (Relentless Rats) is written once
-//! per copy, so links stay version 1 and older copies of the app still read
-//! them (keeping one).
+//! automatic basics, bit 1 = the first card is the partner) | basic kinds
+//! (1) then (index into `deck::BASICS`, count) each | then each card: id
+//! (16) + finish (0 non-foil, 1 foil, 2 etched). A card with several copies
+//! (Relentless Rats) is written once per copy, so links stay version 1 and
+//! older copies of the app still read them (keeping one).
+//!
+//! The partner or Background (2026-12-12; until then links left it out) is
+//! the first card, marked by flag bit 1. An older copy of the app ignores the
+//! bit and reads it as a card of the 99, where its importer usually picks it
+//! out as the partner anyway; this one takes the marked card even when the
+//! deck has another card that could pair with the commander.
 
 use crate::deck::{self, Deck};
 use crate::scryfall::{self, Card};
@@ -66,6 +72,9 @@ pub struct Wanted {
     /// Marked as the commander by the list (a "Commander" section, Archidekt's
     /// `[Commander]`, or a share link). If none, `build` picks one.
     pub commander: Option<WantedCard>,
+    /// The commander's partner or Background, as a share link marks it.
+    /// Lists don't mark one: `build` picks it out of the cards.
+    pub partner: Option<WantedCard>,
     pub cards: Vec<WantedCard>,
     pub basics: BTreeMap<String, u32>,
     pub land_target: Option<u32>,
@@ -340,7 +349,8 @@ pub fn share_link(deck: &Deck) -> String {
     let mut b = vec![1u8];
     b.extend(id_bytes(&deck.commander_id).unwrap_or_default());
     b.push(deck.land_target() as u8);
-    b.push(u8::from(deck.auto_basics));
+    let partner = deck.partner.as_ref().and_then(|p| id_bytes(&p.id));
+    b.push(u8::from(deck.auto_basics) | u8::from(partner.is_some()) << 1);
     let basics: Vec<(u8, u8)> = deck
         .basics
         .iter()
@@ -352,6 +362,11 @@ pub fn share_link(deck: &Deck) -> String {
     b.push(basics.len() as u8);
     for (i, n) in basics {
         b.extend([i, n]);
+    }
+    // The partner first, so flag bit 1 can point at it.
+    if let Some(id) = partner {
+        b.extend(id);
+        b.push(0);
     }
     for c in &deck.cards {
         let Some(id) = id_bytes(&c.id) else { continue };
@@ -394,14 +409,23 @@ fn decode_link(code: &str) -> Result<Wanted, String> {
     if cards.len() % 17 != 0 {
         return Err(bad());
     }
-    for rec in cards.chunks(17) {
+    let has_partner = b[18] & 2 == 2;
+    if has_partner && cards.is_empty() {
+        return Err(bad());
+    }
+    for (k, rec) in cards.chunks(17).enumerate() {
         let finish = match rec[16] {
             1 => "foil",
             2 => "etched",
             _ => "nonfoil",
         };
-        // A repeated record is another copy of the same card.
-        put(&mut w, 1, WantedCard { ident: Ident::Id(id_string(&rec[..16])), finish, copies: 1 }, false);
+        let card = WantedCard { ident: Ident::Id(id_string(&rec[..16])), finish, copies: 1 };
+        if k == 0 && has_partner {
+            w.partner = Some(card);
+        } else {
+            // A repeated record is another copy of the same card.
+            put(&mut w, 1, card, false);
+        }
     }
     Ok(w)
 }
@@ -411,8 +435,11 @@ fn decode_link(code: &str) -> Result<Wanted, String> {
 /// The list with every card looked up.
 pub struct Resolved {
     pub commander: Option<(Card, &'static str)>,
-    /// Each card, its finish and how many copies the list asked for.
+    /// Each card, its finish and how many copies the list asked for. A marked
+    /// partner is the first of them, like any second commander in a list.
     pub cards: Vec<(Card, &'static str, u32)>,
+    /// The name of the card a share link marks as the partner, if found.
+    pub partner: Option<String>,
     pub basics: BTreeMap<String, u32>,
     pub land_target: Option<u32>,
     pub auto_basics: Option<bool>,
@@ -461,7 +488,10 @@ async fn look_up(idents: &[Ident]) -> Result<Vec<Option<Card>>, String> {
 }
 
 pub async fn resolve(w: Wanted) -> Result<Resolved, String> {
-    let wanted: Vec<WantedCard> = w.commander.iter().cloned().chain(w.cards.iter().cloned()).collect();
+    let wanted: Vec<WantedCard> =
+        w.commander.iter().cloned().chain(w.partner.iter().cloned()).chain(w.cards.iter().cloned()).collect();
+    // Where the marked partner sits in `wanted`: right after the commander.
+    let partner_at = w.partner.is_some().then_some(usize::from(w.commander.is_some()));
     let idents: Vec<Ident> = wanted.iter().map(|c| c.ident.clone()).collect();
     let mut found = look_up(&idents).await?;
     // A printing Scryfall doesn't know (a typo'd number, a set code another
@@ -478,18 +508,25 @@ pub async fn resolve(w: Wanted) -> Result<Resolved, String> {
     }
     let mut not_found = Vec::new();
     let mut commander = None;
+    let mut partner = None;
     let mut cards: Vec<(Card, &'static str, u32)> = Vec::new();
     for (i, (want, card)) in wanted.iter().zip(found).enumerate() {
         match card {
             // The marked commander, if any, is the first one asked for.
             Some(c) if i == 0 && w.commander.is_some() => commander = Some((c, want.finish)),
-            Some(c) => cards.push((c, want.finish, want.copies)),
+            Some(c) => {
+                if partner_at == Some(i) {
+                    partner = Some(c.name.clone());
+                }
+                cards.push((c, want.finish, want.copies));
+            }
             None => not_found.push(want.ident.label()),
         }
     }
     Ok(Resolved {
         commander,
         cards,
+        partner,
         basics: w.basics,
         land_target: w.land_target,
         auto_basics: w.auto_basics,
@@ -515,7 +552,8 @@ pub struct ListImport {
 /// name in Scryfall's catalogue.
 pub async fn resolve_list(text: &str) -> Result<ListImport, String> {
     let mut w = parse(text)?;
-    let mut wanted: Vec<WantedCard> = w.commander.take().into_iter().chain(std::mem::take(&mut w.cards)).collect();
+    let mut wanted: Vec<WantedCard> =
+        w.commander.take().into_iter().chain(w.partner.take()).chain(std::mem::take(&mut w.cards)).collect();
     for (name, copies) in std::mem::take(&mut w.basics) {
         wanted.push(WantedCard { ident: Ident::Name(name), finish: "nonfoil", copies });
     }
@@ -681,8 +719,8 @@ pub fn build(r: &Resolved, commander: &Card) -> Deck {
     // them filled in to the land total.
     d.auto_basics = r.auto_basics.unwrap_or(r.basics.is_empty());
     // A second commander in the list (Moxfield and Archidekt put both in
-    // the command zone; plain lists and share links just list it) becomes
-    // the deck's partner rather than one of its 99.
+    // the command zone; plain lists just list it; share links mark it)
+    // becomes the deck's partner rather than one of its 99.
     if let Some(p) = pick_partner(r, commander) {
         d.remove(&p.name);
         d.partner = Some(deck::Partner::from_card(p));
@@ -699,13 +737,18 @@ pub fn build(r: &Resolved, commander: &Card) -> Deck {
 /// Partner with card wherever it is; otherwise the one card it may pair
 /// with (another with Partner, or the same Partner— group, a Background, a
 /// Doctor or a Doctor's companion). Two or more such cards: none, as it
-/// can't be told which leads the deck.
+/// can't be told which leads the deck. A share link's marked partner wins,
+/// if it may pair with `commander` (another commander may have been picked).
 pub fn pick_partner<'a>(r: &'a Resolved, commander: &Card) -> Option<&'a Card> {
     use crate::partner::{allows, is_background, pairing, Pairing};
     let pairing = pairing(commander)?;
     let fits = |c: &&Card| allows(&pairing, c) && (is_background(c.type_line.as_deref()) || can_be_commander(c));
-    let listed = r.commander.iter().map(|(c, _)| c).chain(r.cards.iter().map(|(c, _, _)| c));
-    let mut found = listed.filter(|c| c.name != commander.name).filter(fits);
+    let listed = || r.commander.iter().map(|(c, _)| c).chain(r.cards.iter().map(|(c, _, _)| c));
+    let marked = r.partner.as_deref().and_then(|n| listed().find(|c| c.name == n && c.name != commander.name));
+    if let Some(p) = marked.filter(fits) {
+        return Some(p);
+    }
+    let mut found = listed().filter(|c| c.name != commander.name).filter(fits);
     let first = found.next()?;
     (matches!(pairing, Pairing::PartnerWith(_)) || found.next().is_none()).then_some(first)
 }
@@ -727,6 +770,7 @@ mod tests {
         Resolved {
             commander: Some((commander, "nonfoil")),
             cards: cards.into_iter().map(|c| (c, "nonfoil", 1)).collect(),
+            partner: None,
             basics: BTreeMap::new(),
             land_target: None,
             auto_basics: None,
@@ -753,7 +797,20 @@ mod tests {
         // Two cards that could be its partner: neither is guessed.
         let kraum = scry("Kraum, Ludevic's Opus", creature, &["Partner"], "Partner", &["U", "R"]);
         let thrasios = scry("Thrasios, Triton Hero", creature, &["Partner"], "Partner", &["U", "G"]);
-        assert!(pick_partner(&resolved(tymna.clone(), vec![thrasios, kraum]), &tymna).is_none());
+        let mut two = resolved(tymna.clone(), vec![thrasios.clone(), kraum.clone()]);
+        assert!(pick_partner(&two, &tymna).is_none());
+        // Unless a share link marked one: that one, and the other stays in the 99.
+        two.partner = Some("Kraum, Ludevic's Opus".into());
+        let d = build(&two, &tymna);
+        assert_eq!(d.partner.as_ref().map(|p| p.name.as_str()), Some("Kraum, Ludevic's Opus"));
+        assert!(d.card("Thrasios, Triton Hero").is_some());
+        // A marked card that can't pair with the commander picked stays a card.
+        let wilson = scry("Wilson, Refined Grizzly", "Legendary Creature — Bear", &["Ward"], "Choose a Background", &["G"]);
+        let mut odd = resolved(wilson.clone(), vec![kraum]);
+        odd.partner = Some("Kraum, Ludevic's Opus".into());
+        let d = build(&odd, &wilson);
+        assert!(d.partner.is_none());
+        assert!(d.card("Kraum, Ludevic's Opus").is_some());
 
         // A commander without Partner keeps a Partner card in the 99.
         let atraxa = scry("Atraxa, Praetors' Voice", creature, &["Flying"], "Flying", &["W", "U", "B", "G"]);
@@ -842,6 +899,7 @@ mod tests {
                 (scry("Sol Ring", "{T}: Add {C}{C}."), "nonfoil", 3),
                 (scry("Nazgûl", "A deck can have up to nine cards named Nazgûl."), "nonfoil", 10),
             ],
+            partner: None,
             basics: BTreeMap::new(),
             land_target: None,
             auto_basics: None,
@@ -895,9 +953,47 @@ mod tests {
         assert_eq!(w.basics["Forest"], 18);
         assert_eq!(w.land_target, Some(37));
         assert_eq!(w.auto_basics, Some(false));
+        assert_eq!(w.partner, None);
         // A full deck stays a manageable length.
         assert!(b64_encode(&[0u8; 20 + 99 * 17]).len() < 2300);
         assert!(parse("https://mtgjim.com/edh/#deck=AQ").is_err());
+    }
+
+    /// The partner rides in the link, marked by flag bit 1 as the first card
+    /// (it used to be left out).
+    #[test]
+    fn link_keeps_the_partner() {
+        let mut d = Deck::new("21e27b91-c7f1-4709-aa0d-8b5d81b22a0a", "Thrasios, Triton Hero");
+        d.add("fc817e07-c1f3-469f-9cf7-0945dea7400f", "Sol Ring", None);
+        d.partner = Some(deck::Partner {
+            id: "3f6a1e2b-0000-4000-8000-0000000000aa".into(),
+            name: "Tymna the Weaver".into(),
+            ..Default::default()
+        });
+        let link = share_link(&d);
+        let w = parse(&link).unwrap();
+        assert_eq!(w.partner.map(|p| p.ident), Some(Ident::Id("3f6a1e2b-0000-4000-8000-0000000000aa".into())));
+        assert_eq!(w.cards.len(), 1, "the partner isn't one of the 99 as well");
+        assert_eq!(w.cards[0].ident, Ident::Id("fc817e07-c1f3-469f-9cf7-0945dea7400f".into()));
+        assert_eq!(w.auto_basics, Some(d.auto_basics), "bit 0 untouched");
+
+        // Read the way an older copy of the app (or Card Mastering) does,
+        // ignoring bit 1: still a valid link, the partner one more card.
+        let code = &link[link.find(LINK_KEY).unwrap() + LINK_KEY.len()..];
+        let b = b64_decode(code).unwrap();
+        assert_eq!(b[0], 1, "still version 1");
+        assert_eq!(b[18] & 2, 2);
+        assert_eq!((b.len() - 20 - 2 * usize::from(b[19])) % 17, 0);
+
+        // Links made before this change still read, with no partner.
+        let old = "AdDTPVI9KEY1uYVR4SYoklkZAAEBAliyYBHhA0XEolOQD05rLusA"; // Atraxa, 2 Island, Sol Ring
+        let w = parse(&format!("{SITE}{LINK_KEY}{old}")).unwrap();
+        assert_eq!((w.partner, w.cards.len(), w.basics["Island"]), (None, 1, 2));
+        // Bit 1 set but no cards: damaged.
+        let mut b = b64_decode(old).unwrap();
+        b.truncate(22);
+        b[18] |= 2;
+        assert!(parse(&format!("{LINK_KEY}{}", b64_encode(&b))).is_err());
     }
 
     #[test]

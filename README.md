@@ -540,7 +540,8 @@ bar's tools still work at any time.
      template category and the commander marked for the command zone.
    - *Plain list*: `1 Sol Ring`, for EDHREC, TappedOut, MTGGoldfish or chat.
    - *Share link*: a `https://mtgjim.com/edh/#deck=…` link (about 2,300
-     characters for a full deck) holding the commander, every card's
+     characters for a full deck) holding the commander and any partner or
+     Background (since 2026-12-12; older links left it out), every card's
      printing and finish, the basics and the land total. Nothing is
      uploaded; the deck is in the link. Opening it goes straight into the
      deck view; if you already had a different deck for that commander,

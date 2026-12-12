@@ -200,10 +200,14 @@ fn moxfield(v: &Value) -> Result<Wanted, String> {
     Ok(w)
 }
 
-/// An EDH Builder deck: the commander, then each card's own printing.
+/// An EDH Builder deck: the commander and any partner or Background, then
+/// each card's own printing.
 fn from_deck(d: &crate::deck::Deck) -> Wanted {
     let mut w = Wanted::default();
     w.cards.extend(card(Some(&d.commander_id), Some(&d.commander_name), "nonfoil", 1));
+    if let Some(p) = &d.partner {
+        w.cards.extend(card(Some(&p.id), Some(&p.name), "nonfoil", 1));
+    }
     for c in &d.cards {
         w.cards.extend(card(Some(&c.id), Some(&c.name), finish(c.finish()), c.copies as u64));
     }

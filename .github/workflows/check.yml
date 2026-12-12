@@ -1,0 +1,22 @@
+# Builds and tests on GitHub's machines: `cargo test` for the desktop build
+# and a compile of the browser (wasm) build. Runs on every push and pull request.
+name: check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests (desktop build)
+        run: cargo test --locked
+      - name: Browser build compiles
+        run: cargo build --locked --target wasm32-unknown-unknown
