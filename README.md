@@ -524,9 +524,32 @@ bar's tools still work at any time.
    colours the coloured symbols in your spells' costs beside the lands that
    make that colour. It also has:
    - *Game Changers*: how many cards from Wizards' Game Changers list are in
-     the deck (commander included), which are, and what that means for the
-     Commander brackets (none in 1-2, up to 3 in Bracket 3). Also shown in the
-     deck panel, with a **GC** tag on each one.
+     the deck (commander included), which are, which of them are Permanent
+     Fast Mana, and the lowest Commander bracket that allows them (as of the
+     2026-12-14 update): none in 1-2 (Exhibition, Battlecruiser), up to 3 and
+     no Permanent Fast Mana in 3 (Clash), up to 6 with at most 3 Permanent
+     Fast Mana in 4 (High-Power), any in 5 (Unlimited). Also shown in the
+     deck panel as a badge (white, yellow, orange or red for any bracket,
+     3+, 4+ or 5), with a **GC** tag on each one.
+   - *Challenge* (at the top, once the deck has all 100 cards): how hard
+     the deck is to play against, from **1 (Easy)** to **11 (Yikes)**, also
+     shown as a badge in the deck panel and on the Finish page (click it
+     for the reasons). It adds up three parts (`src/challenge.rs`):
+     1. *Bracket floor*: the lowest bracket Wizards' rules allow for these
+        cards: Game Changers and Permanent Fast Mana as above, plus
+        two-card combos, more than one extra-turn card and mass land
+        denial, which Commander Spellbook finds. Bracket 1-2 gives 3,
+        Bracket 3 gives 5, Bracket 4 gives 7 and Bracket 5 gives 9.
+     2. *Power*, -2 to +1: whether it plays below or above that bracket.
+        Tutors (Scryfall Tagger), fast mana, a fast two-card combo, lots of
+        interaction (removal, board wipes and counterspells, 18 or more)
+        and a low curve push it up; a high curve with little of those
+        pulls it down.
+     3. *Salt*, +1: EDHREC's average salt per card, how many cards score 2
+        or more, or a salty combo (Commander Spellbook's combo salt).
+     Calibrated on 2026-12-14 so the bundled precons come out at 2-4 and
+     cEDH and stax lists at 10-11. It's a guide for the pre-game talk, not
+     a rule.
    - *Salt*: the deck's total EDHREC salt score (each card's 0-4 score added
      up, commander included), the average per card, and the five saltiest.
 
@@ -681,7 +704,18 @@ side has room, and stays on screen.
   suggestions or salt break, run `cargo test -- --ignored` to check whether its
   format changed.
 - Game Changers come from Scryfall's `game_changer` flag, which follows
-  Wizards' list.
+  Wizards' list. The flag doesn't give a card's category, so the 12
+  Permanent Fast Mana cards are listed in `src/stats.rs`
+  (`PERMANENT_FAST_MANA`); update it when Wizards changes that category.
+- The Challenge rating asks Commander Spellbook
+  (`backend.commanderspellbook.com/estimate-bracket`, one request per
+  deck) for mass land denial, extra turns and combos, and Scryfall Tagger
+  for tutors (`otag:tutor`, leaving out `otag:tutor-land`) and
+  counterspells (`otag:counterspell`, which the template's `removal` tag
+  doesn't cover). In the browser the Commander Spellbook request
+  goes through the site's own `api/?a=bracket`, as Commander Spellbook
+  doesn't allow calls from other sites' pages. Thresholds are constants at
+  the top of `rate` in `src/challenge.rs`.
 
 ## Still to come
 

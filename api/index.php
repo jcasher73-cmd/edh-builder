@@ -812,6 +812,50 @@ function feedback_count(): int
 
 /// The site's totals, for the counters in the menu bar: registered users
 /// and decks saved in accounts. Anyone may ask.
+/// The Challenge rating's Commander Spellbook check, passed on for the web
+/// app: Commander Spellbook doesn't let other sites call it from a browser.
+/// Only a deck's shape is accepted ({"commanders": [{"card": name}],
+/// "main": [...]}, up to 2 commanders and 250 cards), so this can't be used
+/// to reach anything else.
+function bracket(): never
+{
+    $in = input();
+    $clean = function ($list, int $max): array {
+        if (!is_array($list) || count($list) > $max) {
+            fail('Bad deck.');
+        }
+        $out = [];
+        foreach ($list as $e) {
+            $name = is_array($e) && isset($e['card']) && is_string($e['card']) ? trim($e['card']) : '';
+            if ($name === '' || strlen($name) > 200) {
+                fail('Bad deck.');
+            }
+            $out[] = ['card' => $name];
+        }
+        return $out;
+    };
+    $body = json_encode(
+        ['commanders' => $clean($in['commanders'] ?? null, 2), 'main' => $clean($in['main'] ?? null, 250)],
+        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+    );
+    $ch = curl_init('https://backend.commanderspellbook.com/estimate-bracket');
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => $body,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 20,
+        CURLOPT_HTTPHEADER => ['Accept: application/json', 'Content-Type: application/json', 'User-Agent: edh-builder (mtgjim.com/edh)'],
+    ]);
+    $reply = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    $data = is_string($reply) ? json_decode($reply, true) : null;
+    if ($status !== 200 || !is_array($data)) {
+        fail("Commander Spellbook didn't answer (HTTP $status).", 502);
+    }
+    reply($data);
+}
+
 function stats(): never
 {
     $users = (int)db()->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -822,7 +866,7 @@ function stats(): never
 // ---------------------------------------------------------------- routing
 
 $action = (string)($_GET['a'] ?? '');
-$changes = ['signup', 'login', 'logout', 'forgot', 'reset', 'deck_put', 'deck_delete', 'deck_public', 'feedback', 'feedback_set', 'avatar_put'];
+$changes = ['signup', 'login', 'logout', 'forgot', 'reset', 'deck_put', 'deck_delete', 'deck_public', 'feedback', 'feedback_set', 'avatar_put', 'bracket'];
 if (in_array($action, $changes, true)) {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST' || ($_SERVER['HTTP_X_EDH'] ?? '') !== '1') {
         fail('Bad request.', 400);
@@ -872,6 +916,8 @@ try {
             feedback_set();
         case 'stats':
             stats();
+        case 'bracket':
+            bracket();
         case 'avatar_put':
             avatar_put();
         default:

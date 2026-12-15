@@ -14,6 +14,7 @@
 mod account;
 mod budget;
 mod bytype;
+mod challenge;
 mod cardlist;
 mod deck;
 mod deckimage;
@@ -114,6 +115,9 @@ enum Msg {
     StoreList { source: prices::Source, result: Result<prices::PriceList, String> },
     /// Template categories for deck cards, by name.
     Roles { commander_id: String, roles: std::collections::HashMap<String, Vec<String>> },
+    /// Commander Spellbook's and Scryfall's answers for the Challenge rating,
+    /// for the deck whose `challenge::key` this is.
+    Challenge { key: String, result: Result<challenge::Lookup, String> },
     /// The template's tag searches for one commander's colours.
     TemplateSuggestions {
         commander_id: String,
@@ -371,6 +375,9 @@ struct App {
     land_found: (String, manabase::Lands),
 
     stats_open: bool,
+    /// The Challenge rating's lookups: for which deck (`challenge::key`),
+    /// and where they stand.
+    challenge: (String, challenge::State),
     /// The Save your deck window (step 4), and whether its link was just copied.
     save_open: bool,
     save_copied: bool,
@@ -504,6 +511,7 @@ impl App {
             land_find_at: 0.0,
             land_found: (String::new(), manabase::Lands::NotLoaded),
             stats_open: false,
+            challenge: (String::new(), challenge::State::None),
             save_open: false,
             save_copied: false,
             share_open: false,
@@ -1589,7 +1597,7 @@ impl App {
             if ui
                 .button("⚖ Check salt & power")
                 .on_hover_text(
-                    "Counts Game Changers (the Commander bracket) and looks up each card's EDHREC salt score. \
+                    "Counts Game Changers (the Commander bracket), rates the deck's Challenge and looks up each card's EDHREC salt score. \
                      It loads in the background while you keep working, filling in over time.",
                 )
                 .clicked()
@@ -1598,8 +1606,8 @@ impl App {
             }
             return;
         }
-        let (game_changers, pending) = self.game_changers();
-        stats::game_changer_badge(ui, game_changers, pending);
+        let (game_changers, fast, pending) = self.game_changers();
+        stats::game_changer_badge(ui, game_changers, fast, pending);
         let salt_left = self.salt_pending();
         if pending + salt_left > 0 {
             ui.label(
@@ -1649,16 +1657,59 @@ impl App {
         });
     }
 
-    /// Game Changers in the deck, the commander included, and how many cards
-    /// aren't looked up yet: the badge in the deck panel, Build your deck and
-    /// step 5.
-    fn game_changers(&self) -> (usize, usize) {
-        let Some(deck) = &self.deck else { return (0, 0) };
+    /// Game Changers in the deck, the commander included, its Permanent Fast
+    /// Mana cards, and how many cards aren't looked up yet: the badge in the
+    /// deck panel, Build your deck and step 5.
+    fn game_changers(&self) -> (usize, usize, usize) {
+        let Some(deck) = &self.deck else { return (0, 0, 0) };
         let cards = deck.cards.iter().filter(|c| c.is_game_changer()).count();
         let commander = self.commander.as_ref().is_some_and(|c| c.game_changer);
         let partner = deck.partner.as_ref().is_some_and(|p| p.game_changer);
+        let fast = deck.cards.iter().filter(|c| stats::is_fast_mana(&c.name)).count();
         let pending = deck.cards.iter().filter(|c| c.game_changer.is_none()).count();
-        (cards + usize::from(commander) + usize::from(partner), pending)
+        (cards + usize::from(commander) + usize::from(partner), fast, pending)
+    }
+
+    /// Starts the Challenge rating's lookups once the deck has all 100 cards,
+    /// and again whenever its cards change (checked every frame; the key is
+    /// only built for a full deck). What's still being looked up per card
+    /// (salt, roles) joins the rating as it arrives, as that's read from the
+    /// deck each time it's drawn.
+    fn refresh_challenge(&mut self, ctx: &egui::Context) {
+        let Some(deck) = self.deck.as_ref().filter(|d| d.count() == deck::DECK_SIZE) else { return };
+        let key = challenge::key(deck);
+        if key == self.challenge.0 {
+            return;
+        }
+        let (commanders, cards) = challenge::names(deck);
+        self.challenge = (key.clone(), challenge::State::Loading);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let result = challenge::look_up(commanders, cards).await;
+            let _ = tx.send(Msg::Challenge { key, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// The Challenge rating's lookup state for the deck as it is now: what
+    /// was looked up for other cards doesn't count.
+    fn challenge_state(&self) -> &challenge::State {
+        static NOT_ASKED: challenge::State = challenge::State::None;
+        match &self.deck {
+            Some(d) if d.count() == deck::DECK_SIZE && challenge::key(d) == self.challenge.0 => &self.challenge.1,
+            _ => &NOT_ASKED,
+        }
+    }
+
+    /// The deck's Challenge rating, once its lookups are in.
+    fn challenge_rating(&self) -> Option<challenge::Rating> {
+        let (Some(deck), Some(cmd)) = (&self.deck, &self.commander) else { return None };
+        match self.challenge_state() {
+            challenge::State::Loaded(lookup) => {
+                Some(challenge::rate(&challenge::Inputs::new(deck, cmd.game_changer, lookup)))
+            }
+            _ => None,
+        }
     }
 
     /// The Budget switch and its settings: the guide's Set your budget step
@@ -2518,6 +2569,13 @@ impl App {
                         self.save_deck();
                     }
                 }
+                Msg::Challenge { key, result } if key == self.challenge.0 => {
+                    self.challenge.1 = match result {
+                        Ok(lookup) => challenge::State::Loaded(lookup),
+                        Err(e) => challenge::State::Failed(e),
+                    };
+                }
+                Msg::Challenge { .. } => {} // the deck changed since
                 Msg::StoreList { source, result } => {
                     let state = match result {
                         Ok(list) => StoreList::Loaded(list),
@@ -3155,6 +3213,10 @@ impl App {
         ui.label(format!("Lands: {} / {}", deck.land_count(), deck.land_target()))
             .on_hover_text("Lands in the deck / the total set in Mana base");
         self.power_badge(ui);
+        let rating = self.challenge_rating();
+        if let Some(r) = challenge::badge(ui, self.challenge_state(), rating.as_ref()) {
+            open_stats |= r.clicked();
+        }
         let (price, waiting, _, error) = self.deck_price(deck);
         let mut new_source = None;
         ui.horizontal(|ui| {
@@ -3357,6 +3419,9 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.load_salt(ctx);
+        if self.checks {
+            self.refresh_challenge(ctx);
+        }
         self.account_update(ctx);
         self.spin_wheel(ctx);
         self.apply_random_pick(ctx);
@@ -3650,6 +3715,11 @@ impl App {
             as_of: as_of.as_deref(),
             error: error.as_deref(),
         };
+        if self.checks {
+            let rating = self.challenge_rating();
+            challenge::show(ui, self.challenge_state(), rating.as_ref(), deck.count() == deck::DECK_SIZE);
+            ui.add_space(12.0);
+        }
         if stats::show(ui, deck, &deck.identity(&cmd.color_identity), cmd.game_changer, self.checks, &price, &note) {
             self.checks_clicked.set(true);
         }

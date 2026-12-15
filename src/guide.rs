@@ -605,6 +605,10 @@ impl App {
                 }
             }
             self.power_badge(ui);
+            let rating = self.challenge_rating();
+            if crate::challenge::badge(ui, self.challenge_state(), rating.as_ref()).is_some_and(|r| r.clicked()) {
+                self.stats_open = true;
+            }
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| self.deck_link(ui));
