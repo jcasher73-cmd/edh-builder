@@ -542,8 +542,9 @@ bar's tools still work at any time.
         Bracket 3 gives 5, Bracket 4 gives 7 and Bracket 5 gives 9.
      2. *Power*, -2 to +1: whether it plays below or above that bracket.
         Tutors (Scryfall Tagger), fast mana, a fast two-card combo, lots of
-        removal and board wipes, and a low curve push it up; a high curve
-        with little of those pulls it down.
+        interaction (removal, board wipes and counterspells, 18 or more)
+        and a low curve push it up; a high curve with little of those
+        pulls it down.
      3. *Salt*, +1: EDHREC's average salt per card, how many cards score 2
         or more, or a salty combo (Commander Spellbook's combo salt).
      Calibrated on 2026-12-14 so the bundled precons come out at 2-4 and
@@ -709,7 +710,9 @@ side has room, and stays on screen.
 - The Challenge rating asks Commander Spellbook
   (`backend.commanderspellbook.com/estimate-bracket`, one request per
   deck) for mass land denial, extra turns and combos, and Scryfall Tagger
-  (`otag:tutor`) for tutors. In the browser the Commander Spellbook request
+  for tutors (`otag:tutor`, leaving out `otag:tutor-land`) and
+  counterspells (`otag:counterspell`, which the template's `removal` tag
+  doesn't cover). In the browser the Commander Spellbook request
   goes through the site's own `api/?a=bracket`, as Commander Spellbook
   doesn't allow calls from other sites' pages. Thresholds are constants at
   the top of `rate` in `src/challenge.rs`.

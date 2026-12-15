@@ -39,6 +39,9 @@ pub struct Lookup {
     pub combos: Vec<Combo>,
     /// Cards that search the library for a card (Scryfall Tagger).
     pub tutors: Vec<String>,
+    /// Counterspells (Scryfall Tagger `otag:counterspell`): interaction the
+    /// template's `removal` tag doesn't cover.
+    pub counterspells: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -138,11 +141,13 @@ fn read_reply(r: Reply) -> Lookup {
             })
             .collect(),
         tutors: Vec::new(),
+        counterspells: Vec::new(),
     }
 }
 
 /// Asks Commander Spellbook about the deck, then Scryfall which cards are
-/// tutors: 1 request, plus 1 per 30 cards. In the browser Commander
+/// tutors and which are counterspells: 1 request, plus 2 per 30 cards. In
+/// the browser Commander
 /// Spellbook goes through EDH Builder's own server (`api/?a=bracket`), as it
 /// doesn't let other sites call it directly.
 pub async fn look_up(commanders: Vec<String>, cards: Vec<String>) -> Result<Lookup, String> {
@@ -161,6 +166,10 @@ pub async fn look_up(commanders: Vec<String>, cards: Vec<String>) -> Result<Look
     };
     let mut lookup = read_reply(reply);
     lookup.tutors = crate::scryfall::names_with_tag(TUTOR_TAG, &cards).await?;
+    // Checked 2026-12-14: catches Counterspell, Mana Drain, Force of Will,
+    // An Offer You Can't Refuse, Swan Song...; none of them is also tagged
+    // `removal`, and redirects (Deflecting Swat) aren't in it.
+    lookup.counterspells = crate::scryfall::names_with_tag("counterspell", &cards).await?;
     Ok(lookup)
 }
 
@@ -176,7 +185,7 @@ pub struct Inputs {
     /// The fastest two-card combo's speed (0: none).
     pub fastest_two_card: u8,
     pub tutors: usize,
-    /// Targeted removal and board wipes.
+    /// Targeted removal, board wipes and counterspells, each card once.
     pub interaction: usize,
     pub ramp: usize,
     /// Average mana value of the non-land cards.
@@ -201,6 +210,11 @@ impl Inputs {
             c.roles.as_ref().is_some_and(|r| r.iter().any(|x| roles.contains(&x.as_str())))
         };
         let count = |roles: &[&str]| deck.cards.iter().filter(|&c| !c.is_land() && has_role(c, roles)).count();
+        let interaction = deck
+            .cards
+            .iter()
+            .filter(|&c| !c.is_land() && (has_role(c, &["removal", "wipe"][..]) || lookup.counterspells.contains(&c.name)))
+            .count();
         let mut salty: Vec<(String, f32)> = deck
             .commander_salt
             .map(|x| (deck.commander_name.clone(), x))
@@ -219,7 +233,7 @@ impl Inputs {
             two_card_combos: two.iter().map(|c| c.cards.join(" + ")).collect(),
             fastest_two_card: two.iter().map(|c| c.speed).max().unwrap_or(0),
             tutors: lookup.tutors.len(),
-            interaction: count(&["removal", "wipe"][..]),
+            interaction,
             ramp: count(&["ramp"][..]),
             average_mv: s.average,
             average_salt: if s.salt_cards > 0 { s.salt_total / s.salt_cards as f32 } else { 0.0 },
@@ -250,7 +264,7 @@ pub struct Rating {
 // Power points: what makes a deck play harder than its bracket says.
 /// Tutors for one point / two points.
 pub const TUTORS: (usize, usize) = (5, 8);
-/// Removal and board wipes for a point.
+/// Removal, board wipes and counterspells for a point.
 pub const INTERACTION: usize = 18;
 /// Average mana value at or under which the curve earns a point, and at or
 /// over which it loses one.
@@ -327,7 +341,7 @@ pub fn rate(i: &Inputs) -> Rating {
     }
     if i.interaction >= INTERACTION {
         points += 1;
-        power_reasons.push(format!("{} removal and board wipes", i.interaction));
+        power_reasons.push(format!("{} removal, board wipes and counterspells", i.interaction));
     }
     match i.average_mv {
         Some(mv) if mv <= LOW_CURVE => {
@@ -597,8 +611,9 @@ mod tests {
     }
 
     /// Real decks measured on 2026-12-14 (Commander Spellbook, Scryfall
-    /// Tagger, EDHREC salt): ten bundled precons and two hand-built lists.
-    /// Precons have to come out at 2-4, cEDH and stax at 10-11.
+    /// Tagger, EDHREC salt): ten bundled precons, two hand-built lists and
+    /// one user deck. Precons have to come out at 2-4, cEDH and stax at
+    /// 10-11. Interaction includes counterspells.
     #[test]
     fn calibrated_decks() {
         // (deck, interaction, average mana value, average salt, expected score)
@@ -606,12 +621,12 @@ mod tests {
             ("Klingon Fury", 15, 3.44, 0.14, 3),
             ("Wretched Ranks", 13, 3.17, 0.22, 3),
             ("Tramplesaurus Rex", 13, 3.50, 0.28, 3),
-            ("Keen Engineering", 14, 3.80, 0.30, 2),
+            ("Keen Engineering", 17, 3.80, 0.30, 2),
             ("Calling All Angels", 16, 3.56, 0.26, 3),
             ("Goblin Storm", 15, 2.62, 0.31, 3),
-            ("Quandrix Unlimited", 15, 2.41, 0.24, 3),
+            ("Quandrix Unlimited", 18, 2.41, 0.24, 3),
             ("World Shaper", 21, 3.51, 0.28, 3),
-            ("Counter Intelligence", 12, 3.34, 0.23, 3),
+            ("Counter Intelligence", 13, 3.34, 0.23, 3),
         ];
         for (name, interaction, mv, salt, want) in precons {
             let i = Inputs { tutors: 1, interaction, ramp: 12, average_mv: Some(mv), average_salt: salt, ..Default::default() };
@@ -629,7 +644,7 @@ mod tests {
             two_card_combos: vec!["Basalt Monolith + Kinnan, Bonder Prodigy".into(); 7],
             fastest_two_card: 5,
             tutors: 10,
-            interaction: 9,
+            interaction: 22,
             ramp: 28,
             average_mv: Some(1.83),
             average_salt: 0.88,
@@ -647,7 +662,7 @@ mod tests {
             mass_land_denial: vec!["Armageddon".into(); 9],
             extra_turns: vec!["Time Warp".into(), "Temporal Manipulation".into()],
             tutors: 3,
-            interaction: 10,
+            interaction: 14,
             ramp: 9,
             average_mv: Some(2.63),
             average_salt: 1.51,
@@ -656,6 +671,21 @@ mod tests {
         };
         let r = rate(&stax);
         assert_eq!((r.floor, r.power, r.salt, r.score), (5, 0, 1, 10), "Grand Arbiter stax: {r:?}");
+
+        // James's Ovika, Enigma Goliath (Moxfield): 4 Game Changers, no
+        // combos, 7 removal and wipes plus 6 counterspells (some overlap).
+        let ovika = Inputs {
+            game_changers: 4,
+            tutors: 0,
+            interaction: 15,
+            ramp: 19,
+            average_mv: Some(3.02),
+            average_salt: 0.60,
+            salty_cards: vec!["x".into(); 4],
+            ..Default::default()
+        };
+        let r = rate(&ovika);
+        assert_eq!((r.floor, r.power, r.salt, r.score), (4, 0, 0, 7), "Ovika: {r:?}");
     }
 
     #[test]
@@ -738,25 +768,32 @@ mod tests {
         add(&mut d, "Armageddon", 4.0, false, vec!["wipe"], 3.0);
         add(&mut d, "Swords to Plowshares", 1.0, false, vec!["removal"], 0.5);
         add(&mut d, "Cultivate", 3.0, false, vec!["ramp"], 0.1);
+        // No template role: counted as interaction from the counterspell lookup.
+        add(&mut d, "Counterspell", 2.0, false, vec![], 0.3);
         d.commander_salt = Some(2.5);
         let lookup = Lookup {
             mass_land_denial: vec!["Armageddon".into()],
             tutors: vec!["Demonic Tutor".into()],
+            counterspells: vec!["Counterspell".into()],
             combos: vec![Combo { cards: vec!["A".into(), "B".into()], two_card: true, speed: 3, salt: 1.5 }],
             ..Default::default()
         };
         let i = Inputs::new(&d, false, &lookup);
         assert_eq!(i.game_changers, 1);
         assert_eq!(i.tutors, 1);
-        assert_eq!(i.interaction, 2);
+        assert_eq!(i.interaction, 3, "Armageddon (wipe), Swords (removal), Counterspell");
         assert_eq!(i.ramp, 1);
-        assert_eq!(i.average_mv, Some(2.5));
+        assert_eq!(i.average_mv, Some(2.4));
         assert_eq!(i.salty_cards, ["Armageddon", "Cmd"]);
         assert_eq!(i.two_card_combos, ["A + B"]);
         assert_eq!(i.fastest_two_card, 3);
         assert_eq!(i.saltiest_combo.as_deref(), Some("A + B"));
-        assert!((i.average_salt - (1.0 + 3.0 + 0.5 + 0.1 + 2.5) / 5.0).abs() < 1e-4);
+        assert!((i.average_salt - (1.0 + 3.0 + 0.5 + 0.1 + 0.3 + 2.5) / 6.0).abs() < 1e-4);
         assert_eq!(rate(&i).floor, 5);
+
+        // A card that's both removal and a counterspell counts once.
+        d.set_roles("Counterspell", vec!["removal".into()]);
+        assert_eq!(Inputs::new(&d, false, &lookup).interaction, 3);
     }
 
     #[test]
