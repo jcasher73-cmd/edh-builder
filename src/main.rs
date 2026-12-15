@@ -103,6 +103,8 @@ enum Msg {
     /// A deck card's type line, looked up after it was added.
     /// Either half may be missing if its lookup failed.
     CardDetails { commander_id: String, name: String, details: Option<deck::Details> },
+    /// Many cards' details at once, from `look_up_details_many`: saved once.
+    ManyCardDetails { commander_id: String, list: Vec<(String, Option<deck::Details>)> },
     /// One card's EDHREC salt score, from `load_salt`.
     CardSalt { commander_id: String, name: String, salt: f32 },
     CommanderSalt { commander_id: String, salt: Option<f32> },
@@ -220,6 +222,20 @@ const ART_BIG_BY_DEFAULT: bool = cfg!(not(target_arch = "wasm32"));
 
 /// Narrower than this (in egui points) counts as a phone.
 const NARROW: f32 = 720.0;
+
+/// What the deck keeps of a card's Scryfall entry.
+fn card_details(c: Card) -> deck::Details {
+    deck::Details {
+        max_copies: deck::copy_limit(&c.rules_text()),
+        mana_cost: c.mana_cost(),
+        type_line: c.type_line,
+        cmc: c.cmc,
+        produced_mana: c.produced_mana.unwrap_or_default(),
+        set: c.set,
+        collector_number: c.collector_number,
+        game_changer: c.game_changer,
+    }
+}
 
 /// Where the salt & power checks switch is saved ("true" / "false").
 const CHECKS_KEY: &str = "salt-power-checks.txt";
@@ -1001,9 +1017,7 @@ impl App {
         let no_roles: Vec<String> = deck.cards.iter().filter(|c| c.roles.is_none()).map(|c| c.name.clone()).collect();
         self.deck = Some(deck);
         self.deck_error = None;
-        for (card_id, card_name) in untyped {
-            self.look_up_details(&card.id, card_id, card_name, &ctx);
-        }
+        self.look_up_details_many(&card.id, untyped, &ctx);
         self.look_up_roles(&card.id, no_roles, &ctx);
         // The same commander again (its account copy came in): the guide stays put.
         if self.commander.as_ref().map(|c| &c.id) != Some(&card.id) {
@@ -1159,9 +1173,8 @@ impl App {
         let commander_id = deck.commander_id.clone();
         self.save_deck();
         self.look_up_roles(&commander_id, added.iter().map(|p| p.name.clone()).collect(), ctx);
-        for p in added {
-            self.look_up_details(&commander_id, p.id, p.name, ctx);
-        }
+        let cards = added.into_iter().map(|p| (p.id, p.name)).collect();
+        self.look_up_details_many(&commander_id, cards, ctx);
     }
 
     /// What each card does (ramp, draw, removal, board wipe), for the
@@ -1189,17 +1202,39 @@ impl App {
             if let Some(c) = &card {
                 let _ = tx.send(Msg::Prices(vec![(c.id.clone(), c.prices.clone())]));
             }
-            let details = card.map(|c| deck::Details {
-                max_copies: deck::copy_limit(&c.rules_text()),
-                mana_cost: c.mana_cost(),
-                type_line: c.type_line,
-                cmc: c.cmc,
-                produced_mana: c.produced_mana.unwrap_or_default(),
-                set: c.set,
-                collector_number: c.collector_number,
-                game_changer: c.game_changer,
-            });
+            let details = card.map(card_details);
             let _ = tx.send(Msg::CardDetails { commander_id, name, details });
+            ctx.request_repaint();
+        });
+    }
+
+    /// `look_up_details` for many cards: Scryfall's `/cards/collection`, 75
+    /// cards a request, so a deck's worth takes 2 requests rather than one
+    /// each (about 1 second instead of 6 or more). One card goes the single
+    /// way, which waits in Scryfall's faster queue.
+    fn look_up_details_many(&self, commander_id: &str, cards: Vec<(String, String)>, ctx: &egui::Context) {
+        match cards.len() {
+            0 => return,
+            1 => {
+                let (id, name) = cards.into_iter().next().unwrap_or_default();
+                return self.look_up_details(commander_id, id, name, ctx);
+            }
+            _ => {}
+        }
+        let (commander_id, tx, ctx) = (commander_id.to_string(), self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            let ids: Vec<String> = cards.iter().map(|(id, _)| id.clone()).collect();
+            // A failed lookup leaves the cards without details; they're
+            // tried again next time the deck is opened.
+            let mut found: HashMap<String, Card> = scryfall::cards_by_id(&ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.id.clone(), c))
+                .collect();
+            let _ = tx.send(Msg::Prices(found.values().map(|c| (c.id.clone(), c.prices.clone())).collect()));
+            let list = cards.into_iter().map(|(id, name)| (name, found.remove(&id).map(card_details))).collect();
+            let _ = tx.send(Msg::ManyCardDetails { commander_id, list });
             ctx.request_repaint();
         });
     }
@@ -2587,6 +2622,16 @@ impl App {
                     if let Some(deck) = self.deck.as_mut().filter(|d| d.commander_id == commander_id) {
                         deck.set_salt(&name, salt);
                         // Kept in memory; saved with the deck's next change.
+                    }
+                }
+                Msg::ManyCardDetails { commander_id, list } => {
+                    if let Some(deck) = self.deck.as_mut().filter(|d| d.commander_id == commander_id) {
+                        for (name, details) in &list {
+                            if let Some(details) = details {
+                                deck.set_details(name, details);
+                            }
+                        }
+                        self.save_deck();
                     }
                 }
                 Msg::CardDetails { commander_id, name, details } => {
