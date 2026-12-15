@@ -468,8 +468,8 @@ impl App {
                     if save.clicked() {
                         self.open_save();
                     }
-                    let (game_changers, pending) = self.game_changers();
-                    crate::stats::game_changer_badge(ui, game_changers, pending);
+                    let (game_changers, fast, pending) = self.game_changers();
+                    crate::stats::game_changer_badge(ui, game_changers, fast, pending);
                 }
                 next_button(ui, go);
             }
@@ -491,8 +491,8 @@ impl App {
                         *go = Some(Step::Template);
                     }
                 }
-                let (game_changers, pending) = self.game_changers();
-                crate::stats::game_changer_badge(ui, game_changers, pending);
+                let (game_changers, fast, pending) = self.game_changers();
+                crate::stats::game_changer_badge(ui, game_changers, fast, pending);
                 // The deck's own link, then everything to do with the deck.
                 ui.end_row();
                 self.deck_link(ui);
@@ -606,8 +606,8 @@ impl App {
                     self.go_to_step(Step::Template, ui.ctx());
                 }
             }
-            let (game_changers, pending) = self.game_changers();
-            crate::stats::game_changer_badge(ui, game_changers, pending);
+            let (game_changers, fast, pending) = self.game_changers();
+            crate::stats::game_changer_badge(ui, game_changers, fast, pending);
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| self.deck_link(ui));

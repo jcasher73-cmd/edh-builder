@@ -1569,16 +1569,17 @@ impl App {
         }
     }
 
-    /// Game Changers in the deck, the commander included, and how many cards
-    /// aren't looked up yet: the badge in the deck panel, Build your deck and
-    /// step 5.
-    fn game_changers(&self) -> (usize, usize) {
-        let Some(deck) = &self.deck else { return (0, 0) };
+    /// Game Changers in the deck, the commander included, its Permanent Fast
+    /// Mana cards, and how many cards aren't looked up yet: the badge in the
+    /// deck panel, Build your deck and step 5.
+    fn game_changers(&self) -> (usize, usize, usize) {
+        let Some(deck) = &self.deck else { return (0, 0, 0) };
         let cards = deck.cards.iter().filter(|c| c.is_game_changer()).count();
         let commander = self.commander.as_ref().is_some_and(|c| c.game_changer);
         let partner = deck.partner.as_ref().is_some_and(|p| p.game_changer);
+        let fast = deck.cards.iter().filter(|c| stats::is_fast_mana(&c.name)).count();
         let pending = deck.cards.iter().filter(|c| c.game_changer.is_none()).count();
-        (cards + usize::from(commander) + usize::from(partner), pending)
+        (cards + usize::from(commander) + usize::from(partner), fast, pending)
     }
 
     /// The Budget switch and its settings: the guide's Set your budget step
@@ -2101,8 +2102,8 @@ impl App {
                         .fill(theme::step(6))
                         .rounding(6.0);
                     save = ui.add(button).on_hover_text("Saves it, and gives a link that opens it anywhere").clicked();
-                    let (game_changers, pending) = self.game_changers();
-                    stats::game_changer_badge(ui, game_changers, pending);
+                    let (game_changers, fast, pending) = self.game_changers();
+                    stats::game_changer_badge(ui, game_changers, fast, pending);
                 });
                 ui.add_space(2.0);
                 let rule = self.budget_rule();
@@ -3072,8 +3073,8 @@ impl App {
         }
         ui.label(format!("Lands: {} / {}", deck.land_count(), deck.land_target()))
             .on_hover_text("Lands in the deck / the total set in Mana base");
-        let (game_changers, pending) = self.game_changers();
-        stats::game_changer_badge(ui, game_changers, pending);
+        let (game_changers, fast, pending) = self.game_changers();
+        stats::game_changer_badge(ui, game_changers, fast, pending);
         let (price, waiting, _, error) = self.deck_price(deck);
         let mut new_source = None;
         ui.horizontal(|ui| {

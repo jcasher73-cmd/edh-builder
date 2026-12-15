@@ -524,9 +524,13 @@ bar's tools still work at any time.
    colours the coloured symbols in your spells' costs beside the lands that
    make that colour. It also has:
    - *Game Changers*: how many cards from Wizards' Game Changers list are in
-     the deck (commander included), which are, and what that means for the
-     Commander brackets (none in 1-2, up to 3 in Bracket 3). Also shown in the
-     deck panel, with a **GC** tag on each one.
+     the deck (commander included), which are, which of them are Permanent
+     Fast Mana, and the lowest Commander bracket that allows them (as of the
+     2026-12-14 update): none in 1-2 (Exhibition, Battlecruiser), up to 3 and
+     no Permanent Fast Mana in 3 (Clash), up to 6 with at most 3 Permanent
+     Fast Mana in 4 (High-Power), any in 5 (Unlimited). Also shown in the
+     deck panel as a badge (white, yellow, orange or red for any bracket,
+     3+, 4+ or 5), with a **GC** tag on each one.
    - *Salt*: the deck's total EDHREC salt score (each card's 0-4 score added
      up, commander included), the average per card, and the five saltiest.
 
@@ -681,7 +685,9 @@ side has room, and stays on screen.
   suggestions or salt break, run `cargo test -- --ignored` to check whether its
   format changed.
 - Game Changers come from Scryfall's `game_changer` flag, which follows
-  Wizards' list.
+  Wizards' list. The flag doesn't give a card's category, so the 12
+  Permanent Fast Mana cards are listed in `src/stats.rs`
+  (`PERMANENT_FAST_MANA`); update it when Wizards changes that category.
 
 ## Still to come
 
