@@ -156,7 +156,9 @@ impl DeckCard {
     /// Something still to look up (cards saved by an older version of the app
     /// lack the newer fields, and get them on the deck's next opening).
     pub fn needs_details(&self) -> bool {
-        self.cmc.is_none() || self.game_changer.is_none() || self.salt.is_none()
+        // Salt isn't here: it's only looked up with the salt & power checks on
+        // (`App::load_salt`).
+        self.cmc.is_none() || self.game_changer.is_none()
     }
 
     pub fn is_game_changer(&self) -> bool {

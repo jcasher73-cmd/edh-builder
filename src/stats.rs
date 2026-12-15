@@ -234,21 +234,41 @@ pub struct PriceNote<'a> {
     pub error: Option<&'a str>,
 }
 
-pub fn show(ui: &mut egui::Ui, deck: &Deck, identity: &[String], commander_gc: bool, p: &Price, note: &PriceNote) {
+/// `checks`: the salt & power checks are on. Off, their sections are a
+/// button instead; returns true when it's clicked.
+pub fn show(
+    ui: &mut egui::Ui,
+    deck: &Deck,
+    identity: &[String],
+    commander_gc: bool,
+    checks: bool,
+    p: &Price,
+    note: &PriceNote,
+) -> bool {
     let s = compute(deck, commander_gc);
+    let mut switch_on = false;
 
-    let waiting = s.pending.max(s.salt_pending);
-    if waiting > 0 {
+    let waiting = if checks { s.pending.max(s.salt_pending) } else { s.pending };
+    if waiting > 0 && checks {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(format!("Looking up {waiting} card{} on Scryfall and EDHREC…", if waiting == 1 { "" } else { "s" }));
+            ui.label(format!(
+                "Salt & power loading in the background for {waiting} card{}: keep working, they fill in over time.",
+                if waiting == 1 { "" } else { "s" }
+            ));
+        });
+    } else if waiting > 0 {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(format!("Looking up {waiting} card{} on Scryfall…", if waiting == 1 { "" } else { "s" }));
         });
     }
     egui::ScrollArea::vertical().show(ui, |ui| {
         price_section(ui, p, note);
         ui.add_space(12.0);
-        sections(ui, &s, identity);
+        sections(ui, &s, identity, checks, &mut switch_on);
     });
+    switch_on
 }
 
 fn price_section(ui: &mut egui::Ui, p: &Price, note: &PriceNote) {
@@ -288,7 +308,7 @@ fn price_section(ui: &mut egui::Ui, p: &Price, note: &PriceNote) {
     );
 }
 
-fn sections(ui: &mut egui::Ui, s: &Stats, identity: &[String]) {
+fn sections(ui: &mut egui::Ui, s: &Stats, identity: &[String], checks: bool, switch_on: &mut bool) {
 
     ui.heading("Average mana value");
     match s.average {
@@ -323,6 +343,18 @@ fn sections(ui: &mut egui::Ui, s: &Stats, identity: &[String]) {
         colour_grid(ui, s, &shown);
     }
     ui.add_space(12.0);
+
+    if !checks {
+        ui.heading("Salt & power");
+        ui.label(
+            "Game Changers (the deck's Commander bracket) and EDHREC salt scores are off, so building stays fast. \
+             Switch them on and they load in the background while you keep working, filling in over time.",
+        );
+        if ui.button("⚖ Check salt & power").clicked() {
+            *switch_on = true;
+        }
+        return;
+    }
 
     ui.heading("Game Changers");
     ui.label(RichText::new(s.game_changers.len().to_string()).size(28.0).strong());

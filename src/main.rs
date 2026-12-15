@@ -101,7 +101,9 @@ enum Msg {
     AvatarPicked(Vec<u8>),
     /// A deck card's type line, looked up after it was added.
     /// Either half may be missing if its lookup failed.
-    CardDetails { commander_id: String, name: String, details: Option<deck::Details>, salt: Option<f32> },
+    CardDetails { commander_id: String, name: String, details: Option<deck::Details> },
+    /// One card's EDHREC salt score, from `load_salt`.
+    CardSalt { commander_id: String, name: String, salt: f32 },
     CommanderSalt { commander_id: String, salt: Option<f32> },
     /// Scryfall prices, by card (printing) id.
     Prices(Vec<(String, scryfall::Prices)>),
@@ -214,6 +216,9 @@ const ART_BIG_BY_DEFAULT: bool = cfg!(not(target_arch = "wasm32"));
 
 /// Narrower than this (in egui points) counts as a phone.
 const NARROW: f32 = 720.0;
+
+/// Where the salt & power checks switch is saved ("true" / "false").
+const CHECKS_KEY: &str = "salt-power-checks.txt";
 
 fn is_narrow(ctx: &egui::Context) -> bool {
     ctx.screen_rect().width() < NARROW
@@ -410,6 +415,15 @@ struct App {
     /// Which store the deck is priced at, and the store lists loaded so far.
     price_source: prices::Source,
     store_lists: std::collections::HashMap<prices::Source, StoreList>,
+    /// Salt & power checks (EDHREC salt, Game Changers and bracket): off
+    /// until switched on, because salt is one EDHREC page per card. Saved.
+    checks: bool,
+    /// Names already sent off for salt, with the commander id they're for,
+    /// so each is asked once.
+    salt_asked: (String, std::collections::HashSet<String>),
+    /// A "Check salt & power" button was clicked this frame. A `Cell`, so
+    /// buttons drawn while the deck is borrowed can set it; `update` acts on it.
+    checks_clicked: std::cell::Cell<bool>,
 
     /// Signing in, and decks kept in the account.
     account: account::State,
@@ -512,6 +526,9 @@ impl App {
             type_lines: std::collections::HashMap::new(),
             price_source: prices::Source::Tcgplayer,
             store_lists: std::collections::HashMap::new(),
+            checks: storage::read(CHECKS_KEY).is_some_and(|b| b == b"true"),
+            salt_asked: (String::new(), std::collections::HashSet::new()),
+            checks_clicked: std::cell::Cell::new(false),
             account: account::State::new(),
             account_inbox: Vec::new(),
             guide: guide::Guide::new(),
@@ -947,7 +964,6 @@ impl App {
         deck.rebalance_basics(&deck::basics_for(&deck.identity(&card.color_identity)));
         let untyped: Vec<(String, String)> =
             deck.cards.iter().filter(|c| c.needs_details()).map(|c| (c.id.clone(), c.name.clone())).collect();
-        let need_commander_salt = deck.commander_salt.is_none();
         // Prices change daily, so they're fetched fresh rather than saved: the
         // commander's came with the search, the rest in two requests at most.
         self.prices.insert(deck.commander_id.clone(), card.prices.clone());
@@ -985,14 +1001,6 @@ impl App {
         if self.commander.as_ref().map(|c| &c.id) != Some(&card.id) {
             let pairs = partner::pairing(&card).is_some() || self.deck.as_ref().is_some_and(|d| d.partner.is_some());
             self.guide_new_commander(pairs);
-        }
-        if need_commander_salt {
-            let (commander_id, n, tx, ctx) = (card.id.clone(), card.name.clone(), self.tx.clone(), ctx.clone());
-            net::spawn(async move {
-                let salt = edhrec::card_salt(&n).await.ok();
-                let _ = tx.send(Msg::CommanderSalt { commander_id, salt });
-                ctx.request_repaint();
-            });
         }
         self.commander = Some(card);
         self.commander_art_big = ART_BIG_BY_DEFAULT;
@@ -1183,8 +1191,7 @@ impl App {
                 collector_number: c.collector_number,
                 game_changer: c.game_changer,
             });
-            let salt = edhrec::card_salt(&name).await.ok();
-            let _ = tx.send(Msg::CardDetails { commander_id, name, details, salt });
+            let _ = tx.send(Msg::CardDetails { commander_id, name, details });
             ctx.request_repaint();
         });
     }
@@ -1567,6 +1574,79 @@ impl App {
         for c in cards {
             self.prices.entry(c.id.clone()).or_insert_with(|| c.prices.clone());
         }
+    }
+
+    /// Switches the salt & power checks on or off, and remembers it.
+    fn set_checks(&mut self, on: bool) {
+        self.checks = on;
+        let _ = storage::write(CHECKS_KEY, if on { b"true" } else { b"false" });
+    }
+
+    /// The Game Changers badge with the checks on; otherwise a button that
+    /// switches them on. Everywhere the badge used to be.
+    fn power_badge(&self, ui: &mut egui::Ui) {
+        if !self.checks {
+            if ui
+                .button("⚖ Check salt & power")
+                .on_hover_text(
+                    "Counts Game Changers (the Commander bracket) and looks up each card's EDHREC salt score. \
+                     It loads in the background while you keep working, filling in over time.",
+                )
+                .clicked()
+            {
+                self.checks_clicked.set(true);
+            }
+            return;
+        }
+        let (game_changers, pending) = self.game_changers();
+        stats::game_changer_badge(ui, game_changers, pending);
+        let salt_left = self.salt_pending();
+        if pending + salt_left > 0 {
+            ui.label(
+                RichText::new(format!("Salt & power loading in the background: {} card(s) to go", pending.max(salt_left)))
+                    .weak(),
+            );
+        }
+    }
+
+    /// Cards (commander included) whose salt isn't known yet.
+    fn salt_pending(&self) -> usize {
+        let Some(deck) = &self.deck else { return 0 };
+        usize::from(deck.commander_salt.is_none()) + deck.cards.iter().filter(|c| c.salt.is_none()).count()
+    }
+
+    /// With the checks on, sends off for the salt of every card that hasn't
+    /// got it and hasn't been asked for: one EDHREC page per card, one card
+    /// at a time in the background, so it never holds up the deck. Called
+    /// every frame; asks nothing when nothing's new.
+    fn load_salt(&mut self, ctx: &egui::Context) {
+        let Some(deck) = self.deck.as_ref().filter(|_| self.checks) else { return };
+        if self.salt_asked.0 != deck.commander_id {
+            self.salt_asked = (deck.commander_id.clone(), std::collections::HashSet::new());
+        }
+        let asked = &mut self.salt_asked.1;
+        let commander = deck.commander_salt.is_none() && asked.insert(deck.commander_name.clone());
+        let names: Vec<String> =
+            deck.cards.iter().filter(|c| c.salt.is_none() && asked.insert(c.name.clone())).map(|c| c.name.clone()).collect();
+        if !commander && names.is_empty() {
+            return;
+        }
+        let (commander_id, commander_name, tx, ctx) =
+            (deck.commander_id.clone(), deck.commander_name.clone(), self.tx.clone(), ctx.clone());
+        net::spawn(async move {
+            if commander {
+                // A failed lookup counts as 0 rather than asking forever.
+                let salt = Some(edhrec::card_salt(&commander_name).await.unwrap_or(0.0));
+                let _ = tx.send(Msg::CommanderSalt { commander_id: commander_id.clone(), salt });
+                ctx.request_repaint();
+            }
+            for name in names {
+                // A failed lookup counts as 0 rather than asking forever.
+                let salt = edhrec::card_salt(&name).await.unwrap_or(0.0);
+                let _ = tx.send(Msg::CardSalt { commander_id: commander_id.clone(), name, salt });
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Game Changers in the deck, the commander included, and how many cards
@@ -2101,8 +2181,7 @@ impl App {
                         .fill(theme::step(6))
                         .rounding(6.0);
                     save = ui.add(button).on_hover_text("Saves it, and gives a link that opens it anywhere").clicked();
-                    let (game_changers, pending) = self.game_changers();
-                    stats::game_changer_badge(ui, game_changers, pending);
+                    self.power_badge(ui);
                 });
                 ui.add_space(2.0);
                 let rule = self.budget_rule();
@@ -2446,14 +2525,17 @@ impl App {
                     };
                     self.store_lists.insert(source, state);
                 }
-                Msg::CardDetails { commander_id, name, details, salt } => {
+                Msg::CardSalt { commander_id, name, salt } => {
+                    if let Some(deck) = self.deck.as_mut().filter(|d| d.commander_id == commander_id) {
+                        deck.set_salt(&name, salt);
+                        // Kept in memory; saved with the deck's next change.
+                    }
+                }
+                Msg::CardDetails { commander_id, name, details } => {
                     match &mut self.deck {
                         Some(deck) if deck.commander_id == commander_id => {
                             if let Some(details) = details {
                                 deck.set_details(&name, &details);
-                            }
-                            if let Some(salt) = salt {
-                                deck.set_salt(&name, salt);
                             }
                             self.save_deck();
                         }
@@ -3072,8 +3154,7 @@ impl App {
         }
         ui.label(format!("Lands: {} / {}", deck.land_count(), deck.land_target()))
             .on_hover_text("Lands in the deck / the total set in Mana base");
-        let (game_changers, pending) = self.game_changers();
-        stats::game_changer_badge(ui, game_changers, pending);
+        self.power_badge(ui);
         let (price, waiting, _, error) = self.deck_price(deck);
         let mut new_source = None;
         ui.horizontal(|ui| {
@@ -3271,6 +3352,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         touch_keyboard::new_frame(ctx);
         self.drain_messages(ctx);
+        if self.checks_clicked.take() {
+            self.set_checks(true);
+            ctx.request_repaint();
+        }
+        self.load_salt(ctx);
         self.account_update(ctx);
         self.spin_wheel(ctx);
         self.apply_random_pick(ctx);
@@ -3564,7 +3650,9 @@ impl App {
             as_of: as_of.as_deref(),
             error: error.as_deref(),
         };
-        stats::show(ui, deck, &deck.identity(&cmd.color_identity), cmd.game_changer, &price, &note);
+        if stats::show(ui, deck, &deck.identity(&cmd.color_identity), cmd.game_changer, self.checks, &price, &note) {
+            self.checks_clicked.set(true);
+        }
     }
 
     /// Cards that work with it, or on step 5 the Finish page in its place.
