@@ -856,6 +856,46 @@ function bracket(): never
     reply($data);
 }
 
+/// A deck from Archidekt, Moxfield or EDHREC, for the Import window: those
+/// sites don't let a page on another site read them, so the app asks here.
+/// Only ever these three addresses, built from a checked id: not a general
+/// fetcher. Replies {body: the page's text}.
+function deck_page(): never
+{
+    $site = (string)($_GET['site'] ?? '');
+    $id = (string)($_GET['id'] ?? '');
+    $urls = [
+        'archidekt' => ['/^[0-9]{1,12}$/', 'https://archidekt.com/api/decks/%s/'],
+        'moxfield' => ['/^[A-Za-z0-9_-]{1,40}$/', 'https://api2.moxfield.com/v3/decks/all/%s'],
+        'edhrec' => ['/^[A-Za-z0-9_-]{1,40}$/', 'https://edhrec.com/deckpreview/%s'],
+    ];
+    if (!isset($urls[$site]) || !preg_match($urls[$site][0], $id)) {
+        fail('Bad deck address.');
+    }
+    $ch = curl_init(sprintf($urls[$site][1], $id));
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_TIMEOUT => 20,
+        CURLOPT_MAXFILESIZE => 5000000,
+        CURLOPT_ENCODING => '',
+        CURLOPT_HTTPHEADER => [
+            'Accept: application/json, text/html;q=0.9',
+            'User-Agent: Mozilla/5.0 (compatible; edh-builder; +https://mtgjim.com/edh/)',
+        ],
+    ]);
+    $body = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    if ($status === 404) {
+        fail("That deck wasn't found. Is it private?", 404);
+    }
+    if ($status !== 200 || !is_string($body) || strlen($body) > 5000000) {
+        fail("the site refused (HTTP $status)", 502);
+    }
+    reply(['body' => $body]);
+}
+
 function stats(): never
 {
     $users = (int)db()->query('SELECT COUNT(*) FROM users')->fetchColumn();
@@ -918,6 +958,8 @@ try {
             stats();
         case 'bracket':
             bracket();
+        case 'deck_page':
+            deck_page();
         case 'avatar_put':
             avatar_put();
         default:

@@ -583,7 +583,14 @@ bar's tools still work at any time.
    **📥 Import** (top right) opens a deck from a pasted list or share link:
    Moxfield text, Archidekt, MTGO/Arena (with Commander / Deck /
    Sideboard headings; sideboard and maybeboard are skipped) or plain
-   `1 Sol Ring` lines. **📂 Open a file…** (or dropping a file on the
+   `1 Sol Ring` lines. A deck's link works too (`src/deck_url.rs`): an
+   Archidekt or Moxfield deck (each card's own printing and foil; Moxfield
+   often refuses, and then it says to paste Moxfield's export instead), an
+   EDHREC deck (`edhrec.com/deckpreview/…`) or commander page (its average
+   deck), or an EDH Builder public link. Archidekt, Moxfield and EDHREC's
+   deck pages are fetched through the site's own server (`api/?a=deck_page`,
+   which only builds those three sites' deck addresses from a checked id).
+   **📂 Open a file…** (or dropping a file on the
    window) reads a .txt list or a spreadsheet (.csv, comma, semicolon or
    tab) exported from Moxfield, Archidekt, ManaBox, Deckbox, TCGplayer, Mana
    Pool, Card Kingdom and the like; a pasted CSV is read the same way. Its

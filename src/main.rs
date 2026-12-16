@@ -21,6 +21,7 @@ mod deckimage;
 #[cfg(not(target_arch = "wasm32"))]
 mod deck_link;
 mod deckview;
+mod deck_url;
 mod edhrec;
 mod guide;
 mod home;
@@ -100,6 +101,8 @@ enum Msg {
     Predictions { typed: String, result: Result<Vec<Card>, String> },
     /// A picture picked for the account's profile, as the file's bytes.
     AvatarPicked(Vec<u8>),
+    /// A deck read from its web address and looked up: its title and cards.
+    ImportedLink(Result<(String, importer::Resolved), String>),
     /// A deck list or spreadsheet opened in the Import window: its name and bytes.
     ImportFile { name: String, bytes: Vec<u8> },
     /// A deck card's type line, looked up after it was added.
@@ -613,8 +616,30 @@ impl App {
         app
     }
 
-    /// Import's "Read list": parses the text, then looks the cards up.
+    /// Import's "Read list": parses the text, then looks the cards up. A
+    /// deck's web address is fetched first (`deck_url`).
     fn read_import(&mut self, ctx: &egui::Context) {
+        match deck_url::read(&self.import_text) {
+            Some(Err(e)) => {
+                self.import = ImportState::Editing(Some(e));
+                return;
+            }
+            Some(Ok(link)) => {
+                self.import_from_link = false;
+                self.import = ImportState::Resolving(0);
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                net::spawn(async move {
+                    let result = match deck_url::fetch(link).await {
+                        Ok((title, wanted)) => importer::resolve(wanted).await.map(|r| (title, r)),
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.send(Msg::ImportedLink(result));
+                    ctx.request_repaint();
+                });
+                return;
+            }
+            None => {}
+        }
         self.import_from_link = self.import_text.contains("#deck=");
         match importer::parse(&self.import_text) {
             Err(e) => {
@@ -706,10 +731,10 @@ impl App {
                 }
                 ui.label(
                     RichText::new(
-                        "Paste a deck list or a share link, or open a file. Moxfield, Archidekt, MTGO/Arena \
-                         and plain \"1 Sol Ring\" lists all work. A CSV export from Moxfield, Archidekt, \
-                         ManaBox, Deckbox, TCGplayer, Mana Pool and the like brings in each card's exact \
-                         printing and foil.",
+                        "Paste a deck list, a deck's link (Archidekt, Moxfield, EDHREC, or an EDH Builder \
+                         link), or open a file. Moxfield, Archidekt, MTGO/Arena and plain \"1 Sol Ring\" \
+                         lists all work. A CSV export from Moxfield, Archidekt, ManaBox, Deckbox, TCGplayer, \
+                         Mana Pool and the like brings in each card's exact printing and foil.",
                     )
                     .weak(),
                 );
@@ -727,7 +752,7 @@ impl App {
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     touch_keyboard::note(ui.add(
                         egui::TextEdit::multiline(&mut self.import_text)
-                            .hint_text("1 Atraxa, Praetors' Voice\n1 Sol Ring\n…")
+                            .hint_text("https://archidekt.com/decks/…\nor\n1 Atraxa, Praetors' Voice\n1 Sol Ring\n…")
                             .desired_rows(12)
                             .desired_width(f32::INFINITY),
                     ));
@@ -740,7 +765,11 @@ impl App {
             ImportState::Resolving(n) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!("Looking up {n} cards on Scryfall…"));
+                    if *n == 0 {
+                        ui.label("Reading the deck and looking its cards up…");
+                    } else {
+                        ui.label(format!("Looking up {n} cards on Scryfall…"));
+                    }
                 });
             }
             ImportState::Ready { resolved, choices, pick } => {
@@ -2473,6 +2502,16 @@ impl App {
                 // the context to pick the commander).
                 Msg::Imported(Ok(resolved)) if self.import_from_link && resolved.commander.is_some() => {
                     self.pending_shared = Some(resolved);
+                }
+                Msg::ImportedLink(result) => {
+                    self.import = match result {
+                        Err(e) => ImportState::Editing(Some(e)),
+                        Ok((title, resolved)) => {
+                            self.import_title = Some(title);
+                            let choices = importer::commander_choices(&resolved);
+                            ImportState::Ready { resolved, choices, pick: 0 }
+                        }
+                    };
                 }
                 Msg::Imported(result) => {
                     if self.import_from_link {
