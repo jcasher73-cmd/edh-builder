@@ -1,11 +1,19 @@
-//! Import: a pasted deck list (Moxfield text or CSV, Archidekt, plain
-//! `1 Sol Ring`, MTGO/Arena with section headers) or a share link, turned
+//! Import: a pasted deck list (Moxfield text, Archidekt, plain `1 Sol Ring`,
+//! MTGO/Arena with section headers), a share link, or a spreadsheet (CSV,
+//! pasted or opened as a file) from a deck site or collection app, turned
 //! into a deck.
 //!
 //! Three steps: `parse` reads the text into a `Wanted` list (no network);
 //! `resolve` looks every card up on Scryfall (`/cards/collection`, 75 at a
-//! time: by id, else by set and number, else by name, falling back to the
-//! name if a printing isn't found); `build` makes the `Deck`.
+//! time: by id, else by set and number, else by name; a Scryfall ID it
+//! doesn't know falls back to the sheet's set and number, and a printing it
+//! doesn't know to the name); `build` makes the `Deck`.
+//!
+//! Spreadsheets (2026-12-16): columns are found by header under the names
+//! Moxfield, Archidekt, ManaBox, Deckbox, TCGplayer, Mana Pool, Card Kingdom
+//! and the like use, ported from Card Mastering (app/stock/formats.py and
+//! codes.py), so the exact printing comes in: Scryfall ID, set code and
+//! collector number, foil or etched.
 //!
 //! Share links carry the deck in the address after `#deck=`, packed as
 //! bytes and base64url-encoded, so nothing is stored on a server: about
@@ -79,6 +87,26 @@ pub struct Wanted {
     pub basics: BTreeMap<String, u32>,
     pub land_target: Option<u32>,
     pub auto_basics: Option<bool>,
+    /// For a card a sheet names by Scryfall ID: the same card by set and
+    /// number (or name), tried if Scryfall doesn't know the ID.
+    pub fallback: Vec<(Ident, Ident)>,
+}
+
+impl Wanted {
+    /// The other way the sheet named `ident`, if it gave one.
+    fn alternative(&self, ident: &Ident) -> Option<&Ident> {
+        self.fallback.iter().find(|(id, _)| id == ident).map(|(_, alt)| alt)
+    }
+
+    /// How the list wrote the card, for "not found".
+    fn label(&self, ident: &Ident) -> String {
+        self.alternative(ident).unwrap_or(ident).label()
+    }
+
+    /// The card's name as the list wrote it, if it did.
+    fn name_of<'a>(&'a self, ident: &'a Ident) -> Option<&'a str> {
+        ident.name().or_else(|| self.alternative(ident).and_then(Ident::name))
+    }
 }
 
 // ---------------------------------------------------------------- parsing
@@ -91,14 +119,13 @@ pub fn parse(text: &str) -> Result<Wanted, String> {
         let code: String = text[i + LINK_KEY.len()..].chars().take_while(|c| !c.is_whitespace()).collect();
         return decode_link(&code);
     }
-    let first = text.lines().next().unwrap_or("");
-    let w = if first.contains("Count") && first.contains("Name") && first.contains(',') {
-        parse_csv(text)?
-    } else {
-        parse_lines(text)
-    };
+    let w = if looks_like_sheet(text) { parse_sheet(text)? } else { parse_lines(text) };
     if w.commander.is_none() && w.cards.is_empty() && w.basics.is_empty() {
-        return Err("No cards found. Paste one card a line, like \"1 Sol Ring\", or a share link.".into());
+        return Err(
+            "No cards found. Paste one card a line, like \"1 Sol Ring\", a share link, or a deck \
+             site's CSV export."
+                .into(),
+        );
     }
     Ok(w)
 }
@@ -239,58 +266,263 @@ fn parse_line(line: &str) -> Option<(u32, WantedCard, bool)> {
     Some((count, WantedCard { ident, finish, copies: count }, commander))
 }
 
-/// Splits one CSV row, honouring quotes.
-fn csv_row(line: &str) -> Vec<String> {
-    let mut out = vec![String::new()];
+// ------------------------------------------------------------ spreadsheets
+
+/// Column headers as deck sites and collection apps write them, compared
+/// trimmed and lower-case, most specific first. From Card Mastering's
+/// app/stock/formats.py (ALIASES), which reads Moxfield, Archidekt, ManaBox,
+/// Deckbox, TCGplayer, Mana Pool and Card Kingdom exports.
+const QTY: &[&str] = &["quantity", "qty", "count", "total quantity", "have", "amount", "copies", "number of copies"];
+const NAME: &[&str] = &["name", "card name", "product name", "card", "description", "title", "card title"];
+/// TCGplayer's name without the printing's note ("Sol Ring" for "Sol Ring (Retro Frame)").
+const SIMPLE_NAME: &[&str] = &["simple name"];
+const SET_CODE: &[&str] = &["set code", "edition code", "set_code", "setcode", "set id", "code"];
+/// A set code (Moxfield's Edition), a set name (Deckbox's, Card Kingdom's)
+/// or "(CMR) Commander Legends" (Mana Pool's).
+const SET_ANY: &[&str] = &["edition", "set", "expansion"];
+const NUMBER: &[&str] =
+    &["collector number", "card number", "card #", "collector #", "collector_number", "number", "cn", "no.", "#"];
+const FINISH: &[&str] = &["finish", "foil", "printing", "foil/etched", "variant"];
+const CONDITION: &[&str] = &["condition", "cond", "grade"];
+const SCRYFALL: &[&str] = &["scryfall id", "scryfall_id", "scryfallid", "scryfall uuid", "scryfall"];
+/// Where in the deck a row goes: Archidekt's Category, a Board or Section
+/// column, Moxfield's Tags.
+const BOARD: &[&str] = &["board", "section", "category", "categories", "tags"];
+
+/// The separator a sheet uses: comma, semicolon (European Excel) or tab,
+/// whichever the header has most of; comma on a tie.
+fn delimiter(line: &str) -> char {
+    [';', '\t', ','].into_iter().max_by_key(|d| (line.matches(*d).count(), *d == ',')).unwrap_or(',')
+}
+
+/// RFC 4180 records: quoted fields may hold the separator, "" and line breaks.
+fn records(text: &str, sep: char) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
     let mut quoted = false;
-    let mut chars = line.chars().peekable();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                chars.next();
-                out.last_mut().unwrap().push('"');
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    field.push('"');
+                    chars.next();
+                }
+                '"' => quoted = false,
+                _ => field.push(c),
             }
-            '"' => quoted = !quoted,
-            ',' if !quoted => out.push(String::new()),
-            _ => out.last_mut().unwrap().push(c),
+            continue;
         }
+        match c {
+            '"' => quoted = true,
+            '\r' => {}
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                out.push(std::mem::take(&mut row));
+            }
+            c if c == sep => row.push(std::mem::take(&mut field)),
+            _ => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        out.push(row);
     }
     out
 }
 
-/// Moxfield's CSV (and anything with Count and Name columns).
-fn parse_csv(text: &str) -> Result<Wanted, String> {
-    let mut lines = text.lines();
-    let header = csv_row(lines.next().unwrap_or(""));
-    let col = |name: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
-    let (Some(c_count), Some(c_name)) = (col("Count"), col("Name")) else {
-        return Err("The CSV has no Count and Name columns.".into());
+fn lower_cells(row: &[String]) -> Vec<String> {
+    row.iter().map(|h| h.trim().trim_start_matches('\u{feff}').trim().to_lowercase()).collect()
+}
+
+/// A header row: two or more columns, one of them a card's name or Scryfall ID.
+fn is_header(cells: &[String]) -> bool {
+    cells.len() >= 2 && cells.iter().any(|c| NAME.contains(&c.as_str()) || SCRYFALL.contains(&c.as_str()))
+}
+
+fn line_is_header(line: &str) -> bool {
+    records(line, delimiter(line)).first().is_some_and(|r| is_header(&lower_cells(r)))
+}
+
+/// Whether the text is a spreadsheet: a header row in its first few lines
+/// (a title row or two above it is fine). A deck list's lines never are one:
+/// a header cell must be exactly "Name", "Quantity" and so on.
+pub fn looks_like_sheet(text: &str) -> bool {
+    text.lines().filter(|l| !l.trim().is_empty()).take(5).any(line_is_header)
+}
+
+/// "2", "2.0", "$1,000": a whole number, from Card Mastering's codes.qty.
+fn qty(s: &str) -> Option<i64> {
+    let n: f64 = s.trim().replace(['$', ','], "").parse().ok()?;
+    n.is_finite().then(|| n.round() as i64)
+}
+
+/// A finish column's value: Moxfield's "foil"/"etched", ManaBox's
+/// "normal", a Yes/No Foil column, TCGplayer's Printing, Mana Pool's NF/FO/EF.
+/// From Card Mastering's codes.finish.
+fn finish_value(s: &str) -> Option<&'static str> {
+    let s = s.trim().to_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("etch") || s == "ef" {
+        return Some("etched");
+    }
+    if ["nf", "normal", "non foil", "nonfoil", "non-foil", "no", "false", "0", "n", "regular"].contains(&s.as_str()) {
+        return Some("nonfoil");
+    }
+    if s.contains("foil") || ["fo", "f", "yes", "true", "1", "y", "holo", "holofoil"].contains(&s.as_str()) {
+        return Some("foil");
+    }
+    None
+}
+
+/// A finish written into other text: TCGplayer's "Near Mint Foil"
+/// condition, Mana Pool's "Kraum, Ludevic's Opus — ETCHED FOIL".
+fn finish_in_text(s: &str) -> Option<&'static str> {
+    let s = s.to_lowercase();
+    let words: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').collect();
+    if s.contains("etched") {
+        Some("etched")
+    } else if words.iter().any(|w| ["nonfoil", "non-foil"].contains(w)) || s.contains("non foil") {
+        Some("nonfoil")
+    } else if words.contains(&"foil") {
+        Some("foil")
+    } else {
+        None
+    }
+}
+
+/// A name as a sheet writes it, made plain: Mana Pool's " — ETCHED FOIL"
+/// (also as Excel's mojibake of the dash) and TCGplayer's " (Retro Frame)"
+/// come off. A name that is all brackets stays.
+fn plain_name(name: &str) -> String {
+    let mut n = name.trim();
+    for dash in [" — ", " – ", " â€” "] {
+        if let Some(i) = n.find(dash) {
+            n = n[..i].trim_end();
+        }
+    }
+    if n.ends_with(')') {
+        if let Some(i) = n.rfind(" (") {
+            if i > 0 {
+                n = n[..i].trim_end();
+            }
+        }
+    }
+    n.to_string()
+}
+
+/// A set cell as a code: Mana Pool's "(CMR) Commander Legends", or a cell
+/// that is a code already (Moxfield's "cmr"). A set name gives nothing; if a
+/// short name is taken for a code, the printing isn't found and the name is
+/// tried instead, so the guess costs nothing.
+fn set_code_in(cell: &str) -> Option<String> {
+    let cell = cell.trim();
+    let code = match cell.strip_prefix('(') {
+        Some(rest) => &rest[..rest.find(')')?],
+        None => cell,
     };
-    let c_set = col("Edition").or_else(|| col("Set Code")).or_else(|| col("Set"));
-    let c_num = col("Collector Number");
-    let c_foil = col("Foil");
-    let c_tags = col("Tags");
+    ((2..=6).contains(&code.len()) && code.chars().all(|c| c.is_ascii_alphanumeric())).then(|| code.to_lowercase())
+}
+
+/// Where a Board/Category/Tags cell puts the row: `None` to leave it out
+/// (maybeboard, sideboard, Archidekt's "{noDeck}" categories), else whether
+/// it's the commander.
+fn board(cell: &str) -> Option<bool> {
+    let cell = cell.to_lowercase();
+    if ["maybe", "sideboard", "considering", "nodeck", "tokens"].iter().any(|w| cell.contains(w)) {
+        return None;
+    }
+    Some(cell.split([',', ';', '|']).any(|part| {
+        let part = part.trim().trim_start_matches('#');
+        matches!(part.split('{').next().unwrap_or("").trim(), "commander" | "commanders")
+    }))
+}
+
+/// A deck or collection exported as a spreadsheet. Each row's card is its
+/// Scryfall ID if the sheet has one (its set and number, else name, kept to
+/// fall back on), else set code and collector number, else name.
+fn parse_sheet(text: &str) -> Result<Wanted, String> {
+    let text = text.trim_start_matches('\u{feff}');
+    let first = text.lines().find(|l| line_is_header(l)).unwrap_or("");
+    let rows = records(text, delimiter(first));
+    let head_at = rows
+        .iter()
+        .position(|r| is_header(&lower_cells(r)))
+        .ok_or("The spreadsheet has no Name column.")?;
+    let header = lower_cells(&rows[head_at]);
+    let col = |names: &[&str]| names.iter().find_map(|n| header.iter().position(|h| h == n));
+    let c_qty = col(QTY);
+    let c_name = col(SIMPLE_NAME).or_else(|| col(NAME));
+    let (c_code, c_set, c_num) = (col(SET_CODE), col(SET_ANY), col(NUMBER));
+    let (c_finish, c_cond, c_id) = (col(FINISH), col(CONDITION), col(SCRYFALL));
+    let c_board: Vec<usize> = (0..header.len()).filter(|i| BOARD.contains(&header[*i].as_str())).collect();
+
     let mut w = Wanted::default();
-    for line in lines.filter(|l| !l.trim().is_empty()) {
-        let row = csv_row(line);
-        let get = |c: Option<usize>| c.and_then(|i| row.get(i)).map(|s| s.trim()).unwrap_or("");
-        let name = get(Some(c_name)).to_string();
-        if name.is_empty() {
+    for r in &rows[head_at + 1..] {
+        let get = |c: Option<usize>| c.and_then(|i| r.get(i)).map(|s| s.trim()).unwrap_or("");
+        if r.iter().all(|f| f.trim().is_empty()) {
             continue;
         }
-        let count = get(Some(c_count)).parse().unwrap_or(1);
-        let (set, number) = (get(c_set).to_lowercase(), get(c_num).to_string());
-        let ident = if !set.is_empty() && !number.is_empty() {
-            Ident::Printing { name, set, number }
-        } else {
-            Ident::Name(name)
+        let count = if c_qty.is_some() { qty(get(c_qty)).unwrap_or(1) } else { 1 };
+        let Ok(count) = u32::try_from(count) else { continue };
+        if count == 0 {
+            continue;
+        }
+        let mut commander = false;
+        let mut left_out = false;
+        for c in &c_board {
+            match board(get(Some(*c))) {
+                None => left_out = true,
+                Some(m) => commander |= m,
+            }
+        }
+        if left_out {
+            continue;
+        }
+        let raw_name = get(c_name);
+        let name = plain_name(raw_name);
+        // The finish column; else a note cut off the name (never the name
+        // itself: there is a card called Foil); else the condition.
+        let finish = finish_value(get(c_finish))
+            .or_else(|| finish_in_text(raw_name.get(name.len()..).unwrap_or("")))
+            .or_else(|| finish_in_text(get(c_cond)))
+            .unwrap_or("nonfoil");
+        let id = get(c_id).to_lowercase();
+        let id = (id_bytes(&id).is_some()).then_some(id);
+        if name.is_empty() && id.is_none() {
+            continue;
+        }
+        if let Some(b) = basic_name(&name) {
+            *w.basics.entry(b.to_string()).or_default() += count;
+            continue;
+        }
+        let set = match c_code {
+            Some(_) => Some(get(c_code).to_lowercase()).filter(|s| !s.is_empty()),
+            None => set_code_in(get(c_set)),
         };
-        let finish = match get(c_foil).to_lowercase().as_str() {
-            "foil" | "true" | "yes" => "foil",
-            "etched" => "etched",
-            _ => "nonfoil",
+        // Mana Pool's star, as Excel's mojibake.
+        let number = get(c_num).replace("â˜…", "★");
+        let by_sheet = match set {
+            Some(set) if !number.is_empty() && !name.is_empty() => Some(Ident::Printing { name, set, number }),
+            _ if !name.is_empty() => Some(Ident::Name(name)),
+            _ => None,
         };
-        let commander = get(c_tags).to_lowercase().contains("commander");
+        let ident = match (id, by_sheet) {
+            (Some(id), alt) => {
+                let ident = Ident::Id(id);
+                if let Some(alt) = alt {
+                    if w.alternative(&ident).is_none() {
+                        w.fallback.push((ident.clone(), alt));
+                    }
+                }
+                ident
+            }
+            (None, Some(alt)) => alt,
+            (None, None) => continue,
+        };
         put(&mut w, count, WantedCard { ident, finish, copies: count }, commander);
     }
     Ok(w)
@@ -487,25 +719,47 @@ async fn look_up(idents: &[Ident]) -> Result<Vec<Option<Card>>, String> {
     Ok(out)
 }
 
+/// Looks every card up as the list names it; then, for a Scryfall ID
+/// Scryfall doesn't know, as the sheet's set and number (or name); then, for
+/// a printing it doesn't know (a typo'd number, a set code another site
+/// spells differently), by name alone.
+async fn find_all(w: &Wanted, idents: Vec<Ident>) -> Result<Vec<Option<Card>>, String> {
+    let mut found = look_up(&idents).await?;
+    let mut tried = idents;
+    for step in 0..2 {
+        let again: Vec<(usize, Ident)> = tried
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| found[*i].is_none())
+            .filter_map(|(i, t)| {
+                let next = match (step, t) {
+                    (0, Ident::Id(_)) => w.alternative(t).cloned(),
+                    (1, Ident::Printing { name, .. }) => Some(Ident::Name(name.clone())),
+                    _ => None,
+                };
+                next.map(|n| (i, n))
+            })
+            .collect();
+        if again.is_empty() {
+            continue;
+        }
+        let idents: Vec<Ident> = again.iter().map(|(_, n)| n.clone()).collect();
+        let cards = look_up(&idents).await?;
+        for ((i, n), card) in again.into_iter().zip(cards) {
+            found[i] = card;
+            tried[i] = n;
+        }
+    }
+    Ok(found)
+}
+
 pub async fn resolve(w: Wanted) -> Result<Resolved, String> {
     let wanted: Vec<WantedCard> =
         w.commander.iter().cloned().chain(w.partner.iter().cloned()).chain(w.cards.iter().cloned()).collect();
     // Where the marked partner sits in `wanted`: right after the commander.
     let partner_at = w.partner.is_some().then_some(usize::from(w.commander.is_some()));
     let idents: Vec<Ident> = wanted.iter().map(|c| c.ident.clone()).collect();
-    let mut found = look_up(&idents).await?;
-    // A printing Scryfall doesn't know (a typo'd number, a set code another
-    // site spells differently): try the name alone.
-    let retry: Vec<usize> = (0..wanted.len())
-        .filter(|i| found[*i].is_none() && matches!(wanted[*i].ident, Ident::Printing { .. }))
-        .collect();
-    if !retry.is_empty() {
-        let by_name: Vec<Ident> =
-            retry.iter().map(|i| Ident::Name(wanted[*i].ident.name().unwrap_or("").to_string())).collect();
-        for (i, card) in retry.iter().zip(look_up(&by_name).await?) {
-            found[*i] = card;
-        }
-    }
+    let found = find_all(&w, idents).await?;
     let mut not_found = Vec::new();
     let mut commander = None;
     let mut partner = None;
@@ -520,7 +774,7 @@ pub async fn resolve(w: Wanted) -> Result<Resolved, String> {
                 }
                 cards.push((c, want.finish, want.copies));
             }
-            None => not_found.push(want.ident.label()),
+            None => not_found.push(w.label(&want.ident)),
         }
     }
     Ok(Resolved {
@@ -558,17 +812,7 @@ pub async fn resolve_list(text: &str) -> Result<ListImport, String> {
         wanted.push(WantedCard { ident: Ident::Name(name), finish: "nonfoil", copies });
     }
     let idents: Vec<Ident> = wanted.iter().map(|c| c.ident.clone()).collect();
-    let mut found = look_up(&idents).await?;
-    // A printing Scryfall doesn't know: the name alone.
-    let retry: Vec<usize> =
-        (0..wanted.len()).filter(|i| found[*i].is_none() && matches!(wanted[*i].ident, Ident::Printing { .. })).collect();
-    if !retry.is_empty() {
-        let by_name: Vec<Ident> =
-            retry.iter().map(|i| Ident::Name(wanted[*i].ident.name().unwrap_or("").to_string())).collect();
-        for (i, card) in retry.iter().zip(look_up(&by_name).await?) {
-            found[*i] = card;
-        }
-    }
+    let found = find_all(&w, idents).await?;
 
     let mut out = ListImport { cards: Vec::new(), corrected: Vec::new(), not_found: Vec::new() };
     let mut catalogue: Option<Vec<String>> = None;
@@ -577,16 +821,16 @@ pub async fn resolve_list(text: &str) -> Result<ListImport, String> {
             out.cards.push((c, want.copies));
             continue;
         }
-        let fixed = match want.ident.name() {
+        let fixed = match w.name_of(&want.ident) {
             Some(name) => correct(name, &mut catalogue).await?,
             None => None,
         };
         match fixed {
             Some(c) => {
-                out.corrected.push((want.ident.name().unwrap_or("").to_string(), c.name.clone()));
+                out.corrected.push((w.name_of(&want.ident).unwrap_or("").to_string(), c.name.clone()));
                 out.cards.push((c, want.copies));
             }
-            None => out.not_found.push(format!("{} {}", want.copies, want.ident.label())),
+            None => out.not_found.push(format!("{} {}", want.copies, w.label(&want.ident))),
         }
     }
     Ok(out)
@@ -928,6 +1172,119 @@ mod tests {
         assert!(matches!(&w.cards[0].ident, Ident::Printing { name, .. } if name == "Atraxa, Praetors' Voice"));
         assert_eq!(w.cards[1].finish, "foil");
         assert_eq!(w.basics["Forest"], 12);
+    }
+
+    fn printing(w: &WantedCard) -> (String, String, String, &'static str) {
+        match &w.ident {
+            Ident::Printing { name, set, number } => (name.clone(), set.clone(), number.clone(), w.finish),
+            other => panic!("not a printing: {other:?}"),
+        }
+    }
+
+    const ATRAXA_ID: &str = "d0d33d52-3d28-4635-b985-51e126289259";
+    const SOL_RING_ID: &str = "8e5c0b38-4b3d-4f0c-a2f5-0f4a1a2b3c4d";
+
+    #[test]
+    fn archidekt_csv_with_scryfall_ids_and_categories() {
+        let w = parse(&format!(
+            "Quantity,Name,Finish,Condition,Date Added,Language,Purchase Price,Tags,Edition Name,Edition Code,\
+             Multiverse Id,Scryfall ID,MTGO ID,Collector Number,Category\n\
+             1,\"Atraxa, Praetors' Voice\",Foil,NM,2024-01-01,EN,,,Commander 2016,c16,,{ATRAXA_ID},,28,Commander\n\
+             1,Sol Ring,Etched,NM,2024-01-01,EN,,Ramp,Commander Masters,cmm,,{SOL_RING_ID},,410,Ramp\n\
+             1,Lightning Greaves,Normal,NM,2024-01-01,EN,,,Commander Masters,cmm,,,,404,Maybeboard\n\
+             10,Forest,Normal,NM,2024-01-01,EN,,,Unfinished,unf,,,,239,Land\n"
+        ))
+        .unwrap();
+        let cmd = w.commander.as_ref().unwrap();
+        assert_eq!(cmd.ident, Ident::Id(ATRAXA_ID.into()));
+        assert_eq!(cmd.finish, "foil");
+        assert_eq!(w.cards.len(), 1, "the maybeboard is left out");
+        assert_eq!(w.cards[0].ident, Ident::Id(SOL_RING_ID.into()));
+        assert_eq!(w.cards[0].finish, "etched");
+        assert_eq!(w.basics["Forest"], 10);
+        // If Scryfall doesn't know an ID: the sheet's set and number.
+        assert_eq!(
+            w.alternative(&w.cards[0].ident),
+            Some(&Ident::Printing { name: "Sol Ring".into(), set: "cmm".into(), number: "410".into() })
+        );
+        assert_eq!(w.label(&w.cards[0].ident), "Sol Ring (CMM 410)");
+        assert_eq!(w.name_of(&w.cards[0].ident), Some("Sol Ring"));
+    }
+
+    #[test]
+    fn manabox_csv() {
+        let w = parse(
+            "Name,Set code,Set name,Collector number,Foil,Rarity,Quantity,ManaBox ID,Scryfall ID,Purchase price,\
+             Misprint,Altered,Condition,Language,Purchase price currency\n\
+             Arcane Signet,M3C,Modern Horizons 3 Commander,283,foil,common,1,12345,not-an-id,0.5,false,false,near_mint,en,USD\n\
+             Command Tower,CMM,Commander Masters,1030,etched,common,2,12346,,0.25,false,false,near_mint,en,USD\n",
+        )
+        .unwrap();
+        assert_eq!(printing(&w.cards[0]), ("Arcane Signet".into(), "m3c".into(), "283".into(), "foil"));
+        assert_eq!(printing(&w.cards[1]), ("Command Tower".into(), "cmm".into(), "1030".into(), "etched"));
+        assert_eq!(w.cards[1].copies, 2);
+    }
+
+    #[test]
+    fn deckbox_csv_uses_the_edition_code() {
+        let w = parse(
+            "Count,Tradelist Count,Name,Edition,Edition Code,Card Number,Condition,Language,Foil,Signed,\
+             Artist Proof,Altered Art,Misprint,Promo,Textless,Printing Id,Printing Note,Tags,My Price\n\
+             1,0,Cultivate,Commander Legends,CMR,218,Near Mint,English,,,,,,,,,,,\n\
+             1,0,Smothering Tithe,Ravnica Allegiance,RNA,22,Near Mint,English,foil,,,,,,,,,,\n",
+        )
+        .unwrap();
+        assert_eq!(printing(&w.cards[0]), ("Cultivate".into(), "cmr".into(), "218".into(), "nonfoil"));
+        assert_eq!(printing(&w.cards[1]).3, "foil");
+    }
+
+    #[test]
+    fn tcgplayer_csv_uses_simple_name_and_set_code() {
+        let w = parse(
+            "Quantity,Name,Simple Name,Set,Card Number,Set Code,Printing,Condition,Language,Rarity,Product ID,SKU\n\
+             1,Sol Ring (Retro Frame),Sol Ring,Commander Masters,410,CMM,Foil,Near Mint,English,Uncommon,1,2\n\
+             1,Cultivate,Cultivate,Commander Legends,218,CMR,Normal,Near Mint Foil,English,Common,3,4\n",
+        )
+        .unwrap();
+        assert_eq!(printing(&w.cards[0]), ("Sol Ring".into(), "cmm".into(), "410".into(), "foil"));
+        // The Printing column wins over a foil in the condition.
+        assert_eq!(printing(&w.cards[1]).3, "nonfoil");
+    }
+
+    #[test]
+    fn mana_pool_csv() {
+        let w = parse(
+            "Qty,Description,Set,Number,Finish,Condition,Lang\n\
+             1,\"Kraum, Ludevic's Opus — ETCHED FOIL\",(CMR) Commander Legends,520,EF,NM,EN\n\
+             1,Arcane Signet,(M3C) Modern Horizons 3 Commander,283,FO,NM,EN\n",
+        )
+        .unwrap();
+        assert_eq!(printing(&w.cards[0]), ("Kraum, Ludevic's Opus".into(), "cmr".into(), "520".into(), "etched"));
+        assert_eq!(printing(&w.cards[1]).3, "foil");
+    }
+
+    #[test]
+    fn semicolons_tabs_title_rows_and_a_name_only_sheet() {
+        let w = parse("\u{feff}Name;Quantity\r\n\"Swords to Plowshares\";1\r\nKenrith, the Returned King;1\r\n").unwrap();
+        assert_eq!(w.cards.len(), 2);
+        assert_eq!(w.cards[1].ident, Ident::Name("Kenrith, the Returned King".into()));
+        let w = parse("My deck\nCount\tName\tEdition\tCollector Number\n1\tSol Ring\tcmm\t410\n").unwrap();
+        assert_eq!(printing(&w.cards[0]), ("Sol Ring".into(), "cmm".into(), "410".into(), "nonfoil"));
+        // A set name where a code would be: just the name.
+        let w = parse("Card Name,Edition,Foil,Quantity\nCounterspell,Fourth Edition,No,1\n").unwrap();
+        assert_eq!(w.cards[0].ident, Ident::Name("Counterspell".into()));
+    }
+
+    #[test]
+    fn a_deck_list_with_commas_is_not_a_sheet() {
+        assert!(!looks_like_sheet("1 Kenrith, the Returned King\n1 Sol Ring"));
+        assert!(!looks_like_sheet("Commander\n1 Atraxa, Praetors' Voice\nDeck\n1 Sol Ring"));
+        let w = parse("1 Kenrith, the Returned King\n1 Sol Ring").unwrap();
+        assert_eq!(w.cards[0].ident, Ident::Name("Kenrith, the Returned King".into()));
+        // A card called Foil is a card, not a finish.
+        let w = parse("Name,Quantity\nFoil,1\n").unwrap();
+        assert_eq!(w.cards[0].ident, Ident::Name("Foil".into()));
+        assert_eq!(w.cards[0].finish, "nonfoil");
     }
 
     #[test]

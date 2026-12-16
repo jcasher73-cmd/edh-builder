@@ -100,6 +100,8 @@ enum Msg {
     Predictions { typed: String, result: Result<Vec<Card>, String> },
     /// A picture picked for the account's profile, as the file's bytes.
     AvatarPicked(Vec<u8>),
+    /// A deck list or spreadsheet opened in the Import window: its name and bytes.
+    ImportFile { name: String, bytes: Vec<u8> },
     /// A deck card's type line, looked up after it was added.
     /// Either half may be missing if its lookup failed.
     CardDetails { commander_id: String, name: String, details: Option<deck::Details> },
@@ -635,13 +637,47 @@ impl App {
         }
     }
 
-    /// The Import window: paste, look up, check, open.
+    /// A file opened or dropped in the Import window: its text goes in the
+    /// box (to see and fix) and is read at once, titled with the file's name.
+    fn open_import_file(&mut self, name: String, bytes: Vec<u8>, ctx: &egui::Context) {
+        if !self.import_open || !matches!(self.import, ImportState::Editing(_)) {
+            return;
+        }
+        self.import_precons = false;
+        self.import_text = pick::file_text(&bytes);
+        self.import_title = Some(name);
+        self.read_import(ctx);
+    }
+
+    /// The Import window: paste or open a file, look up, check, open.
     fn import_window(&mut self, ctx: &egui::Context) {
         if !self.import_open {
             return;
         }
+        // A file dropped on the window while it's waiting for a list.
+        if matches!(self.import, ImportState::Editing(_)) && !self.import_precons {
+            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+            if let Some(f) = dropped.first() {
+                let bytes = match (&f.bytes, &f.path) {
+                    (Some(b), _) => Some(b.to_vec()),
+                    (None, Some(p)) => std::fs::read(p).ok(),
+                    _ => None,
+                };
+                let name = match &f.path {
+                    _ if !f.name.is_empty() => f.name.clone(),
+                    Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    None => String::new(),
+                };
+                match bytes {
+                    Some(b) => self.open_import_file(name, b, ctx),
+                    None => self.import = ImportState::Editing(Some("Couldn't read the dropped file.".into())),
+                }
+            }
+        }
+        let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let mut open = true;
         let mut read = false;
+        let mut open_file = false;
         let mut back = false;
         let mut chosen: Option<(Card, deck::Deck)> = None;
         let mut precon: Option<precons::Precon> = None;
@@ -657,7 +693,7 @@ impl App {
             ImportState::Editing(error) => {
                 ui.horizontal(|ui| {
                     let size = 16.0;
-                    ui.selectable_value(&mut self.import_precons, false, RichText::new("📋 Paste a list").size(size));
+                    ui.selectable_value(&mut self.import_precons, false, RichText::new("📋 Paste or open a list").size(size));
                     ui.selectable_value(&mut self.import_precons, true, RichText::new("📦 Commander precons").size(size));
                 });
                 ui.separator();
@@ -670,11 +706,24 @@ impl App {
                 }
                 ui.label(
                     RichText::new(
-                        "Paste a deck list or a share link. Moxfield, Archidekt, MTGO/Arena and plain \
-                         \"1 Sol Ring\" lists all work, as does Moxfield's CSV.",
+                        "Paste a deck list or a share link, or open a file. Moxfield, Archidekt, MTGO/Arena \
+                         and plain \"1 Sol Ring\" lists all work. A CSV export from Moxfield, Archidekt, \
+                         ManaBox, Deckbox, TCGplayer, Mana Pool and the like brings in each card's exact \
+                         printing and foil.",
                     )
                     .weak(),
                 );
+                ui.horizontal(|ui| {
+                    open_file = ui
+                        .button("📂 Open a file…")
+                        .on_hover_text("A deck list (.txt) or spreadsheet (.csv) exported from a deck site or collection app")
+                        .clicked();
+                    if dragging {
+                        ui.label(RichText::new("Drop the file to open it").strong());
+                    } else {
+                        ui.label(RichText::new(".csv or .txt, or drop one on this window").weak());
+                    }
+                });
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     touch_keyboard::note(ui.add(
                         egui::TextEdit::multiline(&mut self.import_text)
@@ -769,6 +818,13 @@ impl App {
         if read {
             self.import_title = None;
             self.read_import(ctx);
+        }
+        if open_file {
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            pick::deck_file(move |name, bytes| {
+                let _ = tx.send(Msg::ImportFile { name, bytes });
+                ctx.request_repaint();
+            });
         }
         if let Some(p) = precon {
             self.import_title = Some(format!("{} ({} {})", p.name, p.set, p.date.get(..4).unwrap_or("")));
@@ -2388,6 +2444,7 @@ impl App {
                 Msg::AvatarPicked(bytes) => {
                     self.avatar_picked(bytes, ctx);
                 }
+                Msg::ImportFile { name, bytes } => self.open_import_file(name, bytes, ctx),
                 Msg::Account(m) => self.account_inbox.push(m),
                 Msg::PlanRoles { commander_id, result } if commander_id == self.plan_roles.0 => {
                     self.plan_roles.2 = Some(result);

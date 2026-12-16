@@ -581,11 +581,20 @@ bar's tools still work at any time.
    (which have no printing here) by name only.
 
    **📥 Import** (top right) opens a deck from a pasted list or share link:
-   Moxfield text or CSV, Archidekt, MTGO/Arena (with Commander / Deck /
+   Moxfield text, Archidekt, MTGO/Arena (with Commander / Deck /
    Sideboard headings; sideboard and maybeboard are skipped) or plain
-   `1 Sol Ring` lines. Every card is looked up on Scryfall by set and number
-   where given (the name must agree, else it's looked up by name), else by
-   name. The commander is the one the list marks, or else the first card
+   `1 Sol Ring` lines. **📂 Open a file…** (or dropping a file on the
+   window) reads a .txt list or a spreadsheet (.csv, comma, semicolon or
+   tab) exported from Moxfield, Archidekt, ManaBox, Deckbox, TCGplayer, Mana
+   Pool, Card Kingdom and the like; a pasted CSV is read the same way. Its
+   columns are found by header under each site's names (ported from Card
+   Mastering's `app/stock/formats.py`), so each card comes in as its exact
+   printing: Scryfall ID, else set code and collector number, with foil or
+   etched; a Category/Board/Tags column of Commander marks the commander,
+   and Maybeboard/Sideboard rows are skipped. Every card is looked up on
+   Scryfall by ID or set and number where given (a Scryfall ID it doesn't
+   know falls back to the sheet's set and number; a printing's name must
+   agree, else it's looked up by name), else by name. The commander is the one the list marks, or else the first card
    that can be one, changeable in a drop-down. It shows what wasn't found,
    any cards outside the commander's colours, and warns before replacing a
    saved deck for that commander. A list with basics keeps them as given
@@ -687,8 +696,10 @@ bar's tools still work at any time.
    in Mana Pool under Seller -> Integrations -> Mana Pool API.
 
 Hover any card name to see the card: a large picture (340 px wide, smaller
-on a small screen) appears beside the pointer straight away, on whichever
-side has room, and stays on screen.
+on a small screen) appears straight away, always at the same spot: against
+the right edge of the screen for a name on the left half, against the left
+edge for one on the right half, centred top to bottom, so it never covers
+the name and stays on screen.
 
 ## Data sources
 
