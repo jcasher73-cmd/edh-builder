@@ -179,9 +179,12 @@ fn ident(id: Option<&str>, name: Option<&str>, set: Option<&str>, number: Option
 }
 
 fn finish_of(s: &str) -> &'static str {
-    let s = s.to_lowercase();
+    // Moxfield writes "nonFoil": not a foil.
+    let s = s.to_lowercase().replace(['-', '_', ' '], "");
     if s.contains("etch") {
         "etched"
+    } else if s.contains("nonfoil") {
+        "nonfoil"
     } else if s.contains("foil") {
         "foil"
     } else {
