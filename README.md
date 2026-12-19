@@ -164,9 +164,9 @@ isn't needed, it's in the home folder).
 ## What it does so far
 
 **The landing page** (`home.rs`, 2026-12-03) is what the site opens on
-(unless a share or public-deck link opens a deck): three big buttons,
+(unless a share or public-deck link opens a deck): four big buttons,
 *Build an EDH deck* (the Deck builder), *Create a card list* (the Card list
-page) and *Import a deck* (the Import window). *🏠* at the left of the menu
+page), *Import a deck* (the Import window) and *What's my precon missing?*. *🏠* at the left of the menu
 bar goes back to it.
 
 **The Card list page** (`cardlist.rs`, 2026-12-03): collect cards with no
@@ -197,8 +197,28 @@ commander, for a wishlist, trade binder or shopping list.
   "Lightning Blot" came back as Lightning Blow, not Lightning Bolt — which
   is why every correction is shown.
 
+**What's My Precon Missing?** (`missing.rs`, 2026-12-19; the name is
+for now): pick a Commander precon, add the cards you have, and see the
+difference.
+- The precons (left; a tab on a phone) are listed *By deck* or *By
+  commander* (one row per commander, partners each get one, A–Z), searched
+  ignoring case and accents ("vox" finds Võx).
+- Your cards: paste, *📂 Open a file…* or drop one on the page; anything the
+  Import window reads (plain or Moxfield/Arena text, CSV from ManaBox,
+  Moxfield, Archidekt, Deckbox, TCGplayer, Mana Pool). No look-ups:
+  both lists go through `importer::parse` and cards match by name (front
+  face, ignoring case and accents), or with *Match exact printing* by set
+  code and collector number (basics, which Import counts by name, still
+  match by name). *Ignore basic lands* is on by default.
+- The answer: how many are missing and a have/missing bar, then *Missing*
+  (*Copy*, *Copy with printings*, *🛒 Mana Pool*, *🛒 TCGplayer*), *You
+  have* and *Not in this precon*. Names link to Scryfall.
+- The deck, the list and the options are kept on this device
+  (`precon-missing.json`). `missing::tests::every_precon_is_complete_against_itself`
+  checks every precon against its own list in both modes.
+
 The **menu bar** across the top holds the major options: *🏠* (home),
-*Deck builder*, *Card list*;
+*Deck builder*, *Card list*, *Precon missing?*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
 Deck view in that layout; not on the home page, which has no deck to view,
 2026-12-04); the deck's tools

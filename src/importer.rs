@@ -94,7 +94,7 @@ pub struct Wanted {
 
 impl Wanted {
     /// The other way the sheet named `ident`, if it gave one.
-    fn alternative(&self, ident: &Ident) -> Option<&Ident> {
+    pub(crate) fn alternative(&self, ident: &Ident) -> Option<&Ident> {
         self.fallback.iter().find(|(id, _)| id == ident).map(|(_, alt)| alt)
     }
 

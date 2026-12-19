@@ -339,8 +339,10 @@ mod tests {
         assert_eq!(gap_for("https://cards.scryfall.io/normal/front/a/b/x.jpg"), None, "images aren't limited");
     }
 
-    /// Three searches in a row are spaced at least 550 ms apart, while an
-    /// EDHREC request in the same moment doesn't wait behind them.
+    /// Three searches in a row are spaced at least 550 ms apart, while a
+    /// request in another queue in the same moment doesn't wait behind them.
+    /// (A card lookup, not EDHREC: every `App::new` in the page-layout tests
+    /// asks EDHREC for its themes, and those can queue up at the same time.)
     #[test]
     fn throttle_spaces_each_queue() {
         let search = "https://api.scryfall.com/cards/search?q=t";
@@ -351,7 +353,7 @@ mod tests {
         let searches = start.elapsed();
         assert!(searches >= Duration::from_millis(1100), "{searches:?}");
         let before = web_time::Instant::now();
-        pollster::block_on(super::throttle("https://json.edhrec.com/pages/x.json"));
-        assert!(before.elapsed() < Duration::from_millis(50), "EDHREC waited {:?}", before.elapsed());
+        pollster::block_on(super::throttle("https://api.scryfall.com/cards/abc-123"));
+        assert!(before.elapsed() < Duration::from_millis(50), "a card lookup waited {:?}", before.elapsed());
     }
 }
