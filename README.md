@@ -164,9 +164,10 @@ isn't needed, it's in the home folder).
 ## What it does so far
 
 **The landing page** (`home.rs`, 2026-12-03) is what the site opens on
-(unless a share or public-deck link opens a deck): four big buttons,
+(unless a share or public-deck link opens a deck): five big buttons,
 *Build an EDH deck* (the Deck builder), *Create a card list* (the Card list
-page), *Import a deck* (the Import window) and *What's my precon missing?*. *🏠* at the left of the menu
+page), *Import a deck* (the Import window), *What's my precon missing?* and
+*What's my set missing?*. *🏠* at the left of the menu
 bar goes back to it.
 
 **The Card list page** (`cardlist.rs`, 2026-12-03): collect cards with no
@@ -217,8 +218,32 @@ difference.
   (`precon-missing.json`). `missing::tests::every_precon_is_complete_against_itself`
   checks every precon against its own list in both modes.
 
+**What's My Set Missing?** (`setmissing.rs`, 2026-12-19): pick a Magic
+set, add the cards you have, and see which of its printings you still need,
+one of each collector number.
+- The sets are Scryfall's `/sets`, paper only, without tokens, art cards,
+  minigames and Alchemy; search by name, code or year. A set's printings
+  come from one search (`e:<code> unique:prints include:extras`, every
+  page, with progress), kept for the visit.
+- Your cards: the same box as the precon tool (paste, open or drop, any
+  format Import reads). A line with this set's code and number counts for
+  that printing; a name-only line (and basics, which Import keeps by name)
+  fills the first printing of that name still missing, marked *by name*.
+  Lines from other sets are counted, not listed; lines with this set's code
+  and a number it doesn't have are listed to check. Extra copies count once.
+- *Main set only* keeps numbers 1 to the set's size ("123/281"), leaving
+  out showcase, borderless and other variants. Scryfall has that size for
+  older sets only (not MKM, BLB, Foundations...), so the rest come from
+  MTGJSON's baseSetSize in `assets/set_sizes.json` (compiled in, 7 KB);
+  `python tools/make_set_sizes.py` refreshes it when new sets come out.
+- The answer: missing and have counts with a bar, a rarity filter, *Missing*
+  (*Copy* as `1 Name (SET) 123`, *Copy names*) and *You have*; names link to
+  the printing on Scryfall. The set, the list and *Main set only* are kept
+  on this device (`set-missing.json`). The ignored
+  `setmissing::tests::live_a_real_set` checks MKM against Scryfall.
+
 The **menu bar** across the top holds the major options: *🏠* (home),
-*Deck builder*, *Card list*, *Precon missing?*;
+*Deck builder*, *Card list*, *Precon missing?*, *Set missing?*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
 Deck view in that layout; not on the home page, which has no deck to view,
 2026-12-04); the deck's tools
