@@ -579,7 +579,7 @@ impl App {
                 self.list.copied = true;
             }
             for (format, store) in [(share::Format::ManaPool, "Mana Pool"), (share::Format::TcgPlayer, "TCGplayer")] {
-                let button = ui.add_enabled(has, egui::Button::new(format!("🛒 {store}")));
+                let button = ui.add_enabled(has, egui::Button::new(format!("💳 {store}")));
                 if button.on_hover_text(format!("Open a {store} cart with this list")).clicked() {
                     if let Some(url) = share::cart_url(format, &self.list.list.text()) {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));

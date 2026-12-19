@@ -180,8 +180,8 @@ commander, for a wishlist, trade binder or shopping list.
   and a tick per land. (`manabase::land_types()` lists them from the same
   constants the Mana base window uses.)
 - The list (right; a second tab on a phone): name it, − / + / × per card,
-  card count and price, *Copy as text* (`1 Sol Ring` lines), and *🛒 Mana
-  Pool* / *🛒 TCGplayer* carts (the same links as the Buy window).
+  card count and price, *Copy as text* (`1 Sol Ring` lines), and *💳 Mana
+  Pool* / *💳 TCGplayer* carts (the same links as the Buy window).
   Several lists can be kept (*Open…*, *New list*, *Delete*); they live in
   this browser's storage (`lists/<time>.json`), not in the account.
 - *📥 Paste a list* (2026-12-10) adds a pasted list to the open one, any
@@ -211,7 +211,7 @@ difference.
   code and collector number (basics, which Import counts by name, still
   match by name). *Ignore basic lands* is on by default.
 - The answer: how many are missing and a have/missing bar, then *Missing*
-  (*Copy*, *Copy with printings*, *🛒 Mana Pool*, *🛒 TCGplayer*), *You
+  (*Copy*, *Copy with printings*, *💳 Mana Pool*, *💳 TCGplayer*), *You
   have* and *Not in this precon*. Names link to Scryfall.
 - The deck, the list and the options are kept on this device
   (`precon-missing.json`). `missing::tests::every_precon_is_complete_against_itself`
@@ -593,7 +593,7 @@ bar's tools still work at any time.
      first, one of each basic type (about 1.5 MB, 10-15 s to make).
    - *TCGplayer*, *Card Kingdom* (Deck Builder), *Mana Pool* (mass entry):
      `1 Sol Ring` lists to buy the deck, basics left out. Mana Pool and
-     TCGplayer also get **🛒 Open a cart on …**, which opens the store in a
+     TCGplayer also get **💳 Open a cart on …**, which opens the store in a
      new tab with the list filled in: Mana Pool's `add-deck?deck=<base64>`
      link (the one its API hands out) and TCGplayer's Mass Entry with the
      list in `c=`, lines joined by `||`. Card Kingdom has no such link.

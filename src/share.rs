@@ -413,7 +413,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, deck: &Deck, commander: &Card)
     if let Some(url) = cart_url(state.format, &text) {
         let store = state.format.label();
         let button = egui::Button::new(
-            RichText::new(format!("🛒 Open a cart on {store}")).size(16.0).strong().color(egui::Color32::WHITE),
+            RichText::new(format!("💳 Open a cart on {store}")).size(16.0).strong().color(egui::Color32::WHITE),
         )
         .fill(crate::theme::step(6))
         .rounding(6.0);
