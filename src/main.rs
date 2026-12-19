@@ -30,6 +30,7 @@ mod importer;
 mod inventory_ui;
 mod manabase;
 mod missing;
+mod setmissing;
 #[cfg(not(target_arch = "wasm32"))]
 mod manapool;
 mod net;
@@ -108,6 +109,12 @@ enum Msg {
     ImportFile { name: String, bytes: Vec<u8> },
     /// A card list opened on the What's My Precon Missing? page.
     MissingFile { name: String, bytes: Vec<u8> },
+    /// Scryfall's sets, for What's My Set Missing?
+    Sets(Result<Vec<scryfall::Set>, String>),
+    /// A set's printings, or how far they've come.
+    SetCards { code: String, cards: setmissing::Cards },
+    /// A card list opened on the What's My Set Missing? page.
+    SetFile { name: String, bytes: Vec<u8> },
     /// A deck card's type line, looked up after it was added.
     /// Either half may be missing if its lookup failed.
     CardDetails { commander_id: String, name: String, details: Option<deck::Details> },
@@ -211,6 +218,8 @@ enum Tab {
     List,
     /// What's My Precon Missing? (`missing.rs`).
     Missing,
+    /// What's My Set Missing? (`setmissing.rs`).
+    SetMissing,
 }
 
 /// On a narrow screen (a phone) the Deck builder shows one of its three
@@ -468,6 +477,8 @@ struct App {
     list: cardlist::State,
     /// The What's My Precon Missing? page.
     missing: missing::State,
+    /// The What's My Set Missing? page.
+    set_missing: setmissing::State,
     /// The Import window is showing the precons rather than the paste box;
     /// the precons, and the text searching them.
     import_precons: bool,
@@ -570,11 +581,13 @@ impl App {
             guide: guide::Guide::new(),
             list: cardlist::State::new(),
             missing: missing::State::new(),
+            set_missing: setmissing::State::new(),
             import_precons: false,
             precons: precons::State::NotLoaded,
             precon_filter: String::new(),
             import_title: None,
         };
+        theme::fonts(ctx);
         theme::apply(ctx, theme::saved());
         touch_keyboard::install();
         app.choose_price_source(prices::saved_choice(), ctx);
@@ -1058,7 +1071,7 @@ impl App {
     fn choose_commander(&mut self, card: Card, ctx: &egui::Context) {
         // A deck opened from Home or the Card list (My decks, a public
         // deck) shows in the builder.
-        if matches!(self.tab, Tab::Home | Tab::List | Tab::Missing) {
+        if matches!(self.tab, Tab::Home | Tab::List | Tab::Missing | Tab::SetMissing) {
             self.tab = Tab::Builder;
         }
         self.category = 0;
@@ -1456,7 +1469,7 @@ impl App {
                 // rather than pushing it off a phone's screen.
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕ Close").on_hover_text("Back to the deck").clicked() {
+                        if ui.button("× Close").on_hover_text("Back to the deck").clicked() {
                             open = false;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2339,7 +2352,7 @@ impl App {
                 // rather than pushing it off a phone's screen.
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕ Close").on_hover_text("Back to the deck").clicked() {
+                        if ui.button("× Close").on_hover_text("Back to the deck").clicked() {
                             open = false;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2478,6 +2491,14 @@ impl App {
                 }
                 Msg::ImportFile { name, bytes } => self.open_import_file(name, bytes, ctx),
                 Msg::MissingFile { name, bytes } => self.missing.open_file(name, bytes),
+                Msg::Sets(result) => {
+                    self.set_missing.sets = match result {
+                        Ok(s) => setmissing::Sets::Loaded(s),
+                        Err(e) => setmissing::Sets::Failed(e),
+                    };
+                }
+                Msg::SetCards { code, cards } => self.set_missing.cards_arrived(code, cards),
+                Msg::SetFile { name, bytes } => self.set_missing.open_file(name, bytes),
                 Msg::Account(m) => self.account_inbox.push(m),
                 Msg::PlanRoles { commander_id, result } if commander_id == self.plan_roles.0 => {
                     self.plan_roles.2 = Some(result);
@@ -3441,7 +3462,7 @@ impl App {
                         }
                         let mut tag = c.printing_label();
                         if c.finish() != "nonfoil" {
-                            tag.push_str(if c.finish() == "etched" { " ✦ etched" } else { " ✦ foil" });
+                            tag.push_str(if c.finish() == "etched" { " ★ etched" } else { " ★ foil" });
                         }
                         if c.is_game_changer() {
                             ui.label(RichText::new("GC").small().strong().color(theme::warn()))
@@ -3598,6 +3619,7 @@ impl eframe::App for App {
             Tab::Home => return self.home_page(ctx),
             Tab::List => return self.list_page(ctx),
             Tab::Missing => return self.missing_page(ctx),
+            Tab::SetMissing => return self.set_missing_page(ctx),
             _ => {}
         }
         if self.tab == Tab::DeckView {
@@ -3669,6 +3691,9 @@ impl App {
         let missing = if is_narrow(ui.ctx()) { "Precon?" } else { "Precon missing?" };
         ui.selectable_value(&mut self.tab, Tab::Missing, tab(missing))
             .on_hover_text("What's My Precon Missing? Compare a precon with the cards you have");
+        let set = if is_narrow(ui.ctx()) { "Set?" } else { "Set missing?" };
+        ui.selectable_value(&mut self.tab, Tab::SetMissing, tab(set))
+            .on_hover_text("What's My Set Missing? Compare a Magic set with the cards you have, one of each printing");
         ui.separator();
         if !is_narrow(ui.ctx()) {
             ui.label(RichText::new("Deck view:").weak());
@@ -4042,6 +4067,7 @@ impl App {
             Tab::Home => "Home",
             Tab::List => "Card list",
             Tab::Missing => "What's My Precon Missing?",
+            Tab::SetMissing => "What's My Set Missing?",
         };
         match (&self.commander, &self.deck) {
             (Some(c), Some(d)) => format!("{place}, deck for {} ({} cards)", c.name, d.count()),
@@ -4627,6 +4653,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            theme::fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, theme::saved());
             Ok(Box::new(InventoryApp { inventory: inventory_ui::InventoryTab::new() }))
         }),

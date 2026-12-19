@@ -35,6 +35,9 @@ pub struct Card {
     pub set_name: String,
     #[serde(default)]
     pub collector_number: String,
+    /// "common", "uncommon", "rare", "mythic", "special" or "bonus".
+    #[serde(default)]
+    pub rarity: String,
     #[serde(default)]
     pub released_at: String,
     /// What this printing was made in: "nonfoil", "foil", "etched".
@@ -261,6 +264,55 @@ pub async fn printings_of(names: &[String]) -> Result<Vec<Card>, String> {
     while let Some(u) = url.take() {
         let page = net::get_json::<SearchPage>(&u).await?.unwrap_or_default();
         out.extend(page.data);
+        url = page.next_page;
+    }
+    Ok(out)
+}
+
+/// A set, as Scryfall's `/sets` lists it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Set {
+    /// "mkm", "ltr"...
+    pub code: String,
+    pub name: String,
+    /// "expansion", "core", "commander", "masters", "promo", "token"...
+    #[serde(default)]
+    pub set_type: String,
+    #[serde(default)]
+    pub released_at: String,
+    /// Every printing in the set, variants included.
+    #[serde(default)]
+    pub card_count: u32,
+    /// The highest number printed on the cards ("123/281"): the main set.
+    pub printed_size: Option<u32>,
+    #[serde(default)]
+    pub digital: bool,
+}
+
+#[derive(Deserialize)]
+struct SetList {
+    data: Vec<Set>,
+}
+
+/// Every paper set with cards, newest first, leaving out tokens, art cards,
+/// minigames and the like (no one collects a playset of those by number).
+pub async fn sets() -> Result<Vec<Set>, String> {
+    let list = net::get_json::<SetList>(&format!("{API}/sets")).await?.ok_or("Scryfall has no set list")?;
+    const SKIP: [&str; 4] = ["token", "memorabilia", "minigame", "alchemy"];
+    Ok(list.data.into_iter().filter(|s| !s.digital && s.card_count > 0 && !SKIP.contains(&s.set_type.as_str())).collect())
+}
+
+/// Every printing in a set, by collector number: variants (showcase,
+/// borderless, extended art) included, all pages. `progress` is told the
+/// cards so far and the total after each page.
+pub async fn set_cards(code: &str, mut progress: impl FnMut(usize, u32)) -> Result<Vec<Card>, String> {
+    let q = format!("e:{code} unique:prints include:extras");
+    let mut url = Some(format!("{API}/cards/search?q={}&order=set&dir=asc", urlencoding::encode(&q)));
+    let mut out = Vec::new();
+    while let Some(u) = url.take() {
+        let page = net::get_json::<SearchPage>(&u).await?.unwrap_or_default();
+        out.extend(page.data);
+        progress(out.len(), page.total_cards);
         url = page.next_page;
     }
     Ok(out)

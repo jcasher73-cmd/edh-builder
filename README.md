@@ -164,9 +164,10 @@ isn't needed, it's in the home folder).
 ## What it does so far
 
 **The landing page** (`home.rs`, 2026-12-03) is what the site opens on
-(unless a share or public-deck link opens a deck): four big buttons,
+(unless a share or public-deck link opens a deck): five big buttons,
 *Build an EDH deck* (the Deck builder), *Create a card list* (the Card list
-page), *Import a deck* (the Import window) and *What's my precon missing?*. *🏠* at the left of the menu
+page), *Import a deck* (the Import window), *What's my precon missing?* and
+*What's my set missing?*. *🏠* at the left of the menu
 bar goes back to it.
 
 **The Card list page** (`cardlist.rs`, 2026-12-03): collect cards with no
@@ -174,14 +175,14 @@ commander, for a wishlist, trade binder or shopping list.
 - *Find cards* takes any Scryfall search (`t:dragon c:r mv<=4`), with a
   link to Scryfall's syntax page and a few example searches; results come
   most played first, one page of up to 175, each with **+** and its price.
-- *🏔 Lands* opens every land type the Mana base window has (any-colour,
+- *🗻 Lands* opens every land type the Mana base window has (any-colour,
   triomes, shocks, the seven two-colour cycles, fetches, Pathways, MDFCs),
   in all colours since a list has no commander, each folded, with Add all
   and a tick per land. (`manabase::land_types()` lists them from the same
   constants the Mana base window uses.)
 - The list (right; a second tab on a phone): name it, − / + / × per card,
-  card count and price, *Copy as text* (`1 Sol Ring` lines), and *🛒 Mana
-  Pool* / *🛒 TCGplayer* carts (the same links as the Buy window).
+  card count and price, *Copy as text* (`1 Sol Ring` lines), and *💳 Mana
+  Pool* / *💳 TCGplayer* carts (the same links as the Buy window).
   Several lists can be kept (*Open…*, *New list*, *Delete*); they live in
   this browser's storage (`lists/<time>.json`), not in the account.
 - *📥 Paste a list* (2026-12-10) adds a pasted list to the open one, any
@@ -211,14 +212,38 @@ difference.
   code and collector number (basics, which Import counts by name, still
   match by name). *Ignore basic lands* is on by default.
 - The answer: how many are missing and a have/missing bar, then *Missing*
-  (*Copy*, *Copy with printings*, *🛒 Mana Pool*, *🛒 TCGplayer*), *You
+  (*Copy*, *Copy with printings*, *💳 Mana Pool*, *💳 TCGplayer*), *You
   have* and *Not in this precon*. Names link to Scryfall.
 - The deck, the list and the options are kept on this device
   (`precon-missing.json`). `missing::tests::every_precon_is_complete_against_itself`
   checks every precon against its own list in both modes.
 
+**What's My Set Missing?** (`setmissing.rs`, 2026-12-19): pick a Magic
+set, add the cards you have, and see which of its printings you still need,
+one of each collector number.
+- The sets are Scryfall's `/sets`, paper only, without tokens, art cards,
+  minigames and Alchemy; search by name, code or year. A set's printings
+  come from one search (`e:<code> unique:prints include:extras`, every
+  page, with progress), kept for the visit.
+- Your cards: the same box as the precon tool (paste, open or drop, any
+  format Import reads). A line with this set's code and number counts for
+  that printing; a name-only line (and basics, which Import keeps by name)
+  fills the first printing of that name still missing, marked *by name*.
+  Lines from other sets are counted, not listed; lines with this set's code
+  and a number it doesn't have are listed to check. Extra copies count once.
+- *Main set only* keeps numbers 1 to the set's size ("123/281"), leaving
+  out showcase, borderless and other variants. Scryfall has that size for
+  older sets only (not MKM, BLB, Foundations...), so the rest come from
+  MTGJSON's baseSetSize in `assets/set_sizes.json` (compiled in, 7 KB);
+  `python tools/make_set_sizes.py` refreshes it when new sets come out.
+- The answer: missing and have counts with a bar, a rarity filter, *Missing*
+  (*Copy* as `1 Name (SET) 123`, *Copy names*) and *You have*; names link to
+  the printing on Scryfall. The set, the list and *Main set only* are kept
+  on this device (`set-missing.json`). The ignored
+  `setmissing::tests::live_a_real_set` checks MKM against Scryfall.
+
 The **menu bar** across the top holds the major options: *🏠* (home),
-*Deck builder*, *Card list*, *Precon missing?*;
+*Deck builder*, *Card list*, *Precon missing?*, *Set missing?*;
 the four deck views *List*, *Table*, *Stacks* and *Grid* (each opens the
 Deck view in that layout; not on the home page, which has no deck to view,
 2026-12-04); the deck's tools
@@ -378,7 +403,7 @@ bar's tools still work at any time.
    Click a card in the deck to pick its **version**: every paper printing,
    newest first, with set, number, year and price (hover one to see it), and
    **Non-foil / Foil / Etched** for the finishes that printing was made in.
-   The deck shows each card's set and number, and ✦ for foil or etched.
+   The deck shows each card's set and number, and ★ for foil or etched.
 
    **Mana base…** (menu bar) opens a page of land checkboxes;
    a ticked box means that land is in the deck. It fills the screen under
@@ -593,7 +618,7 @@ bar's tools still work at any time.
      first, one of each basic type (about 1.5 MB, 10-15 s to make).
    - *TCGplayer*, *Card Kingdom* (Deck Builder), *Mana Pool* (mass entry):
      `1 Sol Ring` lists to buy the deck, basics left out. Mana Pool and
-     TCGplayer also get **🛒 Open a cart on …**, which opens the store in a
+     TCGplayer also get **💳 Open a cart on …**, which opens the store in a
      new tab with the list filled in: Mana Pool's `add-deck?deck=<base64>`
      link (the one its API hands out) and TCGplayer's Mass Entry with the
      list in `c=`, lines joined by `||`. Card Kingdom has no such link.

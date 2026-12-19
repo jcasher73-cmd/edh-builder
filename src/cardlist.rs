@@ -439,7 +439,7 @@ impl App {
             if ui.add_enabled(!self.list.query.trim().is_empty(), egui::Button::new("Search")).clicked() || enter {
                 edits.push(Edit::Search);
             }
-            if ui.button("🏔 Lands").on_hover_text("Every land type from the Mana base window").clicked() {
+            if ui.button("🗻 Lands").on_hover_text("Every land type from the Mana base window").clicked() {
                 self.list.lands_open = true;
             }
         });
@@ -579,7 +579,7 @@ impl App {
                 self.list.copied = true;
             }
             for (format, store) in [(share::Format::ManaPool, "Mana Pool"), (share::Format::TcgPlayer, "TCGplayer")] {
-                let button = ui.add_enabled(has, egui::Button::new(format!("🛒 {store}")));
+                let button = ui.add_enabled(has, egui::Button::new(format!("💳 {store}")));
                 if button.on_hover_text(format!("Open a {store} cart with this list")).clicked() {
                     if let Some(url) = share::cart_url(format, &self.list.list.text()) {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -608,7 +608,7 @@ impl App {
             ui.separator();
         }
         if !has {
-            ui.label(RichText::new("Empty. Search for cards, press 🏔 Lands, or 📥 Paste a list.").weak());
+            ui.label(RichText::new("Empty. Search for cards, press 🗻 Lands, or 📥 Paste a list.").weak());
             return;
         }
         egui::ScrollArea::vertical().id_salt("card-list-rows").auto_shrink([false, false]).show(ui, |ui| {

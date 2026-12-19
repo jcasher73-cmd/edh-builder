@@ -1,6 +1,6 @@
-//! The landing page: what the site opens on. Four ways in: build a deck,
+//! The landing page: what the site opens on. Five ways in: build a deck,
 //! make a card list, import a deck (a pasted list or any precon), or see
-//! what a precon is missing from your cards.
+//! what a precon or a set is missing from your cards.
 
 use crate::{is_narrow, logo, theme, App, Tab};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
@@ -39,6 +39,12 @@ impl App {
                              ready to copy or send to a cart.",
                             3,
                         ),
+                        (
+                            "📦  What's my set missing?",
+                            "Pick a Magic set and add the cards you have: see which printings you still need, one of \
+                             each, to copy as a list.",
+                            2,
+                        ),
                     ];
                     for (i, (title, about, colour)) in choices.into_iter().enumerate() {
                         if choice(ui, width, title, about, theme::step(colour)).clicked() {
@@ -46,7 +52,8 @@ impl App {
                                 0 => self.tab = Tab::Builder,
                                 1 => self.tab = Tab::List,
                                 2 => self.import_open = true,
-                                _ => self.tab = Tab::Missing,
+                                3 => self.tab = Tab::Missing,
+                                _ => self.tab = Tab::SetMissing,
                             }
                         }
                         ui.add_space(12.0);
@@ -87,8 +94,9 @@ mod tests {
     /// Draws `tab` a few frames at `width` and returns how wide everything
     /// drawn was: nothing may run off a phone's screen.
     /// `page`: "home", "search" or "list" (the Card list's two phone tabs),
-    /// or "missing-pick" and "missing" (What's My Precon Missing?, with
-    /// every real precon and a long list).
+    /// "missing-pick" and "missing" (What's My Precon Missing?, with every
+    /// real precon and a long list), or "set-pick" and "set" (What's My Set
+    /// Missing?, with a long-named set of long-named cards).
     fn drawn_width(page: &str, width: f32) -> f32 {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
@@ -135,17 +143,41 @@ mod tests {
                         a.missing.picking = page == "missing-pick";
                         a.precons = crate::precons::State::Loaded(f.decks);
                     }
+                    if page.starts_with("set") {
+                        let set: crate::scryfall::Set = serde_json::from_value(serde_json::json!({
+                            "code": "tst", "name": "The Lord of the Rings: Tales of Middle-earth Commander Decks",
+                            "set_type": "commander", "released_at": "2023-06-23", "card_count": 3, "printed_size": 2
+                        }))
+                        .unwrap();
+                        let long = "Gamma Dragon of the Very Long Name // Gamma Lair of the Even Longer Name";
+                        let cards: Vec<Card> = [("Alpha Knight", "1"), (long, "2"), ("Alpha Knight", "1003★")]
+                            .iter()
+                            .map(|(n, c)| {
+                                serde_json::from_value(serde_json::json!({
+                                    "id": c, "name": n, "set": "tst", "collector_number": c, "rarity": "mythic"
+                                }))
+                                .unwrap()
+                            })
+                            .collect();
+                        a.set_missing.sets = crate::setmissing::Sets::Loaded(vec![set]);
+                        a.set_missing.cards.insert("tst".into(), crate::setmissing::Cards::Loaded(cards));
+                        a.set_missing.code = Some("tst".into());
+                        a.set_missing.mine = "1 Alpha Knight (TST) 1\n1 Some Card With A Very Long Name (XYZ) 12".into();
+                        a.set_missing.picking = page == "set-pick";
+                    }
                     a
                 });
                 app.tab = match page {
                     "home" => Tab::Home,
                     p if p.starts_with("missing") => Tab::Missing,
+                    p if p.starts_with("set") => Tab::SetMissing,
                     _ => Tab::List,
                 };
                 app.list.show_list = page == "list" || page == "paste";
                 match app.tab {
                     Tab::Home => app.home_page(ctx),
                     Tab::Missing => app.missing_page(ctx),
+                    Tab::SetMissing => app.set_missing_page(ctx),
                     _ => app.list_page(ctx),
                 }
                 used = ctx.used_rect().width();
@@ -156,7 +188,7 @@ mod tests {
 
     #[test]
     fn home_and_card_list_fit_a_phone() {
-        for page in ["home", "search", "list", "paste", "missing-pick", "missing"] {
+        for page in ["home", "search", "list", "paste", "missing-pick", "missing", "set-pick", "set"] {
             for width in [360.0, 1200.0] {
                 let w = drawn_width(page, width);
                 assert!(w <= width + 0.5, "{page} drew {w} px wide on a {width} px screen");

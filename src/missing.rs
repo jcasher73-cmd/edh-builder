@@ -78,7 +78,7 @@ fn is_basic(key: &str) -> bool {
 
 /// Every card a parsed list names: (name, set, number, count). A card the
 /// list names only by Scryfall ID uses the name the sheet gave beside it.
-fn entries(w: &Wanted) -> Vec<(String, String, String, u32)> {
+pub(crate) fn entries(w: &Wanted) -> Vec<(String, String, String, u32)> {
     let mut out = Vec::new();
     let cards = w.commander.iter().chain(w.partner.iter()).chain(w.cards.iter());
     for c in cards {
@@ -98,10 +98,19 @@ fn entries(w: &Wanted) -> Vec<(String, String, String, u32)> {
     out
 }
 
-fn printing_key(name: &str, set: &str, number: &str) -> (String, String, String) {
+/// A collector number to compare: lowercase, without leading zeros ("007" is "7").
+pub(crate) fn number_key(number: &str) -> String {
     let n = number.trim().to_lowercase();
     let n = n.trim_start_matches('0');
-    (fold(name), set.trim().to_lowercase(), if n.is_empty() { "0".into() } else { n.to_string() })
+    if n.is_empty() {
+        "0".into()
+    } else {
+        n.to_string()
+    }
+}
+
+fn printing_key(name: &str, set: &str, number: &str) -> (String, String, String) {
+    (fold(name), set.trim().to_lowercase(), number_key(number))
 }
 
 /// The difference between a precon and a card list.
@@ -267,21 +276,8 @@ impl App {
         self.load_precons(ctx);
         // A file dropped anywhere on the page is the card list.
         if !self.import_open {
-            let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-            if let Some(f) = dropped.first() {
-                let bytes = match (&f.bytes, &f.path) {
-                    (Some(b), _) => Some(b.to_vec()),
-                    (None, Some(p)) => std::fs::read(p).ok(),
-                    _ => None,
-                };
-                let name = match &f.path {
-                    _ if !f.name.is_empty() => f.name.clone(),
-                    Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                    None => String::new(),
-                };
-                if let Some(b) = bytes {
-                    self.missing.open_file(name, b);
-                }
+            if let Some((name, bytes)) = dropped_file(ctx) {
+                self.missing.open_file(name, bytes);
             }
         }
         if is_narrow(ctx) {
@@ -433,39 +429,9 @@ impl App {
         ui.add_space(8.0);
 
         ui.label(RichText::new("2. Add your cards").size(18.0).strong());
-        let dragging = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("📂 Open a file…").on_hover_text("A card list (.txt) or spreadsheet (.csv)").clicked() {
-                let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
-                pick::deck_file(move |name, bytes| {
-                    let _ = tx.send(Msg::MissingFile { name, bytes });
-                    ctx.request_repaint();
-                });
-            }
-            if ui.add_enabled(!self.missing.mine.is_empty(), egui::Button::new("Clear")).clicked() {
-                self.missing.mine.clear();
-                self.missing.file = None;
-                changed = true;
-            }
-            let note = match (&self.missing.file, dragging) {
-                (_, true) => RichText::new("Drop the file to open it").strong(),
-                (Some(f), _) => RichText::new(format!("From {f}")).weak(),
-                (None, _) => RichText::new(".csv or .txt, or drop one on this page").weak(),
-            };
-            ui.label(note);
-        });
-        egui::ScrollArea::vertical().id_salt("missing-mine").max_height(220.0).show(ui, |ui| {
-            let edit = ui.add(
-                egui::TextEdit::multiline(&mut self.missing.mine)
-                    .hint_text(
-                        "1 Sol Ring\n1x Arcane Signet (M3C) 283\n…or a CSV from ManaBox, Moxfield, Archidekt, Deckbox or TCGplayer",
-                    )
-                    .desired_rows(8)
-                    .desired_width(f32::INFINITY),
-            );
-            changed |= edit.changed();
-            touch_keyboard::note(edit);
+        let tx = self.tx.clone();
+        let mut changed = cards_box(ui, "missing-mine", &mut self.missing.mine, &mut self.missing.file, move |name, bytes| {
+            let _ = tx.send(Msg::MissingFile { name, bytes });
         });
         ui.horizontal_wrapped(|ui| {
             changed |= ui.checkbox(&mut self.missing.ignore_basics, "Ignore basic lands").changed();
@@ -545,7 +511,7 @@ impl App {
                     }
                 }
                 for (format, store) in [(share::Format::ManaPool, "Mana Pool"), (share::Format::TcgPlayer, "TCGplayer")] {
-                    let button = ui.add_enabled(has, egui::Button::new(format!("🛒 {store}")));
+                    let button = ui.add_enabled(has, egui::Button::new(format!("💳 {store}")));
                     if button.on_hover_text(format!("Open a {store} cart with the missing cards")).clicked() {
                         if let Some(url) = share::cart_url(format, &text(missing_lines, false)) {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -577,6 +543,67 @@ impl App {
             col_extra(ui);
         }
     }
+}
+
+/// The file dropped on the window this frame, if any: its name and bytes.
+pub(crate) fn dropped_file(ctx: &egui::Context) -> Option<(String, Vec<u8>)> {
+    let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+    let f = dropped.first()?;
+    let bytes = match (&f.bytes, &f.path) {
+        (Some(b), _) => b.to_vec(),
+        (None, Some(p)) => std::fs::read(p).ok()?,
+        _ => return None,
+    };
+    let name = match &f.path {
+        _ if !f.name.is_empty() => f.name.clone(),
+        Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        None => String::new(),
+    };
+    Some((name, bytes))
+}
+
+/// "📂 Open a file…", Clear, where the list came from, and the list itself.
+/// `opened` gets a picked file's name and bytes. True when the list changed.
+pub(crate) fn cards_box(
+    ui: &mut egui::Ui,
+    id: &str,
+    mine: &mut String,
+    file: &mut Option<String>,
+    opened: impl FnOnce(String, Vec<u8>) + 'static,
+) -> bool {
+    let dragging = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("📂 Open a file…").on_hover_text("A card list (.txt) or spreadsheet (.csv)").clicked() {
+            let ctx = ui.ctx().clone();
+            pick::deck_file(move |name, bytes| {
+                opened(name, bytes);
+                ctx.request_repaint();
+            });
+        }
+        if ui.add_enabled(!mine.is_empty(), egui::Button::new("Clear")).clicked() {
+            mine.clear();
+            *file = None;
+            changed = true;
+        }
+        let note = match (&*file, dragging) {
+            (_, true) => RichText::new("Drop the file to open it").strong(),
+            (Some(f), _) => RichText::new(format!("From {f}")).weak(),
+            (None, _) => RichText::new(".csv or .txt, or drop one on this page").weak(),
+        };
+        ui.label(note);
+    });
+    egui::ScrollArea::vertical().id_salt(id).max_height(220.0).show(ui, |ui| {
+        let edit = ui.add(
+            egui::TextEdit::multiline(mine)
+                .hint_text("1 Sol Ring\n1x Arcane Signet (M3C) 283\n…or a CSV from ManaBox, Moxfield, Archidekt, Deckbox or TCGplayer")
+                .desired_rows(8)
+                .desired_width(f32::INFINITY),
+        );
+        changed |= edit.changed();
+        touch_keyboard::note(edit);
+    });
+    changed
 }
 
 /// A list of cards: count, name (a Scryfall link), printing.
