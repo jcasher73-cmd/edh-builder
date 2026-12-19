@@ -174,7 +174,7 @@ commander, for a wishlist, trade binder or shopping list.
 - *Find cards* takes any Scryfall search (`t:dragon c:r mv<=4`), with a
   link to Scryfall's syntax page and a few example searches; results come
   most played first, one page of up to 175, each with **+** and its price.
-- *🏔 Lands* opens every land type the Mana base window has (any-colour,
+- *🗻 Lands* opens every land type the Mana base window has (any-colour,
   triomes, shocks, the seven two-colour cycles, fetches, Pathways, MDFCs),
   in all colours since a list has no commander, each folded, with Add all
   and a tick per land. (`manabase::land_types()` lists them from the same
@@ -378,7 +378,7 @@ bar's tools still work at any time.
    Click a card in the deck to pick its **version**: every paper printing,
    newest first, with set, number, year and price (hover one to see it), and
    **Non-foil / Foil / Etched** for the finishes that printing was made in.
-   The deck shows each card's set and number, and ✦ for foil or etched.
+   The deck shows each card's set and number, and ★ for foil or etched.
 
    **Mana base…** (menu bar) opens a page of land checkboxes;
    a ticked box means that land is in the deck. It fills the screen under

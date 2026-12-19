@@ -575,6 +575,7 @@ impl App {
             precon_filter: String::new(),
             import_title: None,
         };
+        theme::fonts(ctx);
         theme::apply(ctx, theme::saved());
         touch_keyboard::install();
         app.choose_price_source(prices::saved_choice(), ctx);
@@ -1456,7 +1457,7 @@ impl App {
                 // rather than pushing it off a phone's screen.
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕ Close").on_hover_text("Back to the deck").clicked() {
+                        if ui.button("× Close").on_hover_text("Back to the deck").clicked() {
                             open = false;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2339,7 +2340,7 @@ impl App {
                 // rather than pushing it off a phone's screen.
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕ Close").on_hover_text("Back to the deck").clicked() {
+                        if ui.button("× Close").on_hover_text("Back to the deck").clicked() {
                             open = false;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3441,7 +3442,7 @@ impl App {
                         }
                         let mut tag = c.printing_label();
                         if c.finish() != "nonfoil" {
-                            tag.push_str(if c.finish() == "etched" { " ✦ etched" } else { " ✦ foil" });
+                            tag.push_str(if c.finish() == "etched" { " ★ etched" } else { " ★ foil" });
                         }
                         if c.is_game_changer() {
                             ui.label(RichText::new("GC").small().strong().color(theme::warn()))
@@ -4627,6 +4628,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            theme::fonts(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx, theme::saved());
             Ok(Box::new(InventoryApp { inventory: inventory_ui::InventoryTab::new() }))
         }),

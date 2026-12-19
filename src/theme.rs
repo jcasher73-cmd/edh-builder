@@ -61,6 +61,17 @@ pub fn saved() -> Scheme {
     storage::read(KEY).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// egui's built-in fonts, with Hack (its monospace font) as the last
+/// fallback for ordinary text too: it alone has → and ●, which showed as
+/// boxes in labels (2026-12-19). Set once at start-up.
+pub fn fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        list.push("Hack".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 /// Makes `scheme` the current one: egui's own colours and everything here.
 pub fn apply(ctx: &egui::Context, scheme: Scheme) {
     CURRENT.store(
@@ -447,5 +458,56 @@ mod tests {
         assert_eq!(wheel_hit(egui::vec2(45.0, 25.0), hub, r), Some(Some(1)));
         assert_eq!(wheel_hit(egui::vec2(-45.0, 25.0), hub, r), Some(Some(2)));
         assert_eq!(wheel_hit(egui::vec2(0.0, -200.0), hub, r), None);
+    }
+
+    /// Every character in the app's string literals is one the app's fonts
+    /// can draw; any other shows as a box (🛒, 🏔, ✕ and ✦ did, and → and ●
+    /// until Hack was added behind ordinary text, 2026-12-19). Comments are skipped; so are the emoji variation selector
+    /// and zero-width joiner, which draw nothing anyway. The fonts are the
+    /// app's own (`fonts`), with Hack behind ordinary text.
+    #[test]
+    fn every_symbol_has_a_glyph() {
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let font = egui::FontId::proportional(14.0);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                // The text between double quotes, as plain as a line allows.
+                let mut in_string = false;
+                let mut escaped = false;
+                for c in line.chars() {
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if c == '\\' {
+                            escaped = true;
+                        } else if c == '"' {
+                            in_string = false;
+                        } else if !c.is_ascii()
+                            && c != '\u{fe0f}'
+                            && c != '\u{200d}'
+                            && !ctx.fonts(|f| f.has_glyph(&font, c))
+                        {
+                            let file = path.file_name().unwrap().to_string_lossy();
+                            missing.push(format!("{c} (U+{:04X}) at {file}:{}", c as u32, n + 1));
+                        }
+                    } else if c == '"' {
+                        in_string = true;
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "egui's fonts can't draw these:\n{}", missing.join("\n"));
     }
 }
