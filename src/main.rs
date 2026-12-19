@@ -29,6 +29,7 @@ mod importer;
 #[cfg(not(target_arch = "wasm32"))]
 mod inventory_ui;
 mod manabase;
+mod missing;
 #[cfg(not(target_arch = "wasm32"))]
 mod manapool;
 mod net;
@@ -105,6 +106,8 @@ enum Msg {
     ImportedLink(Result<(String, importer::Resolved), String>),
     /// A deck list or spreadsheet opened in the Import window: its name and bytes.
     ImportFile { name: String, bytes: Vec<u8> },
+    /// A card list opened on the What's My Precon Missing? page.
+    MissingFile { name: String, bytes: Vec<u8> },
     /// A deck card's type line, looked up after it was added.
     /// Either half may be missing if its lookup failed.
     CardDetails { commander_id: String, name: String, details: Option<deck::Details> },
@@ -206,6 +209,8 @@ enum Tab {
     DeckView,
     /// The Card list page (`cardlist.rs`).
     List,
+    /// What's My Precon Missing? (`missing.rs`).
+    Missing,
 }
 
 /// On a narrow screen (a phone) the Deck builder shows one of its three
@@ -461,6 +466,8 @@ struct App {
     guide: guide::Guide,
     /// The Card list page.
     list: cardlist::State,
+    /// The What's My Precon Missing? page.
+    missing: missing::State,
     /// The Import window is showing the precons rather than the paste box;
     /// the precons, and the text searching them.
     import_precons: bool,
@@ -562,6 +569,7 @@ impl App {
             account_inbox: Vec::new(),
             guide: guide::Guide::new(),
             list: cardlist::State::new(),
+            missing: missing::State::new(),
             import_precons: false,
             precons: precons::State::NotLoaded,
             precon_filter: String::new(),
@@ -706,13 +714,8 @@ impl App {
         let mut back = false;
         let mut chosen: Option<(Card, deck::Deck)> = None;
         let mut precon: Option<precons::Precon> = None;
-        if self.import_precons && matches!(self.precons, precons::State::NotLoaded) {
-            self.precons = precons::State::Loading;
-            let (tx, ctx) = (self.tx.clone(), ctx.clone());
-            net::spawn(async move {
-                let _ = tx.send(Msg::Precons(precons::load().await));
-                ctx.request_repaint();
-            });
+        if self.import_precons {
+            self.load_precons(ctx);
         }
         fit_window(ctx, egui::Window::new("Import a deck"), 460.0).open(&mut open).show(ctx, |ui| match &mut self.import {
             ImportState::Editing(error) => {
@@ -1055,7 +1058,7 @@ impl App {
     fn choose_commander(&mut self, card: Card, ctx: &egui::Context) {
         // A deck opened from Home or the Card list (My decks, a public
         // deck) shows in the builder.
-        if matches!(self.tab, Tab::Home | Tab::List) {
+        if matches!(self.tab, Tab::Home | Tab::List | Tab::Missing) {
             self.tab = Tab::Builder;
         }
         self.category = 0;
@@ -2474,6 +2477,7 @@ impl App {
                     self.avatar_picked(bytes, ctx);
                 }
                 Msg::ImportFile { name, bytes } => self.open_import_file(name, bytes, ctx),
+                Msg::MissingFile { name, bytes } => self.missing.open_file(name, bytes),
                 Msg::Account(m) => self.account_inbox.push(m),
                 Msg::PlanRoles { commander_id, result } if commander_id == self.plan_roles.0 => {
                     self.plan_roles.2 = Some(result);
@@ -3593,6 +3597,7 @@ impl eframe::App for App {
         match self.tab {
             Tab::Home => return self.home_page(ctx),
             Tab::List => return self.list_page(ctx),
+            Tab::Missing => return self.missing_page(ctx),
             _ => {}
         }
         if self.tab == Tab::DeckView {
@@ -3661,6 +3666,9 @@ impl App {
         ui.selectable_value(&mut self.tab, Tab::Builder, tab("Deck builder"));
         ui.selectable_value(&mut self.tab, Tab::List, tab("Card list"))
             .on_hover_text("Collect cards from any Scryfall search into a list");
+        let missing = if is_narrow(ui.ctx()) { "Precon?" } else { "Precon missing?" };
+        ui.selectable_value(&mut self.tab, Tab::Missing, tab(missing))
+            .on_hover_text("What's My Precon Missing? Compare a precon with the cards you have");
         ui.separator();
         if !is_narrow(ui.ctx()) {
             ui.label(RichText::new("Deck view:").weak());
@@ -4033,6 +4041,7 @@ impl App {
             Tab::DeckView => "Deck view",
             Tab::Home => "Home",
             Tab::List => "Card list",
+            Tab::Missing => "What's My Precon Missing?",
         };
         match (&self.commander, &self.deck) {
             (Some(c), Some(d)) => format!("{place}, deck for {} ({} cards)", c.name, d.count()),

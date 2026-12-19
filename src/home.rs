@@ -1,5 +1,6 @@
-//! The landing page: what the site opens on. Three ways in: build a deck,
-//! make a card list, or import a deck (a pasted list or any precon).
+//! The landing page: what the site opens on. Four ways in: build a deck,
+//! make a card list, import a deck (a pasted list or any precon), or see
+//! what a precon is missing from your cards.
 
 use crate::{is_narrow, logo, theme, App, Tab};
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, TextFormat};
@@ -32,13 +33,20 @@ impl App {
                             "Paste a list from Moxfield, Archidekt or anywhere else, or open any official Commander precon.",
                             6,
                         ),
+                        (
+                            "🔍  What's my precon missing?",
+                            "Pick a Commander precon and add the cards you have: see which cards you still need, \
+                             ready to copy or send to a cart.",
+                            3,
+                        ),
                     ];
                     for (i, (title, about, colour)) in choices.into_iter().enumerate() {
                         if choice(ui, width, title, about, theme::step(colour)).clicked() {
                             match i {
                                 0 => self.tab = Tab::Builder,
                                 1 => self.tab = Tab::List,
-                                _ => self.import_open = true,
+                                2 => self.import_open = true,
+                                _ => self.tab = Tab::Missing,
                             }
                         }
                         ui.add_space(12.0);
@@ -78,7 +86,9 @@ mod tests {
 
     /// Draws `tab` a few frames at `width` and returns how wide everything
     /// drawn was: nothing may run off a phone's screen.
-    /// `page`: "home", "search" or "list" (the Card list's two phone tabs).
+    /// `page`: "home", "search" or "list" (the Card list's two phone tabs),
+    /// or "missing-pick" and "missing" (What's My Precon Missing?, with
+    /// every real precon and a long list).
     fn drawn_width(page: &str, width: f32) -> f32 {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
@@ -114,12 +124,28 @@ mod tests {
                             not_found: vec![miss.to_string()],
                         });
                     }
+                    if page.starts_with("missing") {
+                        #[derive(serde::Deserialize)]
+                        struct File {
+                            decks: Vec<crate::precons::Precon>,
+                        }
+                        let f: File = serde_json::from_str(include_str!("../assets/precons.json")).unwrap();
+                        a.missing.deck = Some(f.decks[0].name.clone());
+                        a.missing.mine = f.decks[1].list.clone() + "\n1 Some Card With A Very Long Name Indeed (ABCDEF) 1234a";
+                        a.missing.picking = page == "missing-pick";
+                        a.precons = crate::precons::State::Loaded(f.decks);
+                    }
                     a
                 });
-                app.tab = if page == "home" { Tab::Home } else { Tab::List };
+                app.tab = match page {
+                    "home" => Tab::Home,
+                    p if p.starts_with("missing") => Tab::Missing,
+                    _ => Tab::List,
+                };
                 app.list.show_list = page == "list" || page == "paste";
                 match app.tab {
                     Tab::Home => app.home_page(ctx),
+                    Tab::Missing => app.missing_page(ctx),
                     _ => app.list_page(ctx),
                 }
                 used = ctx.used_rect().width();
@@ -130,7 +156,7 @@ mod tests {
 
     #[test]
     fn home_and_card_list_fit_a_phone() {
-        for page in ["home", "search", "list", "paste"] {
+        for page in ["home", "search", "list", "paste", "missing-pick", "missing"] {
             for width in [360.0, 1200.0] {
                 let w = drawn_width(page, width);
                 assert!(w <= width + 0.5, "{page} drew {w} px wide on a {width} px screen");
